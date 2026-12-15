@@ -97,6 +97,28 @@ message ErrorNotice {
   string detail = 4;
 }
 
+message RelayGrant {
+  string session_id = 1;
+  string relay_url = 2;
+  string voucher = 3;
+  int64 expires_at_ms = 4;
+  string role = 5;
+}
+
+message RelayAuthRequest {
+  string session_id = 1;
+  string device_id = 2;
+  string role = 3;
+  string voucher = 4;
+}
+
+message RelayAuthResponse {
+  bool accepted = 1;
+  bool paired = 2;
+  string error_code = 3;
+  string detail = 4;
+}
+
 message Envelope {
   uint32 protocol_version = 1;
   string message_id = 2;
@@ -113,5 +135,8 @@ message Envelope {
     CallResponse call_response = 17;
     SessionEnd session_end = 18;
     ErrorNotice error_notice = 19;
+    RelayGrant relay_grant = 20;
+    RelayAuthRequest relay_auth_request = 21;
+    RelayAuthResponse relay_auth_response = 22;
   }
 }

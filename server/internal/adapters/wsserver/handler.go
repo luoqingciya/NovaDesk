@@ -2,6 +2,7 @@ package wsserver
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -40,16 +41,37 @@ func (c *clientConn) sendEnvelope(env *protocolv1.Envelope) error {
 	return c.ws.WriteMessage(websocket.BinaryMessage, raw)
 }
 
+type voucherIssuer struct {
+	priv       ed25519.PrivateKey
+	relayURL   string
+	voucherTTL time.Duration
+}
+
 type Hub struct {
 	svc     *application.SignalService
 	version string
 	logger  *slog.Logger
 	msgSeq  atomic.Uint64
+	issuer  *voucherIssuer
 
 	mu    sync.RWMutex
 	conns map[string]*clientConn
 
 	upgrader websocket.Upgrader
+}
+
+func (h *Hub) WithVoucherIssuer(priv ed25519.PrivateKey, relayURL string, ttl time.Duration) *Hub {
+	if len(priv) == ed25519.PrivateKeySize && relayURL != "" {
+		if ttl <= 0 {
+			ttl = 30 * time.Second
+		}
+		h.issuer = &voucherIssuer{
+			priv:       priv,
+			relayURL:   relayURL,
+			voucherTTL: ttl,
+		}
+	}
+	return h
 }
 
 func NewHub(svc *application.SignalService, version string, logger *slog.Logger) *Hub {
@@ -321,6 +343,10 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 			})
 			if !h.sendToDevice(rec.CallerID, forwarded) {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, rec.SessionID, "device_offline", "caller disconnected"))
+				continue
+			}
+			if h.issuer != nil && rec.Status == domain.StatusActive {
+				h.issueRelayGrants(rec)
 			}
 
 		case *protocolv1.Envelope_SessionEnd:
@@ -409,8 +435,49 @@ func (h *Hub) newEnvelope(payload isEnvelopePayload) *protocolv1.Envelope {
 		env.Payload = p
 	case *protocolv1.Envelope_ErrorNotice:
 		env.Payload = p
+	case *protocolv1.Envelope_RelayGrant:
+		env.Payload = p
 	}
 	return env
+}
+
+func (h *Hub) issueRelayGrants(rec domain.SessionRecord) {
+	if h.issuer == nil {
+		return
+	}
+	expiresAtMs := h.svc.Now().Add(h.issuer.voucherTTL).UnixMilli()
+	mint := func(deviceID string, role domain.RelayRole) (*protocolv1.Envelope, error) {
+		tid, err := domain.NewTokenID()
+		if err != nil {
+			return nil, err
+		}
+		token, err := domain.SignRelayVoucher(h.issuer.priv, domain.VoucherClaims{
+			TokenID:     tid,
+			SessionID:   rec.SessionID,
+			DeviceID:    deviceID,
+			Role:        role,
+			ExpiresAtMs: expiresAtMs,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return h.newEnvelope(&protocolv1.Envelope_RelayGrant{
+			RelayGrant: &protocolv1.RelayGrant{
+				SessionId:   rec.SessionID,
+				RelayUrl:    h.issuer.relayURL,
+				Voucher:     token,
+				ExpiresAtMs: expiresAtMs,
+				Role:        string(role),
+			},
+		}), nil
+	}
+
+	if ctrlGrant, err := mint(rec.CallerID, domain.RoleController); err == nil {
+		h.sendToDevice(rec.CallerID, ctrlGrant)
+	}
+	if hostGrant, err := mint(rec.CalleeID, domain.RoleHost); err == nil {
+		h.sendToDevice(rec.CalleeID, hostGrant)
+	}
 }
 
 type isEnvelopePayload interface{}

@@ -111,9 +111,13 @@ func (s *Server) Run(ctx context.Context, shutdownTimeout time.Duration) error {
 }
 
 func RunWithSignals(role, addr, version string, shutdownTimeout time.Duration, logger *slog.Logger, infoProvider InfoProvider) error {
+	srv := New(role, addr, version, logger, infoProvider)
+	return RunWithSignalsServer(srv, shutdownTimeout)
+}
+
+func RunWithSignalsServer(srv *Server, shutdownTimeout time.Duration) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	srv := New(role, addr, version, logger, infoProvider)
 	return srv.Run(ctx, shutdownTimeout)
 }
 

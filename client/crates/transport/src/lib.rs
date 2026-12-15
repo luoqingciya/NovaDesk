@@ -1,10 +1,14 @@
+pub mod e2e_channel;
 pub mod identity;
+pub mod relay_client;
 pub mod signaling;
 
 use novadesk_protocol::ProtocolError;
 use thiserror::Error;
 
+pub use e2e_channel::{EncryptedRelayChannel, PeerEndpoint, PeerIdentityStore, SessionCipherState};
 pub use identity::DeviceKeypair;
+pub use relay_client::RelayClient;
 pub use signaling::SignalingClient;
 
 #[derive(Debug, Error)]
@@ -17,6 +21,14 @@ pub enum TransportError {
     NotRegistered,
     #[error("registration rejected: {0}")]
     RegistrationRejected(String),
+    #[error("relay authentication rejected ({code}): {detail}")]
+    RelayAuthRejected { code: String, detail: String },
+    #[error("peer identity mismatch for {peer_id}: key changed since previous trust")]
+    PeerIdentityMismatch { peer_id: String },
+    #[error("E2E handshake failed: {0}")]
+    E2EHandshakeFailed(String),
+    #[error("AEAD encryption/decryption failed: {0}")]
+    AeadError(String),
     #[error("server error ({code}): {detail}")]
     ServerError { code: String, detail: String },
     #[error("unexpected server response: {0}")]
@@ -30,6 +42,7 @@ pub enum TransportError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use novadesk_domain::{DeviceId, SessionRole};
     use novadesk_protocol::{
         decode_and_validate_envelope, encode_envelope, pb, PROTOCOL_VERSION_V1,
     };
@@ -74,5 +87,50 @@ mod tests {
         let wire = encode_envelope(&env);
         let decoded = decode_and_validate_envelope(&wire).unwrap();
         assert_eq!(decoded, env);
+    }
+
+    #[test]
+    fn e2e_cipher_symmetry_tamper_and_replay_rejection() {
+        let secret = [42u8; 32];
+        let ctrl_eph = [1u8; 32];
+        let host_eph = [2u8; 32];
+        let mut ctrl = SessionCipherState::derive(
+            "sess-1",
+            SessionRole::Controller,
+            &secret,
+            &ctrl_eph,
+            &host_eph,
+        );
+        let mut host =
+            SessionCipherState::derive("sess-1", SessionRole::Host, &secret, &ctrl_eph, &host_eph);
+        assert_eq!(ctrl.short_auth_code(), host.short_auth_code());
+
+        let ct = host.encrypt_frame(b"hello-frame").unwrap();
+        let pt = ctrl.decrypt_frame(&ct).unwrap();
+        assert_eq!(pt, b"hello-frame");
+
+        // Replay of the same frame must be rejected (sequence moved forward)
+        assert!(ctrl.decrypt_frame(&ct).is_err());
+
+        // Tampered ciphertext rejected
+        let mut ct2 = host.encrypt_frame(b"frame-2").unwrap();
+        let last = ct2.len() - 1;
+        ct2[last] ^= 0xff;
+        assert!(ctrl.decrypt_frame(&ct2).is_err());
+    }
+
+    #[test]
+    fn tofu_store_blocks_peer_identity_mismatch() {
+        let mut store = PeerIdentityStore::new();
+        let peer = DeviceId::new("linux-host-01").unwrap();
+        let kp1 = DeviceKeypair::from_seed([1u8; 32]);
+        let kp2 = DeviceKeypair::from_seed([2u8; 32]);
+
+        store.verify_or_pin(&peer, &kp1.public_key_bytes()).unwrap();
+        store.verify_or_pin(&peer, &kp1.public_key_bytes()).unwrap();
+        let err = store
+            .verify_or_pin(&peer, &kp2.public_key_bytes())
+            .unwrap_err();
+        assert!(matches!(err, TransportError::PeerIdentityMismatch { .. }));
     }
 }

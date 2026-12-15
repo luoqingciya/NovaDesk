@@ -2,6 +2,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use novadesk_protocol::register_transcript;
 use rand_core::OsRng;
 
+const E2E_TRANSCRIPT_PREFIX: &str = "novadesk-e2e-v1:";
+
 #[derive(Clone)]
 pub struct DeviceKeypair {
     signing: SigningKey,
@@ -44,15 +46,49 @@ impl DeviceKeypair {
         device_id: &str,
         nonce: &str,
     ) -> Result<(), String> {
-        let pk_arr: [u8; 32] = public_key
-            .try_into()
-            .map_err(|_| "invalid Ed25519 public key length".to_string())?;
-        let sig_arr: [u8; 64] = signature
-            .try_into()
-            .map_err(|_| "invalid Ed25519 signature length".to_string())?;
-        let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|e| e.to_string())?;
-        let sig = Signature::from_bytes(&sig_arr);
-        vk.verify(&register_transcript(device_id, nonce), &sig)
-            .map_err(|e| e.to_string())
+        verify_ed25519(
+            public_key,
+            signature,
+            &register_transcript(device_id, nonce),
+        )
     }
+
+    pub fn sign_e2e_ephemeral(
+        &self,
+        session_id: &str,
+        role: &str,
+        ephemeral_pub: &[u8; 32],
+    ) -> Vec<u8> {
+        let msg = e2e_transcript(session_id, role, ephemeral_pub);
+        self.signing.sign(&msg).to_bytes().to_vec()
+    }
+
+    pub fn verify_e2e_ephemeral(
+        public_key: &[u8],
+        signature: &[u8],
+        session_id: &str,
+        role: &str,
+        ephemeral_pub: &[u8; 32],
+    ) -> Result<(), String> {
+        let msg = e2e_transcript(session_id, role, ephemeral_pub);
+        verify_ed25519(public_key, signature, &msg)
+    }
+}
+
+fn e2e_transcript(session_id: &str, role: &str, ephemeral_pub: &[u8; 32]) -> Vec<u8> {
+    let mut out = format!("{E2E_TRANSCRIPT_PREFIX}{session_id}:{role}:").into_bytes();
+    out.extend_from_slice(ephemeral_pub);
+    out
+}
+
+fn verify_ed25519(public_key: &[u8], signature: &[u8], message: &[u8]) -> Result<(), String> {
+    let pk_arr: [u8; 32] = public_key
+        .try_into()
+        .map_err(|_| "invalid Ed25519 public key length".to_string())?;
+    let sig_arr: [u8; 64] = signature
+        .try_into()
+        .map_err(|_| "invalid Ed25519 signature length".to_string())?;
+    let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|e| e.to_string())?;
+    let sig = Signature::from_bytes(&sig_arr);
+    vk.verify(message, &sig).map_err(|e| e.to_string())
 }

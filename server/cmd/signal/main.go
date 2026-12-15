@@ -34,6 +34,16 @@ func main() {
 	svc := application.NewSignalService(store, store, cfg.LeaseTTL)
 	hub := wsserver.NewHub(svc, cfg.Version, logger)
 
+	if cfg.RelayPublicURL != "" {
+		signingKey, err := config.LoadOrCreateSigningKey(cfg.VoucherSigningKeyHex, cfg.VoucherSigningKeyFile)
+		if err != nil {
+			logger.Error("failed loading voucher signing key", "error", err)
+			os.Exit(1)
+		}
+		hub.WithVoucherIssuer(signingKey, cfg.RelayPublicURL, cfg.VoucherTTL)
+		logger.Info("relay voucher issuer enabled", "relay_url", cfg.RelayPublicURL)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
