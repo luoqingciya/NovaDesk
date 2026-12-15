@@ -140,4 +140,22 @@ describe("NovaDesk M0 UI", () => {
     await user.click(screen.getByRole("button", { name: "Revoke Control" }));
     expect(screen.getByRole("button", { name: "Send Soft Keyboard" })).toBeDisabled();
   });
+
+  it("supports UU-style device card quick selection and sidebar views", async () => {
+    const user = userEvent.setup();
+    render(<App bridge={createMockBridge(true)} />);
+
+    expect(await screen.findByText(/v0\.1\.0-Alpha\.1/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Select linux-desk-02" }));
+    expect(screen.getByLabelText("Remote Device ID")).toHaveValue("linux-desk-02");
+
+    await user.click(screen.getByRole("button", { name: "远程桌面" }));
+    expect(screen.getByRole("heading", { name: "远程桌面控制台" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "运行日志" }));
+    expect(screen.getByRole("heading", { name: "运行与安全审计日志" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "我的设备" }));
+    expect(screen.getByRole("heading", { name: "我的设备与快速连接" })).toBeInTheDocument();
+  });
 });

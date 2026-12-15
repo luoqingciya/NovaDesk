@@ -32,7 +32,7 @@ jobs:
       - name: Verify target commit is on main and version format is valid
         run: |
           set -euo pipefail
-          echo "${{ inputs.version }}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'
+          echo "${{ inputs.version }}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+(\.[0-9A-Za-z-]+)*)?$'
           echo "${{ inputs.commit_sha }}" | grep -Eq '^[0-9a-f]{40}$'
           git fetch origin main
           git merge-base --is-ancestor "${{ inputs.commit_sha }}" origin/main

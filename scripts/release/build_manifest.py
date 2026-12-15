@@ -9,7 +9,7 @@ import pathlib
 import re
 import sys
 
-VERSION_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$")
+VERSION_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+(\.[0-9A-Za-z-]+)*)?$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 EXCLUDED_FILES = {"SHA256SUMS.txt", "release-manifest.json"}
@@ -46,7 +46,9 @@ def generate_manifest(
     images: list[dict] | None = None,
 ) -> tuple[pathlib.Path, pathlib.Path]:
     if not VERSION_RE.match(version):
-        raise ValueError(f"invalid release version {version!r}; expected vX.Y.Z or vX.Y.Z-rc.N")
+        raise ValueError(
+            f"invalid release version {version!r}; expected vX.Y.Z or vX.Y.Z-prerelease"
+        )
     if not COMMIT_RE.match(commit_sha):
         raise ValueError(f"invalid commit SHA {commit_sha!r}; expected 40 lowercase hex chars")
     if not artifacts_dir.is_dir():

@@ -6,6 +6,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+EXPECTED_ANDROID_PACKAGE = "cn.luoqingciya.NovaDesk.android"
 
 ALLOWED_PERMISSIONS = {
     "android.permission.INTERNET",
@@ -41,6 +42,12 @@ def audit_manifest_xml(xml_text: str) -> list[str]:
     except ET.ParseError as exc:
         errors.append(f"invalid AndroidManifest.xml: {exc}")
         return errors
+
+    pkg = root.attrib.get("package", "")
+    if pkg != EXPECTED_ANDROID_PACKAGE:
+        errors.append(
+            f"unexpected Android package {pkg!r}, expected {EXPECTED_ANDROID_PACKAGE!r}"
+        )
 
     for elem in root.findall("uses-permission"):
         name = elem.attrib.get(f"{ANDROID_NS}name") or elem.attrib.get("android:name", "")
@@ -80,6 +87,20 @@ def main() -> int:
         errors.append(f"missing AndroidManifest.xml at {manifest}")
     else:
         errors.extend(audit_manifest_xml(manifest.read_text(encoding="utf-8")))
+
+    android_tauri_conf = root / "client/app/src-tauri/tauri.android.conf.json"
+    if not android_tauri_conf.is_file():
+        errors.append(f"missing tauri.android.conf.json at {android_tauri_conf}")
+    else:
+        import json
+        try:
+            conf_data = json.loads(android_tauri_conf.read_text(encoding="utf-8"))
+            if conf_data.get("identifier") != EXPECTED_ANDROID_PACKAGE:
+                errors.append(
+                    f"tauri.android.conf.json identifier must be {EXPECTED_ANDROID_PACKAGE!r}, got {conf_data.get('identifier')!r}"
+                )
+        except json.JSONDecodeError as exc:
+            errors.append(f"invalid tauri.android.conf.json: {exc}")
 
     for cf in cargo_files:
         if not cf.is_file():

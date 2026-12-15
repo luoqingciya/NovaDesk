@@ -14,7 +14,7 @@ class AndroidManifestAuditTests(unittest.TestCase):
 
     def test_rejects_accessibility_and_media_projection(self):
         bad_accessibility = """<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.novadesk.client">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="cn.luoqingciya.NovaDesk.android">
   <uses-permission android:name="android.permission.INTERNET" />
   <uses-permission android:name="android.permission.BIND_ACCESSIBILITY_SERVICE" />
   <application><service android:name=".Acc" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" /></application>
@@ -22,11 +22,17 @@ class AndroidManifestAuditTests(unittest.TestCase):
         self.assertTrue(audit_manifest_xml(bad_accessibility))
 
         bad_projection = """<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.novadesk.client">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="cn.luoqingciya.NovaDesk.android">
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
   <application><service android:name=".Cap" android:foregroundServiceType="mediaProjection" /></application>
 </manifest>"""
         self.assertTrue(audit_manifest_xml(bad_projection))
+
+        bad_package = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.novadesk.client">
+  <uses-permission android:name="android.permission.INTERNET" />
+</manifest>"""
+        self.assertTrue(audit_manifest_xml(bad_package))
 
 
 if __name__ == "__main__":
