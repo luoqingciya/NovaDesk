@@ -80,8 +80,11 @@ export function App({ bridge: providedBridge }: AppProps) {
     <main className="app-shell">
       <header className="topbar">
         <div>
-          <h1>NovaDesk M0 Prototype</h1>
-          <small>Local Device: {snapshot.local_device_id}</small>
+          <h1>NovaDesk M1 Client</h1>
+          <small>
+            Local Device: {snapshot.local_device_id} · Key:{" "}
+            <code>{snapshot.device_fingerprint}</code>
+          </small>
         </div>
         <div className="badge-row" aria-label="Device capabilities">
           <span className="badge">Platform: {capabilities.platform}</span>

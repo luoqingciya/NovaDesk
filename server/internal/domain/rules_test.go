@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"crypto/ed25519"
 	"testing"
 	"time"
 )
@@ -31,6 +32,26 @@ func TestDeviceLeaseAndHostCapabilities(t *testing.T) {
 	}
 	if !linux.CanHost() || !linux.IsActive(now) {
 		t.Fatal("expected active linux host lease")
+	}
+}
+
+func TestVerifyRegisterProof(t *testing.T) {
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	pub := priv.Public().(ed25519.PublicKey)
+	sig := ed25519.Sign(priv, RegisterTranscript("linux-host-01", "nonce-1"))
+
+	if err := VerifyRegisterProof(pub, sig, "linux-host-01", "nonce-1"); err != nil {
+		t.Fatalf("expected valid proof, got %v", err)
+	}
+	if err := VerifyRegisterProof(pub, sig, "linux-host-01", "wrong-nonce"); err != ErrInvalidSignature {
+		t.Fatalf("expected ErrInvalidSignature for wrong nonce, got %v", err)
+	}
+	if err := VerifyRegisterProof([]byte{1, 2, 3}, sig, "linux-host-01", "nonce-1"); err != ErrInvalidSignature {
+		t.Fatalf("expected ErrInvalidSignature for short key, got %v", err)
 	}
 }
 

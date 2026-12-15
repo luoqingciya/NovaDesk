@@ -42,6 +42,7 @@ message HelloAck {
   uint32 selected_protocol_version = 1;
   bool accepted = 2;
   string server_version = 3;
+  string challenge_nonce = 4;
 }
 
 message RegisterRequest {
@@ -49,6 +50,7 @@ message RegisterRequest {
   bytes public_key = 2;
   DeviceCapabilities capabilities = 3;
   string nonce = 4;
+  bytes proof_signature = 5;
 }
 
 message RegisterResponse {
@@ -72,6 +74,7 @@ message CallRequest {
   string callee_device_id = 3;
   SessionScope requested_scope = 4;
   int64 expires_at_ms = 5;
+  bytes caller_public_key = 6;
 }
 
 message CallResponse {
@@ -85,6 +88,13 @@ message SessionEnd {
   string session_id = 1;
   EndReason reason = 2;
   string detail = 3;
+}
+
+message ErrorNotice {
+  string ref_message_id = 1;
+  string session_id = 2;
+  string code = 3;
+  string detail = 4;
 }
 
 message Envelope {
@@ -102,5 +112,6 @@ message Envelope {
     CallRequest call_request = 16;
     CallResponse call_response = 17;
     SessionEnd session_end = 18;
+    ErrorNotice error_notice = 19;
   }
 }

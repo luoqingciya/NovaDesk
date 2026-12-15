@@ -1,16 +1,21 @@
 package application
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"strings"
 	"time"
 
 	"github.com/luoqingciya/NovaDesk/server/internal/domain"
 )
 
+const DefaultMessageDedupTTL = 5 * time.Minute
+
 type LeaseStore interface {
 	UpsertLease(ctx context.Context, lease domain.DeviceLease) error
 	GetLease(ctx context.Context, deviceID string) (domain.DeviceLease, bool, error)
+	DeleteLease(ctx context.Context, deviceID string) error
 	DeleteExpiredLeases(ctx context.Context, now time.Time) (int, error)
 	CountActiveLeases(ctx context.Context, now time.Time) (int, error)
 }
@@ -19,7 +24,13 @@ type SessionStore interface {
 	CreateSession(ctx context.Context, session domain.SessionRecord) error
 	GetSession(ctx context.Context, sessionID string) (domain.SessionRecord, bool, error)
 	UpdateSession(ctx context.Context, session domain.SessionRecord) error
+	EndSessionsForDevice(ctx context.Context, deviceID string) ([]domain.SessionRecord, error)
+	ExpirePendingSessions(ctx context.Context, now time.Time) ([]domain.SessionRecord, error)
 	CountActiveSessions(ctx context.Context) (int, error)
+}
+
+type MessageDedupStore interface {
+	MarkMessageSeen(ctx context.Context, deviceID, messageID string, now time.Time, ttl time.Duration) (bool, error)
 }
 
 type VoucherStore interface {
@@ -31,6 +42,7 @@ type VoucherStore interface {
 type SignalService struct {
 	leases   LeaseStore
 	sessions SessionStore
+	dedup    MessageDedupStore
 	leaseTTL time.Duration
 	now      func() time.Time
 }
@@ -39,25 +51,40 @@ func NewSignalService(leases LeaseStore, sessions SessionStore, leaseTTL time.Du
 	if leaseTTL <= 0 {
 		leaseTTL = 60 * time.Second
 	}
+	var dedup MessageDedupStore
+	if d, ok := leases.(MessageDedupStore); ok {
+		dedup = d
+	}
 	return &SignalService{
 		leases:   leases,
 		sessions: sessions,
+		dedup:    dedup,
 		leaseTTL: leaseTTL,
 		now:      time.Now,
 	}
+}
+
+func (s *SignalService) WithDedupStore(dedup MessageDedupStore) *SignalService {
+	s.dedup = dedup
+	return s
 }
 
 func (s *SignalService) Register(ctx context.Context, deviceID string, pubKey []byte, caps domain.DeviceCapabilities) (domain.DeviceLease, error) {
 	if err := domain.ValidateDeviceID(deviceID); err != nil {
 		return domain.DeviceLease{}, err
 	}
-	if len(pubKey) == 0 {
-		return domain.DeviceLease{}, domain.ErrInvalidDeviceID
+	if len(pubKey) != ed25519.PublicKeySize {
+		return domain.DeviceLease{}, domain.ErrInvalidSignature
 	}
 	if caps.Platform == "android" {
 		caps.CanHost = false
 	}
 	now := s.now()
+	if existing, ok, err := s.leases.GetLease(ctx, deviceID); err != nil {
+		return domain.DeviceLease{}, err
+	} else if ok && existing.IsActive(now) && !bytes.Equal(existing.PublicKey, pubKey) {
+		return domain.DeviceLease{}, domain.ErrDeviceKeyMismatch
+	}
 	lease := domain.DeviceLease{
 		DeviceID:     deviceID,
 		PublicKey:    append([]byte(nil), pubKey...),
@@ -69,6 +96,37 @@ func (s *SignalService) Register(ctx context.Context, deviceID string, pubKey []
 		return domain.DeviceLease{}, err
 	}
 	return lease, nil
+}
+
+func (s *SignalService) RegisterWithProof(ctx context.Context, deviceID string, pubKey, sig []byte, nonce string, caps domain.DeviceCapabilities) (domain.DeviceLease, error) {
+	if err := domain.ValidateDeviceID(deviceID); err != nil {
+		return domain.DeviceLease{}, err
+	}
+	if err := domain.VerifyRegisterProof(pubKey, sig, deviceID, nonce); err != nil {
+		return domain.DeviceLease{}, err
+	}
+	return s.Register(ctx, deviceID, pubKey, caps)
+}
+
+func (s *SignalService) Unregister(ctx context.Context, deviceID string) ([]domain.SessionRecord, error) {
+	if err := s.leases.DeleteLease(ctx, deviceID); err != nil {
+		return nil, err
+	}
+	return s.sessions.EndSessionsForDevice(ctx, deviceID)
+}
+
+func (s *SignalService) CheckDuplicateMessage(ctx context.Context, deviceID, messageID string) error {
+	if s.dedup == nil || strings.TrimSpace(messageID) == "" {
+		return nil
+	}
+	seen, err := s.dedup.MarkMessageSeen(ctx, deviceID, messageID, s.now(), DefaultMessageDedupTTL)
+	if err != nil {
+		return err
+	}
+	if seen {
+		return domain.ErrDuplicateMessage
+	}
+	return nil
 }
 
 func (s *SignalService) Heartbeat(ctx context.Context, deviceID string) (domain.DeviceLease, error) {
@@ -139,7 +197,7 @@ func (s *SignalService) ForwardCall(ctx context.Context, sessionID, callerID, ca
 	return rec, nil
 }
 
-func (s *SignalService) RespondCall(ctx context.Context, sessionID string, decision domain.CallDecision, granted domain.SessionScope) (domain.SessionRecord, error) {
+func (s *SignalService) RespondCall(ctx context.Context, sessionID, actorID string, decision domain.CallDecision, granted domain.SessionScope) (domain.SessionRecord, error) {
 	rec, ok, err := s.sessions.GetSession(ctx, sessionID)
 	if err != nil {
 		return domain.SessionRecord{}, err
@@ -147,7 +205,14 @@ func (s *SignalService) RespondCall(ctx context.Context, sessionID string, decis
 	if !ok {
 		return domain.SessionRecord{}, domain.ErrSessionNotFound
 	}
+	if actorID != "" && rec.CalleeID != actorID {
+		return domain.SessionRecord{}, domain.ErrUnauthorized
+	}
+	if rec.Status != domain.StatusPending {
+		return domain.SessionRecord{}, domain.ErrSessionExpired
+	}
 	if err := rec.ApplyDecision(decision, granted, s.now()); err != nil {
+		_ = s.sessions.UpdateSession(ctx, rec)
 		return domain.SessionRecord{}, err
 	}
 	if err := s.sessions.UpdateSession(ctx, rec); err != nil {
@@ -156,7 +221,7 @@ func (s *SignalService) RespondCall(ctx context.Context, sessionID string, decis
 	return rec, nil
 }
 
-func (s *SignalService) EndSession(ctx context.Context, sessionID string) (domain.SessionRecord, error) {
+func (s *SignalService) EndSession(ctx context.Context, sessionID, actorID string) (domain.SessionRecord, error) {
 	rec, ok, err := s.sessions.GetSession(ctx, sessionID)
 	if err != nil {
 		return domain.SessionRecord{}, err
@@ -164,11 +229,22 @@ func (s *SignalService) EndSession(ctx context.Context, sessionID string) (domai
 	if !ok {
 		return domain.SessionRecord{}, domain.ErrSessionNotFound
 	}
+	if actorID != "" && rec.CallerID != actorID && rec.CalleeID != actorID {
+		return domain.SessionRecord{}, domain.ErrUnauthorized
+	}
 	rec.Status = domain.StatusEnded
 	if err := s.sessions.UpdateSession(ctx, rec); err != nil {
 		return domain.SessionRecord{}, err
 	}
 	return rec, nil
+}
+
+func (s *SignalService) ExpirePendingSessions(ctx context.Context) ([]domain.SessionRecord, error) {
+	return s.sessions.ExpirePendingSessions(ctx, s.now())
+}
+
+func (s *SignalService) GetLease(ctx context.Context, deviceID string) (domain.DeviceLease, bool, error) {
+	return s.leases.GetLease(ctx, deviceID)
 }
 
 func (s *SignalService) Stats(ctx context.Context) (activeLeases int, activeSessions int, err error) {
@@ -182,6 +258,14 @@ func (s *SignalService) Stats(ctx context.Context) (activeLeases int, activeSess
 	}
 	activeSessions, err = s.sessions.CountActiveSessions(ctx)
 	return activeLeases, activeSessions, err
+}
+
+func (s *SignalService) LeaseTTL() time.Duration {
+	return s.leaseTTL
+}
+
+func (s *SignalService) Now() time.Time {
+	return s.now()
 }
 
 type RelayService struct {

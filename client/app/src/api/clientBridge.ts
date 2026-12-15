@@ -24,6 +24,7 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
   let seq = 1;
   let state: ClientSnapshot = {
     local_device_id: initialCanHost ? "linux-desk-01" : "android-ctrl-01",
+    device_fingerprint: "0102-0304-0506-0708",
     online: true,
     capabilities: {
       can_control: true,

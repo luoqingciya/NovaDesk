@@ -1,0 +1,276 @@
+use crate::identity::DeviceKeypair;
+use crate::TransportError;
+use futures_util::{SinkExt, StreamExt};
+use novadesk_domain::{CallDecision, DeviceCapabilities, DeviceId, EndReason, SessionScope};
+use novadesk_protocol::{
+    decode_and_validate_envelope, encode_envelope, pb, to_pb_capabilities, to_pb_decision,
+    to_pb_end_reason, to_pb_scope, PROTOCOL_VERSION_V1,
+};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+
+type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub struct SignalingClient {
+    ws: WsStream,
+    device_id: Option<DeviceId>,
+    keypair: DeviceKeypair,
+    lease_ttl_seconds: u32,
+    msg_seq: AtomicU64,
+}
+
+impl SignalingClient {
+    pub async fn connect_raw(url: &str, keypair: DeviceKeypair) -> Result<Self, TransportError> {
+        let (ws, _) = connect_async(url)
+            .await
+            .map_err(|e| TransportError::WebSocket(e.to_string()))?;
+        Ok(Self {
+            ws,
+            device_id: None,
+            keypair,
+            lease_ttl_seconds: 0,
+            msg_seq: AtomicU64::new(1),
+        })
+    }
+
+    pub async fn connect_and_register(
+        url: &str,
+        device_id: DeviceId,
+        capabilities: DeviceCapabilities,
+        keypair: DeviceKeypair,
+    ) -> Result<Self, TransportError> {
+        let mut client = Self::connect_raw(url, keypair).await?;
+        let hello = client.build_envelope(pb::envelope::Payload::Hello(pb::Hello {
+            min_protocol_version: PROTOCOL_VERSION_V1,
+            max_protocol_version: PROTOCOL_VERSION_V1,
+            client_version: "0.1.0-m1".to_string(),
+        }));
+        client.send_raw_envelope(&hello).await?;
+
+        let ack_env = client.recv_envelope(Duration::from_secs(5)).await?;
+        let nonce = match ack_env.payload {
+            Some(pb::envelope::Payload::HelloAck(ack)) if ack.accepted => ack.challenge_nonce,
+            Some(pb::envelope::Payload::HelloAck(_)) => {
+                return Err(TransportError::RegistrationRejected(
+                    "hello_rejected".to_string(),
+                ))
+            }
+            _ => {
+                return Err(TransportError::UnexpectedResponse(
+                    "expected HelloAck".to_string(),
+                ))
+            }
+        };
+
+        let sig = client.keypair.sign_register(device_id.as_str(), &nonce);
+        let reg = client.build_envelope(pb::envelope::Payload::RegisterRequest(
+            pb::RegisterRequest {
+                device_id: device_id.as_str().to_string(),
+                public_key: client.keypair.public_key_bytes(),
+                capabilities: Some(to_pb_capabilities(&capabilities)),
+                nonce,
+                proof_signature: sig,
+            },
+        ));
+        client.send_raw_envelope(&reg).await?;
+
+        let reg_env = client.recv_envelope(Duration::from_secs(5)).await?;
+        match reg_env.payload {
+            Some(pb::envelope::Payload::RegisterResponse(resp)) if resp.accepted => {
+                client.device_id = Some(device_id);
+                client.lease_ttl_seconds = resp.lease_ttl_seconds;
+                Ok(client)
+            }
+            Some(pb::envelope::Payload::RegisterResponse(resp)) => {
+                Err(TransportError::RegistrationRejected(resp.error_code))
+            }
+            Some(pb::envelope::Payload::ErrorNotice(err)) => {
+                Err(TransportError::RegistrationRejected(err.code))
+            }
+            _ => Err(TransportError::UnexpectedResponse(
+                "expected RegisterResponse".to_string(),
+            )),
+        }
+    }
+
+    pub fn lease_ttl_seconds(&self) -> u32 {
+        self.lease_ttl_seconds
+    }
+
+    pub fn device_id(&self) -> Option<&DeviceId> {
+        self.device_id.as_ref()
+    }
+
+    pub fn next_message_id(&self, prefix: &str) -> String {
+        let seq = self.msg_seq.fetch_add(1, Ordering::Relaxed);
+        let dev = self
+            .device_id
+            .as_ref()
+            .map(DeviceId::as_str)
+            .unwrap_or("anon");
+        format!("{prefix}-{dev}-{seq}")
+    }
+
+    pub fn build_envelope(&self, payload: pb::envelope::Payload) -> pb::Envelope {
+        self.build_envelope_with_id(self.next_message_id("msg"), payload)
+    }
+
+    pub fn build_envelope_with_id(
+        &self,
+        message_id: String,
+        payload: pb::envelope::Payload,
+    ) -> pb::Envelope {
+        pb::Envelope {
+            protocol_version: PROTOCOL_VERSION_V1,
+            message_id,
+            timestamp_ms: now_ms(),
+            payload: Some(payload),
+        }
+    }
+
+    pub async fn send_raw_envelope(&mut self, env: &pb::Envelope) -> Result<(), TransportError> {
+        let bytes = encode_envelope(env);
+        self.ws
+            .send(Message::Binary(bytes.into()))
+            .await
+            .map_err(|e| TransportError::WebSocket(e.to_string()))
+    }
+
+    pub async fn heartbeat(&mut self) -> Result<pb::HeartbeatResponse, TransportError> {
+        let dev = self
+            .device_id
+            .as_ref()
+            .ok_or(TransportError::NotRegistered)?
+            .as_str()
+            .to_string();
+        let env = self.build_envelope(pb::envelope::Payload::HeartbeatRequest(
+            pb::HeartbeatRequest { device_id: dev },
+        ));
+        self.send_raw_envelope(&env).await?;
+        let resp = self.recv_envelope(Duration::from_secs(5)).await?;
+        match resp.payload {
+            Some(pb::envelope::Payload::HeartbeatResponse(hb)) => Ok(hb),
+            Some(pb::envelope::Payload::ErrorNotice(err)) => Err(TransportError::ServerError {
+                code: err.code,
+                detail: err.detail,
+            }),
+            _ => Err(TransportError::UnexpectedResponse(
+                "expected HeartbeatResponse".to_string(),
+            )),
+        }
+    }
+
+    pub async fn send_call(
+        &mut self,
+        session_id: &str,
+        callee: &DeviceId,
+        requested_scope: SessionScope,
+        ttl: Duration,
+    ) -> Result<(), TransportError> {
+        let msg_id = self.next_message_id("call");
+        self.send_call_with_id(msg_id, session_id, callee, requested_scope, ttl)
+            .await
+    }
+
+    pub async fn send_call_with_id(
+        &mut self,
+        message_id: String,
+        session_id: &str,
+        callee: &DeviceId,
+        requested_scope: SessionScope,
+        ttl: Duration,
+    ) -> Result<(), TransportError> {
+        let caller = self
+            .device_id
+            .as_ref()
+            .ok_or(TransportError::NotRegistered)?
+            .as_str()
+            .to_string();
+        let expires_at_ms = now_ms() + ttl.as_millis() as i64;
+        let env = self.build_envelope_with_id(
+            message_id,
+            pb::envelope::Payload::CallRequest(pb::CallRequest {
+                session_id: session_id.to_string(),
+                caller_device_id: caller,
+                callee_device_id: callee.as_str().to_string(),
+                requested_scope: to_pb_scope(requested_scope),
+                expires_at_ms,
+                caller_public_key: self.keypair.public_key_bytes(),
+            }),
+        );
+        self.send_raw_envelope(&env).await
+    }
+
+    pub async fn send_call_response(
+        &mut self,
+        session_id: &str,
+        decision: CallDecision,
+        granted_scope: Option<SessionScope>,
+        reason: &str,
+    ) -> Result<(), TransportError> {
+        let granted = match granted_scope {
+            Some(s) => to_pb_scope(s),
+            None => pb::SessionScope::Unspecified as i32,
+        };
+        let env = self.build_envelope(pb::envelope::Payload::CallResponse(pb::CallResponse {
+            session_id: session_id.to_string(),
+            decision: to_pb_decision(decision),
+            granted_scope: granted,
+            reason: reason.to_string(),
+        }));
+        self.send_raw_envelope(&env).await
+    }
+
+    pub async fn send_session_end(
+        &mut self,
+        session_id: &str,
+        reason: EndReason,
+        detail: &str,
+    ) -> Result<(), TransportError> {
+        let env = self.build_envelope(pb::envelope::Payload::SessionEnd(pb::SessionEnd {
+            session_id: session_id.to_string(),
+            reason: to_pb_end_reason(reason),
+            detail: detail.to_string(),
+        }));
+        self.send_raw_envelope(&env).await
+    }
+
+    pub async fn recv_envelope(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<pb::Envelope, TransportError> {
+        let fut = async {
+            while let Some(item) = self.ws.next().await {
+                let msg = item.map_err(|e| TransportError::WebSocket(e.to_string()))?;
+                match msg {
+                    Message::Binary(data) => {
+                        return decode_and_validate_envelope(&data).map_err(TransportError::from);
+                    }
+                    Message::Close(_) => return Err(TransportError::Closed),
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    Message::Text(_) | Message::Frame(_) => continue,
+                }
+            }
+            Err(TransportError::Closed)
+        };
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| TransportError::Timeout)?
+    }
+
+    pub async fn close(mut self) -> Result<(), TransportError> {
+        self.ws
+            .close(None)
+            .await
+            .map_err(|e| TransportError::WebSocket(e.to_string()))
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}

@@ -305,6 +305,7 @@ type HelloAck struct {
 	SelectedProtocolVersion uint32                 `protobuf:"varint,1,opt,name=selected_protocol_version,json=selectedProtocolVersion,proto3" json:"selected_protocol_version,omitempty"`
 	Accepted                bool                   `protobuf:"varint,2,opt,name=accepted,proto3" json:"accepted,omitempty"`
 	ServerVersion           string                 `protobuf:"bytes,3,opt,name=server_version,json=serverVersion,proto3" json:"server_version,omitempty"`
+	ChallengeNonce          string                 `protobuf:"bytes,4,opt,name=challenge_nonce,json=challengeNonce,proto3" json:"challenge_nonce,omitempty"`
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
@@ -360,14 +361,22 @@ func (x *HelloAck) GetServerVersion() string {
 	return ""
 }
 
+func (x *HelloAck) GetChallengeNonce() string {
+	if x != nil {
+		return x.ChallengeNonce
+	}
+	return ""
+}
+
 type RegisterRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	DeviceId      string                 `protobuf:"bytes,1,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
-	PublicKey     []byte                 `protobuf:"bytes,2,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
-	Capabilities  *DeviceCapabilities    `protobuf:"bytes,3,opt,name=capabilities,proto3" json:"capabilities,omitempty"`
-	Nonce         string                 `protobuf:"bytes,4,opt,name=nonce,proto3" json:"nonce,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	DeviceId       string                 `protobuf:"bytes,1,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
+	PublicKey      []byte                 `protobuf:"bytes,2,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
+	Capabilities   *DeviceCapabilities    `protobuf:"bytes,3,opt,name=capabilities,proto3" json:"capabilities,omitempty"`
+	Nonce          string                 `protobuf:"bytes,4,opt,name=nonce,proto3" json:"nonce,omitempty"`
+	ProofSignature []byte                 `protobuf:"bytes,5,opt,name=proof_signature,json=proofSignature,proto3" json:"proof_signature,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RegisterRequest) Reset() {
@@ -426,6 +435,13 @@ func (x *RegisterRequest) GetNonce() string {
 		return x.Nonce
 	}
 	return ""
+}
+
+func (x *RegisterRequest) GetProofSignature() []byte {
+	if x != nil {
+		return x.ProofSignature
+	}
+	return nil
 }
 
 type RegisterResponse struct {
@@ -585,14 +601,15 @@ func (x *HeartbeatResponse) GetServerTimeMs() int64 {
 }
 
 type CallRequest struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	SessionId      string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	CallerDeviceId string                 `protobuf:"bytes,2,opt,name=caller_device_id,json=callerDeviceId,proto3" json:"caller_device_id,omitempty"`
-	CalleeDeviceId string                 `protobuf:"bytes,3,opt,name=callee_device_id,json=calleeDeviceId,proto3" json:"callee_device_id,omitempty"`
-	RequestedScope SessionScope           `protobuf:"varint,4,opt,name=requested_scope,json=requestedScope,proto3,enum=novadesk.v1.SessionScope" json:"requested_scope,omitempty"`
-	ExpiresAtMs    int64                  `protobuf:"varint,5,opt,name=expires_at_ms,json=expiresAtMs,proto3" json:"expires_at_ms,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	SessionId       string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	CallerDeviceId  string                 `protobuf:"bytes,2,opt,name=caller_device_id,json=callerDeviceId,proto3" json:"caller_device_id,omitempty"`
+	CalleeDeviceId  string                 `protobuf:"bytes,3,opt,name=callee_device_id,json=calleeDeviceId,proto3" json:"callee_device_id,omitempty"`
+	RequestedScope  SessionScope           `protobuf:"varint,4,opt,name=requested_scope,json=requestedScope,proto3,enum=novadesk.v1.SessionScope" json:"requested_scope,omitempty"`
+	ExpiresAtMs     int64                  `protobuf:"varint,5,opt,name=expires_at_ms,json=expiresAtMs,proto3" json:"expires_at_ms,omitempty"`
+	CallerPublicKey []byte                 `protobuf:"bytes,6,opt,name=caller_public_key,json=callerPublicKey,proto3" json:"caller_public_key,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *CallRequest) Reset() {
@@ -658,6 +675,13 @@ func (x *CallRequest) GetExpiresAtMs() int64 {
 		return x.ExpiresAtMs
 	}
 	return 0
+}
+
+func (x *CallRequest) GetCallerPublicKey() []byte {
+	if x != nil {
+		return x.CallerPublicKey
+	}
+	return nil
 }
 
 type CallResponse struct {
@@ -788,6 +812,74 @@ func (x *SessionEnd) GetDetail() string {
 	return ""
 }
 
+type ErrorNotice struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RefMessageId  string                 `protobuf:"bytes,1,opt,name=ref_message_id,json=refMessageId,proto3" json:"ref_message_id,omitempty"`
+	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Code          string                 `protobuf:"bytes,3,opt,name=code,proto3" json:"code,omitempty"`
+	Detail        string                 `protobuf:"bytes,4,opt,name=detail,proto3" json:"detail,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ErrorNotice) Reset() {
+	*x = ErrorNotice{}
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ErrorNotice) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ErrorNotice) ProtoMessage() {}
+
+func (x *ErrorNotice) ProtoReflect() protoreflect.Message {
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ErrorNotice.ProtoReflect.Descriptor instead.
+func (*ErrorNotice) Descriptor() ([]byte, []int) {
+	return file_novadesk_v1_signaling_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *ErrorNotice) GetRefMessageId() string {
+	if x != nil {
+		return x.RefMessageId
+	}
+	return ""
+}
+
+func (x *ErrorNotice) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *ErrorNotice) GetCode() string {
+	if x != nil {
+		return x.Code
+	}
+	return ""
+}
+
+func (x *ErrorNotice) GetDetail() string {
+	if x != nil {
+		return x.Detail
+	}
+	return ""
+}
+
 type Envelope struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	ProtocolVersion uint32                 `protobuf:"varint,1,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
@@ -804,6 +896,7 @@ type Envelope struct {
 	//	*Envelope_CallRequest
 	//	*Envelope_CallResponse
 	//	*Envelope_SessionEnd
+	//	*Envelope_ErrorNotice
 	Payload       isEnvelope_Payload `protobuf_oneof:"payload"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -811,7 +904,7 @@ type Envelope struct {
 
 func (x *Envelope) Reset() {
 	*x = Envelope{}
-	mi := &file_novadesk_v1_signaling_proto_msgTypes[10]
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -823,7 +916,7 @@ func (x *Envelope) String() string {
 func (*Envelope) ProtoMessage() {}
 
 func (x *Envelope) ProtoReflect() protoreflect.Message {
-	mi := &file_novadesk_v1_signaling_proto_msgTypes[10]
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -836,7 +929,7 @@ func (x *Envelope) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Envelope.ProtoReflect.Descriptor instead.
 func (*Envelope) Descriptor() ([]byte, []int) {
-	return file_novadesk_v1_signaling_proto_rawDescGZIP(), []int{10}
+	return file_novadesk_v1_signaling_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *Envelope) GetProtocolVersion() uint32 {
@@ -948,6 +1041,15 @@ func (x *Envelope) GetSessionEnd() *SessionEnd {
 	return nil
 }
 
+func (x *Envelope) GetErrorNotice() *ErrorNotice {
+	if x != nil {
+		if x, ok := x.Payload.(*Envelope_ErrorNotice); ok {
+			return x.ErrorNotice
+		}
+	}
+	return nil
+}
+
 type isEnvelope_Payload interface {
 	isEnvelope_Payload()
 }
@@ -988,6 +1090,10 @@ type Envelope_SessionEnd struct {
 	SessionEnd *SessionEnd `protobuf:"bytes,18,opt,name=session_end,json=sessionEnd,proto3,oneof"`
 }
 
+type Envelope_ErrorNotice struct {
+	ErrorNotice *ErrorNotice `protobuf:"bytes,19,opt,name=error_notice,json=errorNotice,proto3,oneof"`
+}
+
 func (*Envelope_Hello) isEnvelope_Payload() {}
 
 func (*Envelope_HelloAck) isEnvelope_Payload() {}
@@ -1006,6 +1112,8 @@ func (*Envelope_CallResponse) isEnvelope_Payload() {}
 
 func (*Envelope_SessionEnd) isEnvelope_Payload() {}
 
+func (*Envelope_ErrorNotice) isEnvelope_Payload() {}
+
 var File_novadesk_v1_signaling_proto protoreflect.FileDescriptor
 
 const file_novadesk_v1_signaling_proto_rawDesc = "" +
@@ -1019,17 +1127,19 @@ const file_novadesk_v1_signaling_proto_rawDesc = "" +
 	"\x05Hello\x120\n" +
 	"\x14min_protocol_version\x18\x01 \x01(\rR\x12minProtocolVersion\x120\n" +
 	"\x14max_protocol_version\x18\x02 \x01(\rR\x12maxProtocolVersion\x12%\n" +
-	"\x0eclient_version\x18\x03 \x01(\tR\rclientVersion\"\x89\x01\n" +
+	"\x0eclient_version\x18\x03 \x01(\tR\rclientVersion\"\xb2\x01\n" +
 	"\bHelloAck\x12:\n" +
 	"\x19selected_protocol_version\x18\x01 \x01(\rR\x17selectedProtocolVersion\x12\x1a\n" +
 	"\baccepted\x18\x02 \x01(\bR\baccepted\x12%\n" +
-	"\x0eserver_version\x18\x03 \x01(\tR\rserverVersion\"\xa8\x01\n" +
+	"\x0eserver_version\x18\x03 \x01(\tR\rserverVersion\x12'\n" +
+	"\x0fchallenge_nonce\x18\x04 \x01(\tR\x0echallengeNonce\"\xd1\x01\n" +
 	"\x0fRegisterRequest\x12\x1b\n" +
 	"\tdevice_id\x18\x01 \x01(\tR\bdeviceId\x12\x1d\n" +
 	"\n" +
 	"public_key\x18\x02 \x01(\fR\tpublicKey\x12C\n" +
 	"\fcapabilities\x18\x03 \x01(\v2\x1f.novadesk.v1.DeviceCapabilitiesR\fcapabilities\x12\x14\n" +
-	"\x05nonce\x18\x04 \x01(\tR\x05nonce\"y\n" +
+	"\x05nonce\x18\x04 \x01(\tR\x05nonce\x12'\n" +
+	"\x0fproof_signature\x18\x05 \x01(\fR\x0eproofSignature\"y\n" +
 	"\x10RegisterResponse\x12\x1a\n" +
 	"\baccepted\x18\x01 \x01(\bR\baccepted\x12*\n" +
 	"\x11lease_ttl_seconds\x18\x02 \x01(\rR\x0fleaseTtlSeconds\x12\x1d\n" +
@@ -1039,14 +1149,15 @@ const file_novadesk_v1_signaling_proto_rawDesc = "" +
 	"\tdevice_id\x18\x01 \x01(\tR\bdeviceId\"e\n" +
 	"\x11HeartbeatResponse\x12*\n" +
 	"\x11lease_ttl_seconds\x18\x01 \x01(\rR\x0fleaseTtlSeconds\x12$\n" +
-	"\x0eserver_time_ms\x18\x02 \x01(\x03R\fserverTimeMs\"\xe8\x01\n" +
+	"\x0eserver_time_ms\x18\x02 \x01(\x03R\fserverTimeMs\"\x94\x02\n" +
 	"\vCallRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12(\n" +
 	"\x10caller_device_id\x18\x02 \x01(\tR\x0ecallerDeviceId\x12(\n" +
 	"\x10callee_device_id\x18\x03 \x01(\tR\x0ecalleeDeviceId\x12B\n" +
 	"\x0frequested_scope\x18\x04 \x01(\x0e2\x19.novadesk.v1.SessionScopeR\x0erequestedScope\x12\"\n" +
-	"\rexpires_at_ms\x18\x05 \x01(\x03R\vexpiresAtMs\"\xbc\x01\n" +
+	"\rexpires_at_ms\x18\x05 \x01(\x03R\vexpiresAtMs\x12*\n" +
+	"\x11caller_public_key\x18\x06 \x01(\fR\x0fcallerPublicKey\"\xbc\x01\n" +
 	"\fCallResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x125\n" +
@@ -1058,7 +1169,13 @@ const file_novadesk_v1_signaling_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12.\n" +
 	"\x06reason\x18\x02 \x01(\x0e2\x16.novadesk.v1.EndReasonR\x06reason\x12\x16\n" +
-	"\x06detail\x18\x03 \x01(\tR\x06detail\"\xd9\x05\n" +
+	"\x06detail\x18\x03 \x01(\tR\x06detail\"~\n" +
+	"\vErrorNotice\x12$\n" +
+	"\x0eref_message_id\x18\x01 \x01(\tR\frefMessageId\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x02 \x01(\tR\tsessionId\x12\x12\n" +
+	"\x04code\x18\x03 \x01(\tR\x04code\x12\x16\n" +
+	"\x06detail\x18\x04 \x01(\tR\x06detail\"\x98\x06\n" +
 	"\bEnvelope\x12)\n" +
 	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x12\x1d\n" +
 	"\n" +
@@ -1074,7 +1191,8 @@ const file_novadesk_v1_signaling_proto_rawDesc = "" +
 	"\fcall_request\x18\x10 \x01(\v2\x18.novadesk.v1.CallRequestH\x00R\vcallRequest\x12@\n" +
 	"\rcall_response\x18\x11 \x01(\v2\x19.novadesk.v1.CallResponseH\x00R\fcallResponse\x12:\n" +
 	"\vsession_end\x18\x12 \x01(\v2\x17.novadesk.v1.SessionEndH\x00R\n" +
-	"sessionEndB\t\n" +
+	"sessionEnd\x12=\n" +
+	"\ferror_notice\x18\x13 \x01(\v2\x18.novadesk.v1.ErrorNoticeH\x00R\verrorNoticeB\t\n" +
 	"\apayload*e\n" +
 	"\fSessionScope\x12\x1d\n" +
 	"\x19SESSION_SCOPE_UNSPECIFIED\x10\x00\x12\x1b\n" +
@@ -1106,7 +1224,7 @@ func file_novadesk_v1_signaling_proto_rawDescGZIP() []byte {
 }
 
 var file_novadesk_v1_signaling_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_novadesk_v1_signaling_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_novadesk_v1_signaling_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_novadesk_v1_signaling_proto_goTypes = []any{
 	(SessionScope)(0),          // 0: novadesk.v1.SessionScope
 	(CallDecision)(0),          // 1: novadesk.v1.CallDecision
@@ -1121,7 +1239,8 @@ var file_novadesk_v1_signaling_proto_goTypes = []any{
 	(*CallRequest)(nil),        // 10: novadesk.v1.CallRequest
 	(*CallResponse)(nil),       // 11: novadesk.v1.CallResponse
 	(*SessionEnd)(nil),         // 12: novadesk.v1.SessionEnd
-	(*Envelope)(nil),           // 13: novadesk.v1.Envelope
+	(*ErrorNotice)(nil),        // 13: novadesk.v1.ErrorNotice
+	(*Envelope)(nil),           // 14: novadesk.v1.Envelope
 }
 var file_novadesk_v1_signaling_proto_depIdxs = []int32{
 	3,  // 0: novadesk.v1.RegisterRequest.capabilities:type_name -> novadesk.v1.DeviceCapabilities
@@ -1138,11 +1257,12 @@ var file_novadesk_v1_signaling_proto_depIdxs = []int32{
 	10, // 11: novadesk.v1.Envelope.call_request:type_name -> novadesk.v1.CallRequest
 	11, // 12: novadesk.v1.Envelope.call_response:type_name -> novadesk.v1.CallResponse
 	12, // 13: novadesk.v1.Envelope.session_end:type_name -> novadesk.v1.SessionEnd
-	14, // [14:14] is the sub-list for method output_type
-	14, // [14:14] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	14, // [14:14] is the sub-list for extension extendee
-	0,  // [0:14] is the sub-list for field type_name
+	13, // 14: novadesk.v1.Envelope.error_notice:type_name -> novadesk.v1.ErrorNotice
+	15, // [15:15] is the sub-list for method output_type
+	15, // [15:15] is the sub-list for method input_type
+	15, // [15:15] is the sub-list for extension type_name
+	15, // [15:15] is the sub-list for extension extendee
+	0,  // [0:15] is the sub-list for field type_name
 }
 
 func init() { file_novadesk_v1_signaling_proto_init() }
@@ -1150,7 +1270,7 @@ func file_novadesk_v1_signaling_proto_init() {
 	if File_novadesk_v1_signaling_proto != nil {
 		return
 	}
-	file_novadesk_v1_signaling_proto_msgTypes[10].OneofWrappers = []any{
+	file_novadesk_v1_signaling_proto_msgTypes[11].OneofWrappers = []any{
 		(*Envelope_Hello)(nil),
 		(*Envelope_HelloAck)(nil),
 		(*Envelope_RegisterRequest)(nil),
@@ -1160,6 +1280,7 @@ func file_novadesk_v1_signaling_proto_init() {
 		(*Envelope_CallRequest)(nil),
 		(*Envelope_CallResponse)(nil),
 		(*Envelope_SessionEnd)(nil),
+		(*Envelope_ErrorNotice)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -1167,7 +1288,7 @@ func file_novadesk_v1_signaling_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_novadesk_v1_signaling_proto_rawDesc), len(file_novadesk_v1_signaling_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   11,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

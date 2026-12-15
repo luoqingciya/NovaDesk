@@ -68,6 +68,14 @@ func (s *Server) Handler() http.Handler {
 	return s.mux
 }
 
+func (s *Server) Handle(pattern string, handler http.Handler) {
+	s.mux.Handle(pattern, handler)
+}
+
+func (s *Server) HandleFunc(pattern string, handler http.HandlerFunc) {
+	s.mux.HandleFunc(pattern, handler)
+}
+
 func (s *Server) SetReady(ready bool) {
 	s.ready.Store(ready)
 }

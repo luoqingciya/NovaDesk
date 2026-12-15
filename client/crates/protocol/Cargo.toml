@@ -6,6 +6,7 @@ license.workspace = true
 build = "build.rs"
 
 [dependencies]
+ed25519-dalek = { workspace = true }
 novadesk-domain = { path = "../domain" }
 prost = { workspace = true }
 protoc-bin-vendored = { workspace = true }

@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,7 +11,14 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const ProtocolVersionV1 uint32 = 1
+const (
+	ProtocolVersionV1        uint32 = 1
+	RegisterTranscriptPrefix        = "novadesk-register-v1:"
+)
+
+func RegisterTranscript(deviceID, nonce string) []byte {
+	return []byte(RegisterTranscriptPrefix + deviceID + ":" + nonce)
+}
 
 var (
 	ErrUnsupportedVersion = errors.New("unsupported protocol version")
@@ -64,8 +72,11 @@ func ValidateEnvelope(env *protocolv1.Envelope) error {
 		if strings.TrimSpace(req.DeviceId) == "" {
 			return fmt.Errorf("%w: register_request.device_id", ErrInvalidField)
 		}
-		if len(req.PublicKey) == 0 {
-			return fmt.Errorf("%w: register_request.public_key", ErrInvalidField)
+		if len(req.PublicKey) != ed25519.PublicKeySize {
+			return fmt.Errorf("%w: register_request.public_key must be 32 bytes", ErrInvalidField)
+		}
+		if len(req.ProofSignature) != 0 && len(req.ProofSignature) != ed25519.SignatureSize {
+			return fmt.Errorf("%w: register_request.proof_signature must be 64 bytes", ErrInvalidField)
 		}
 		if req.Capabilities == nil {
 			return fmt.Errorf("%w: register_request.capabilities", ErrInvalidField)
@@ -118,6 +129,11 @@ func ValidateEnvelope(env *protocolv1.Envelope) error {
 		if end.Reason == protocolv1.EndReason_END_REASON_UNSPECIFIED {
 			return fmt.Errorf("%w: session_end.reason", ErrInvalidField)
 		}
+	case *protocolv1.Envelope_ErrorNotice:
+		errNotice := p.ErrorNotice
+		if strings.TrimSpace(errNotice.Code) == "" {
+			return fmt.Errorf("%w: error_notice.code", ErrInvalidField)
+		}
 	default:
 		return ErrMissingPayload
 	}
@@ -145,6 +161,14 @@ func CapabilitiesFromPB(caps *protocolv1.DeviceCapabilities) (domain.DeviceCapab
 }
 
 func CanonicalValidSamples() map[string]*protocolv1.Envelope {
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	privKey := ed25519.NewKeyFromSeed(seed)
+	pubKey := privKey.Public().(ed25519.PublicKey)
+	sig := ed25519.Sign(privKey, RegisterTranscript("linux-host-01", "nonce-abc"))
+
 	return map[string]*protocolv1.Envelope{
 		"hello_v1": {
 			ProtocolVersion: ProtocolVersionV1,
@@ -167,6 +191,7 @@ func CanonicalValidSamples() map[string]*protocolv1.Envelope {
 					SelectedProtocolVersion: 1,
 					Accepted:                true,
 					ServerVersion:           "0.1.0-m0",
+					ChallengeNonce:          "nonce-abc",
 				},
 			},
 		},
@@ -177,13 +202,14 @@ func CanonicalValidSamples() map[string]*protocolv1.Envelope {
 			Payload: &protocolv1.Envelope_RegisterRequest{
 				RegisterRequest: &protocolv1.RegisterRequest{
 					DeviceId:  "linux-host-01",
-					PublicKey: []byte{1, 2, 3, 4, 5, 6, 7, 8},
+					PublicKey: append([]byte(nil), pubKey...),
 					Capabilities: &protocolv1.DeviceCapabilities{
 						CanControl: true,
 						CanHost:    true,
 						Platform:   "linux",
 					},
-					Nonce: "nonce-abc",
+					Nonce:          "nonce-abc",
+					ProofSignature: sig,
 				},
 			},
 		},
@@ -225,11 +251,12 @@ func CanonicalValidSamples() map[string]*protocolv1.Envelope {
 			TimestampMs:     1765800010000,
 			Payload: &protocolv1.Envelope_CallRequest{
 				CallRequest: &protocolv1.CallRequest{
-					SessionId:      "sess-m0-001",
-					CallerDeviceId: "android-ctrl-01",
-					CalleeDeviceId: "linux-host-01",
-					RequestedScope: protocolv1.SessionScope_SESSION_SCOPE_CONTROL,
-					ExpiresAtMs:    1765800040000,
+					SessionId:       "sess-m0-001",
+					CallerDeviceId:  "android-ctrl-01",
+					CalleeDeviceId:  "linux-host-01",
+					RequestedScope:  protocolv1.SessionScope_SESSION_SCOPE_CONTROL,
+					ExpiresAtMs:     1765800040000,
+					CallerPublicKey: append([]byte(nil), pubKey...),
 				},
 			},
 		},
@@ -255,6 +282,19 @@ func CanonicalValidSamples() map[string]*protocolv1.Envelope {
 					SessionId: "sess-m0-001",
 					Reason:    protocolv1.EndReason_END_REASON_REVOKED,
 					Detail:    "user revoked session",
+				},
+			},
+		},
+		"error_notice_offline": {
+			ProtocolVersion: ProtocolVersionV1,
+			MessageId:       "msg-err-1",
+			TimestampMs:     1765800060000,
+			Payload: &protocolv1.Envelope_ErrorNotice{
+				ErrorNotice: &protocolv1.ErrorNotice{
+					RefMessageId: "msg-call-2",
+					SessionId:    "sess-m1-002",
+					Code:         "device_offline",
+					Detail:       "target device is offline",
 				},
 			},
 		},

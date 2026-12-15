@@ -2,7 +2,7 @@
 
 可自托管的跨平台远程桌面项目。客户端采用 Rust + Tauri 2，服务端采用 Go，二者与协议定义在同一个仓库维护。
 
-**当前处于 M0 工程与平台原型阶段**：已建立跨语言 Protobuf v1 契约、客户端领域/应用/媒体/Linux 探测模块、Tauri 2 与 React 19 原型界面、Go `signal` / `relay` 双入口与 Docker Compose 环境，以及 GitHub Actions CI 工作流。音视频真实传输、端到端加密与各平台输入注入按后续里程碑（M1–M6）推进。
+**当前处于 M1 信令与授权阶段**：已完成跨语言 Protobuf v1 契约、Ed25519 设备身份证明、Go `signal` WebSocket 信令撮合中心（含去重、超时清扫与断线通知）、Rust `novadesk-transport` 异步客户端以及 8 项 Rust ↔ Go 跨进程端到端测试。中继转发与媒体通道将在 M2 推进。
 
 ## 文档索引
 
@@ -10,6 +10,7 @@
 - [首发开发计划](docs/roadmap.md) — 平台范围、里程碑和验收条件
 - [测试与发布流水线](docs/ci.md) — CI 阶段检查、变更范围与发布条件
 - [M0 原型评测报告](docs/m0-prototype-report.md) — Linux x86_64 基准、平台验证状态矩阵与初步门槛
+- [M1 信令与授权报告](docs/m1-signaling-report.md) — Ed25519 注册鉴权、WebSocket 撮合与跨进程 E2E 测试
 - [ADR-0001 技术选型](docs/adr/0001-m0-tech-selection.md) — M0 技术选型与后续候选路径
 - [服务端 Docker Compose 部署](deploy/docker/README.md) — `signal` 与 `relay` 容器运行说明
 
@@ -37,7 +38,10 @@ cd client/app && pnpm install && pnpm typecheck && pnpm lint && pnpm test && pnp
 # 5. Rust 全工作区格式化、Clippy 与测试（需先完成第 4 步生成 dist/）
 cd client && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 
-# 6. Docker Compose 容器构建与健康检查冒烟测试
+# 6. 跨进程 Rust <-> Go 端到端信令测试
+./scripts/e2e/signaling-e2e.sh
+
+# 7. Docker Compose 容器构建与健康检查冒烟测试
 ./scripts/deploy/compose-smoke.sh
 ```
 
