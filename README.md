@@ -1,33 +1,156 @@
 # NovaDesk
 
-可自托管的跨平台远程桌面项目。客户端采用 Rust + Tauri 2，服务端采用 Go，二者与协议定义在同一个仓库维护。
+**NovaDesk** 是一个可自托管的开源跨平台一对一远程桌面项目，客户端基于 **Rust + Tauri 2 + React 19** 构建，服务端基于 **Go** 实现，客户端、服务端与跨语言 Protobuf 契约均在同一单仓内协同维护。
 
-**当前处于 M6 发布候选阶段（`v0.1.0-rc.1`）**：已完成 M0–M6 全部研发与自动化验证，包括服务端持久密钥生成与重启指纹一致性验证（`signal -gen-keys`、`/info` `voucher_key_fingerprint`）、跨进程服务重启与客户端重上线 E2E（`restart_e2e.rs`）、发布产物 `SHA256SUMS.txt` 与 `release-manifest.json` 校验体系、每日定时回归 / 发布候选 / 受保护正式发布 GitHub Actions 工作流，以及运维、升级、回滚和排障文档。
+**当前版本定位：`v0.1.0-Alpha.1` 抢先体验准备就绪** — 已完成 M0–M6 全里程碑研发、全平台包名规范化（`cn.luoqingciya.NovaDesk.<平台>`）、类 UU 远程双栏桌面与触控交互界面重构、端到端身份鉴权加密（Ed25519 + X25519 + ChaCha20-Poly1305）、局域网直连优先与受限网络中继自动回退、持久密钥运维、完整 E2E/CI 发布流水线与校验体系，待合并 `main` 并打上 `v0.1.0-Alpha.1` 标签发布后即可供实机下载体验。
 
-## 文档索引
+## 核心特性与安全边界
 
-- [目录结构与架构](docs/architecture.md) — 模块职责、依赖方向与会话流程
-- [首发开发计划](docs/roadmap.md) — 平台范围、里程碑和验收条件
-- [测试与发布流水线](docs/ci.md) — CI 阶段检查、变更范围与发布条件
-- [M0 原型评测报告](docs/m0-prototype-report.md) — Linux x86_64 基准、平台验证状态矩阵与初步门槛
-- [M1 信令与授权报告](docs/m1-signaling-report.md) — Ed25519 注册鉴权、WebSocket 撮合与跨进程 E2E 测试
-- [M2 中继只读会话报告](docs/m2-relay-report.md) — 签名中继凭证、E2E 加密通道与 720p 压测实测数据
-- [M3 桌面双向控制报告](docs/m3-desktop-control-report.md) — 多屏缩放、只读切换、防卡键与 Wayland Portal 恢复令牌
-- [M4 直连与回退报告](docs/m4-direct-fallback-report.md) — 候选地址协商、直连竞速、超时回退与路径状态展示
-- [M5 Android 集成报告](docs/m5-android-integration-report.md) — 仅主控插件、触控与软键盘映射、权限审计与防卡键
-- [M6 发布候选验收报告](docs/m6-release-candidate-report.md) — 服务重启稳定性、发布校验矩阵与已知限制
-- [运维、升级与故障排查手册](docs/operations.md) — 持久密钥、Compose 升级回滚、安装包校验与排障
-- [ADR-0001 技术选型](docs/adr/0001-m0-tech-selection.md) — M0 技术选型与后续候选路径
-- [服务端 Docker Compose 部署](deploy/docker/README.md) — `signal` 与 `relay` 容器运行说明
+- **强身份绑定与端到端加密**：
+  - 设备使用本地 Ed25519 私钥签名注册质询（`HelloAck.challenge_nonce`），防止设备 ID 冒名顶替。
+  - 会话通过短期单次签名中继凭证（`RelayGrant`）或局域网直连通道配对，双方完成临时 X25519 + Ed25519 双向握手后生成可核对的认证短码（SAS）与双向 ChaCha20-Poly1305 AEAD 密钥；TOFU 检测到对端公钥变化时立即硬阻断，绝不静默回退。
+  - 中继服务仅验证绑定会话与角色的凭证并转发密文，不接触屏幕画面与输入明文。
+- **最小权限与防卡键保护**：
+  - 所有会话遵循一对一人工显式同意原则：被控端可拒绝、降级为 `ViewOnly`（仅查看）或在通话期间随时点击“撤权”。
+  - 只读模式下阻断全部输入事件；降权、路径切换（直连 ↔ 中继）、切后台或断线均立即释放所有按下的键盘修饰键与鼠标按键。
+- **Android 严格仅主控边界**：
+  - Android 端编译期与服务端双重禁止作为被控端或共享屏幕；`AndroidManifest.xml` 仅申请 `INTERNET` 与 `ACCESS_NETWORK_STATE`，CI 自动拦截任何无障碍服务或录屏投影权限引入。
+- **类 UU 远程简洁工作台 UI**：
+  - 采用清晰的左侧导航栏（`我的设备` / `远程桌面` / `本机共享` / `运行日志`）与快速连接设备卡片、沉浸式暗色远程操作台以及自适应桌面与移动端响应布局。
 
-## 平台定位
+## 平台支持与包名规范
 
-首发 Windows 和 Linux（deb / rpm）支持主控与被控，Android 仅作主控端（编译期与服务端双重禁止被控与屏幕共享能力）。服务端使用 Docker 部署，macOS 留待后续版本。
+| 平台 | 主控能力 | 被控能力 | 包名 / 产物标识 | 交付格式 |
+| --- | --- | --- | --- | --- |
+| **Windows** | 查看、多屏键鼠控制、缩放切换 | 屏幕采集、虚拟桌面 `SendInput` | `cn.luoqingciya.NovaDesk.windows` | NSIS (`.exe`)、MSI (`.msi`) |
+| **Linux X11 / Wayland** | 查看、多屏键鼠控制、缩放切换 | X11（`X11InputBackend`）、Wayland Portal + 恢复令牌（GNOME/KDE） | `cn.luoqingciya.NovaDesk.linux` | Debian `.deb`、Fedora/RHEL `.rpm` |
+| **Android** | 720p/1080p 解码、触控/手势映射、横竖屏与捏合缩放、软键盘 | **不支持**（编译期与协议层双重禁用） | `cn.luoqingciya.NovaDesk.android` | 仅主控端源码工程与受限 Manifest |
+| **Go 服务端** | — | — | `signal` + `relay` 容器 | Docker Compose 镜像（`0.1.0-Alpha.1`） |
 
-## 本地开发与验证命令
+> 注：Tauri 基础配置文件 [tauri.conf.json](client/app/src-tauri/tauri.conf.json) 使用默认标识 `cn.luoqingciya.NovaDesk.client`，并分别通过 [tauri.windows.conf.json](client/app/src-tauri/tauri.windows.conf.json)、[tauri.linux.conf.json](client/app/src-tauri/tauri.linux.conf.json) 与 [tauri.android.conf.json](client/app/src-tauri/tauri.android.conf.json) 注入各平台包名。
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    Controller["主控端（Windows / Linux / Android）"]
+    Host["被控端（Windows / Linux）"]
+    Signal["Go 信令服务 signal (/ws/v1)"]
+    Relay["Go 中继服务 relay (/ws/relay/v1)"]
+
+    Controller <-->|"1. Ed25519 认证注册 / Call / CandidateOffer / RelayGrant"| Signal
+    Host <-->|"1. Ed25519 认证注册 / CallResponse / CandidateOffer / RelayGrant"| Signal
+    Controller <-->|"2a. LAN 优先直连 TCP + NDK1 握手 + ChaCha20 密文"| Host
+    Controller <-->|"2b. 受限网络回退: 签名凭证 + 仅密文转发"| Relay
+    Relay <-->|"2b. 密文双向转发"| Host
+```
+
+### 目录结构
+
+```text
+NovaDesk/
+├── client/
+│   ├── Cargo.toml                   # Rust 工作区
+│   ├── app/                         # React 19 + Vite UI 与 Tauri 2 入口
+│   ├── crates/
+│   │   ├── domain/                  # 设备身份、会话状态机、多屏缩放、连接路径
+│   │   ├── application/             # 主控/被控用例编排与端口接口
+│   │   ├── host/                    # 桌面被控控制器与防卡键释放
+│   │   ├── protocol/                # Rust Protobuf 绑定、校验与互操作工具
+│   │   ├── media/                   # 帧队列、zlib 视频包编解码与性能压测
+│   │   ├── transport/               # 信令客户端、直连 TCP 竞速、中继回退、E2E 通道
+│   │   ├── platform-windows/        # Windows SendInput 与虚拟桌面拓扑
+│   │   └── platform-linux/          # Linux X11 输入与 Wayland Portal 恢复令牌管理
+│   ├── plugins/platform-android/    # 纯 Rust 仅主控端触控/软键盘/生命周期/解码插件
+│   └── packaging/android/           # 受限权限 AndroidManifest.xml
+├── server/                          # Go 单模块（cmd/signal、cmd/relay、cmd/protointerop）
+├── protocol/                        # 唯一来源 signaling.proto 与双向编解码固定样例
+├── deploy/docker/                   # 服务端 Docker Compose、环境变量样例与部署说明
+├── scripts/                         # 协议生成/检查、CI 选择器与清单审计、E2E、发版校验
+├── tests/e2e/                       # 跨进程 E2E 测试说明文档
+├── .github/workflows/               # PR Quick、PR Review、Main、Nightly、RC 与 Release 工作流
+└── docs/                            # 架构、计划、运维手册与各阶段验收报告
+```
+
+## 快速体验指南（`v0.1.0-Alpha.1`）
+
+### 1. 部署自托管 `signal` 与 `relay` 服务端
 
 ```bash
-# 1. CI 调度器单测、Android 清单权限审计与文档链接校验
+# 1. 生成生产级持久 Ed25519 凭证密钥对（不打印私钥到终端）
+./scripts/deploy/gen-keys.sh ./deploy/docker/keys
+
+# 2. 复制并按需修改 .env（确保 NOVADESK_RELAY_PUBLIC_URL 指向客户端可达的宿主机地址）
+cp deploy/docker/.env.example deploy/docker/.env
+
+# 3. 使用 Docker Compose 构建并启动服务
+docker compose -f deploy/docker/compose.yaml --env-file deploy/docker/.env up -d --build
+
+# 4. 核验健康状态与双端 voucher_key_fingerprint 一致
+curl -s http://127.0.0.1:18081/info
+curl -s http://127.0.0.1:18082/info
+```
+
+更多生产密钥挂载、平滑升级与回滚指引见 [服务端 Docker Compose 部署说明](deploy/docker/README.md) 与 [运维、升级与故障排查手册](docs/operations.md)。
+
+### 2. 本地源码运行或构建桌面客户端
+
+> 前置条件：Rust `stable`、Node.js `24`、`pnpm 11`；Linux 另需 GTK/WebKit2GTK 系统开发库（`libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev pkg-config`）。
+
+```bash
+# 构建前端资源
+cd client/app && pnpm install --frozen-lockfile && pnpm build
+
+# 运行桌面客户端
+cd .. && cargo run -p novadesk-app
+
+# 如需打本地发行包（Linux deb/rpm 或 Windows exe/msi）：
+cd app && pnpm dlx @tauri-apps/cli@^2 build
+```
+
+### 3. 校验下载产物与触发 `v0.1.0-Alpha.1` 发布
+
+从 GitHub Release 下载桌面端安装包与 `SHA256SUMS.txt`、`release-manifest.json` 后可执行本地完整性校验：
+
+```bash
+sha256sum -c SHA256SUMS.txt
+python3 scripts/release/verify_release.py \
+  --manifest release-manifest.json \
+  --checksums SHA256SUMS.txt \
+  --artifacts-dir ./artifacts \
+  --expected-version v0.1.0-Alpha.1
+```
+
+仓库维护者在 PR 合并进 `main` 后，可通过推送受保护标签触发 [Release 工作流](.github/workflows/release.yml) 自动构建并发布 `v0.1.0-Alpha.1` 预发布版本（含 Linux `.deb`/`.rpm`、Windows `.exe`/`.msi` 与摘要清单）：
+
+```bash
+git checkout main && git pull --ff-only origin main
+git tag -a v0.1.0-Alpha.1 -m "NovaDesk v0.1.0-Alpha.1"
+git push origin v0.1.0-Alpha.1
+```
+
+## 里程碑与文档索引
+
+| 阶段 / 文档 | 内容摘要 |
+| --- | --- |
+| [目录结构与架构](docs/architecture.md) | 单仓分层约束、协议契约与会话安全流 |
+| [首发开发计划](docs/roadmap.md) | 平台矩阵、M0–M6 验收门槛与发布策略 |
+| [测试与发布流水线](docs/ci.md) | 变更范围选择器与分级 CI/CD 规范 |
+| [M0 原型评测报告](docs/m0-prototype-report.md) | Linux x86_64 720p/1080p 基准数据与技术选型 |
+| [ADR-0001 技术选型](docs/adr/0001-m0-tech-selection.md) | Tauri 2、Go、Protobuf、ChaCha20-Poly1305 选型决策 |
+| [M1 信令与授权报告](docs/m1-signaling-report.md) | Ed25519 注册证明、呼叫撮合与跨进程 E2E |
+| [M2 中继只读会话报告](docs/m2-relay-report.md) | 签名凭证配对、E2E 加密信道与 720p 压测数据 |
+| [M3 桌面双向控制报告](docs/m3-desktop-control-report.md) | 多屏缩放映射、只读护栏、防卡键与 Wayland Portal |
+| [M4 直连与回退报告](docs/m4-direct-fallback-report.md) | `CandidateOffer` 协商、TCP 直连竞速与自动回退 |
+| [M5 Android 集成报告](docs/m5-android-integration-report.md) | 仅主控插件、触控/软键盘映射、清单权限零越界审计 |
+| [M6 发布候选验收报告](docs/m6-release-candidate-report.md) | 重启指纹一致性、发布清单校验与待签署真机矩阵 |
+| [运维、升级与故障排查手册](docs/operations.md) | 持久密钥、Compose 升级回滚、安装包核验与排障 |
+| [端到端测试文档](tests/e2e/README.md) | 全部 6 组跨进程 Rust ↔ Go E2E 用例说明 |
+
+## 本地开发与全量验证命令
+
+```bash
+# 1. CI 调度器、Android 清单权限、发布清单单测与文档链接校验
 python3 -B -m unittest discover -s scripts/ci
 python3 scripts/ci/check_android_manifest.py
 python3 scripts/ci/check_docs.py
@@ -39,13 +162,13 @@ python3 scripts/ci/check_docs.py
 # 3. Go 服务端检查与竞态测试
 cd server && gofmt -l . && go vet ./... && go test -race ./...
 
-# 4. 前端类型、Lint、单测与构建
+# 4. 前端类型、Lint、单测与构建（须先于第 5 步执行以生成 dist/）
 cd client/app && pnpm install && pnpm typecheck && pnpm lint && pnpm test && pnpm build
 
-# 5. Rust 全工作区格式化、Clippy 与测试（需先完成第 4 步生成 dist/）
+# 5. Rust 全工作区格式化、Clippy 与单元测试
 cd client && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 
-# 6. 跨进程 Rust <-> Go 信令、强制中继、双向控制、直连/回退、Android 主控与服务重启端到端测试
+# 6. 6 组跨进程 Rust <-> Go E2E 测试（信令 / 强制中继 / 双向控制 / 直连回退 / Android 主控 / 服务重启）
 ./scripts/e2e/signaling-e2e.sh
 ./scripts/e2e/relay-e2e.sh
 ./scripts/e2e/control-e2e.sh
@@ -53,8 +176,15 @@ cd client && cargo fmt --all -- --check && cargo clippy --workspace --all-target
 ./scripts/e2e/android-e2e.sh
 ./scripts/e2e/restart-e2e.sh
 
-# 7. Docker Compose 容器构建、健康检查与重启指纹稳定性测试
+# 7. Docker Compose 容器构建、健康检查与重启指纹稳定性冒烟测试
 ./scripts/deploy/compose-smoke.sh
 ```
+
+## `v0.1.0-Alpha.1` 已知范围与限制
+
+1. 首版采用单节点内存态维护在线租约与等待配对记录，服务端重启后客户端需重新发起注册。
+2. 暂不包含 macOS 构建、文件传输、远程音频、剪贴板同步与无人值守访问。
+3. 局域网直连基于 TCP 候选协商，暂不包含跨 NAT UDP/STUN/TURN 打洞穿透；无法直连时自动回退签名凭证中继。
+4. Android 产物尚待后续配置受保护签名密钥并完成真机 APK 安装验收；物理双机（Windows ↔ Linux）及 GNOME/KDE Wayland 真机交互体验正随本次 Alpha.1 展开验证。
 
 许可证见 [AGPLv3](LICENSE)。

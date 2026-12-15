@@ -138,6 +138,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           python3 -m json.tool client/app/src-tauri/tauri.conf.json >/dev/null
+          python3 -m json.tool client/app/src-tauri/tauri.linux.conf.json >/dev/null
+          python3 -m json.tool client/app/src-tauri/tauri.windows.conf.json >/dev/null
+          python3 -m json.tool client/app/src-tauri/tauri.android.conf.json >/dev/null
           python3 scripts/ci/check_android_manifest.py
 
   gate:

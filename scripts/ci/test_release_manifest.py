@@ -43,6 +43,15 @@ class ReleaseManifestTests(unittest.TestCase):
         )
         self.assertEqual(errors, [])
 
+    def test_alpha_prerelease_version_tag_passes(self):
+        manifest_path, checksums_path = generate_manifest(
+            "v0.1.0-Alpha.1", self.commit, self.artifacts, self.out, self.images
+        )
+        errors = verify_release(
+            manifest_path, checksums_path, self.artifacts, "v0.1.0-Alpha.1", self.commit
+        )
+        self.assertEqual(errors, [])
+
     def test_detects_tampered_or_missing_artifact(self):
         manifest_path, checksums_path = generate_manifest(
             "v0.1.0", self.commit, self.artifacts, self.out, self.images

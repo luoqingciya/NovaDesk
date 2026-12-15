@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "NovaDesk",
-  "version": "0.1.0",
-  "identifier": "org.novadesk.client",
+  "version": "0.1.0-Alpha.1",
+  "identifier": "cn.luoqingciya.NovaDesk.client",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
