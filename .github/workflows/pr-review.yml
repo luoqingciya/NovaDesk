@@ -1,0 +1,221 @@
+name: PR Review
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.calc.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Self-test CI planner
+        run: python3 -B -m unittest discover -s scripts/ci
+      - name: Compute review job plan
+        id: calc
+        run: |
+          set -eo pipefail
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          JOBS=$(git diff --no-renames --name-only -z "${BASE}...${HEAD}" | python3 scripts/ci/plan.py review)
+          echo "jobs=${JOBS}" >> "$GITHUB_OUTPUT"
+
+  go-race:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'go-race')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: server/go.sum
+      - working-directory: server
+        run: go test -race -v ./...
+
+  interop:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'interop')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: server/go.sum
+      - run: |
+          ./scripts/protocol/check.sh
+          ./scripts/protocol/interop.sh
+
+  compose-smoke:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'compose-smoke')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/deploy/compose-smoke.sh
+
+  session-e2e:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'session-e2e')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: server/go.sum
+      - run: |
+          cd client
+          cargo test -p novadesk-domain -p novadesk-application
+
+  test-linux:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'test-linux')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: client/app/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
+      - run: |
+          cd client/app
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm build
+      - run: |
+          cd client
+          cargo test --workspace
+          cargo run --quiet -p novadesk-platform-linux --bin novadesk-linux-probe
+
+  test-windows:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'test-windows')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: client/app/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          cd client/app
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm build
+      - shell: bash
+        run: |
+          cd client
+          cargo test -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media -p novadesk-app
+
+  test-android:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'test-android')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - run: |
+          cd client
+          cargo check -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media --target aarch64-linux-android
+
+  package-linux:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'package-linux')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m json.tool client/app/src-tauri/tauri.conf.json >/dev/null
+
+  package-windows:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'package-windows')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: python -m json.tool client/app/src-tauri/tauri.conf.json >/dev/null
+
+  package-android:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'package-android')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m json.tool client/app/src-tauri/tauri.conf.json >/dev/null
+
+  gate:
+    name: PR Review
+    if: always()
+    needs:
+      - plan
+      - go-race
+      - interop
+      - compose-smoke
+      - session-e2e
+      - test-linux
+      - test-windows
+      - test-android
+      - package-linux
+      - package-windows
+      - package-android
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify draft state and all planned review jobs
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          if "${{ github.event.pull_request.draft }}" == "true":
+              sys.exit("PR is in draft state; PR Review blocks merge until ready for review.")
+          if "${{ needs.plan.result }}" != "success":
+              sys.exit("plan job failed")
+          planned = json.loads("""${{ needs.plan.outputs.jobs }}""")
+          results = {
+              "go-race": "${{ needs.go-race.result }}",
+              "interop": "${{ needs.interop.result }}",
+              "compose-smoke": "${{ needs.compose-smoke.result }}",
+              "session-e2e": "${{ needs.session-e2e.result }}",
+              "test-linux": "${{ needs.test-linux.result }}",
+              "test-windows": "${{ needs.test-windows.result }}",
+              "test-android": "${{ needs.test-android.result }}",
+              "package-linux": "${{ needs.package-linux.result }}",
+              "package-windows": "${{ needs.package-windows.result }}",
+              "package-android": "${{ needs.package-android.result }}",
+          }
+          for job in planned:
+              res = results.get(job)
+              if res != "success":
+                  sys.exit(f"planned job {job!r} status was {res!r}, expected 'success'")
+          print(f"PR Review passed. Planned jobs: {planned}")
+          PY

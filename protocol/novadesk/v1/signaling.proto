@@ -1,0 +1,106 @@
+syntax = "proto3";
+
+package novadesk.v1;
+
+option go_package = "github.com/luoqingciya/NovaDesk/server/internal/protocol/v1;protocolv1";
+
+enum SessionScope {
+  SESSION_SCOPE_UNSPECIFIED = 0;
+  SESSION_SCOPE_VIEW_ONLY = 1;
+  SESSION_SCOPE_CONTROL = 2;
+}
+
+enum CallDecision {
+  CALL_DECISION_UNSPECIFIED = 0;
+  CALL_DECISION_ACCEPT_VIEW_ONLY = 1;
+  CALL_DECISION_ACCEPT_CONTROL = 2;
+  CALL_DECISION_REJECT = 3;
+}
+
+enum EndReason {
+  END_REASON_UNSPECIFIED = 0;
+  END_REASON_USER_ENDED = 1;
+  END_REASON_REVOKED = 2;
+  END_REASON_TIMEOUT = 3;
+  END_REASON_PEER_OFFLINE = 4;
+  END_REASON_PROTOCOL_ERROR = 5;
+}
+
+message DeviceCapabilities {
+  bool can_control = 1;
+  bool can_host = 2;
+  string platform = 3;
+}
+
+message Hello {
+  uint32 min_protocol_version = 1;
+  uint32 max_protocol_version = 2;
+  string client_version = 3;
+}
+
+message HelloAck {
+  uint32 selected_protocol_version = 1;
+  bool accepted = 2;
+  string server_version = 3;
+}
+
+message RegisterRequest {
+  string device_id = 1;
+  bytes public_key = 2;
+  DeviceCapabilities capabilities = 3;
+  string nonce = 4;
+}
+
+message RegisterResponse {
+  bool accepted = 1;
+  uint32 lease_ttl_seconds = 2;
+  string error_code = 3;
+}
+
+message HeartbeatRequest {
+  string device_id = 1;
+}
+
+message HeartbeatResponse {
+  uint32 lease_ttl_seconds = 1;
+  int64 server_time_ms = 2;
+}
+
+message CallRequest {
+  string session_id = 1;
+  string caller_device_id = 2;
+  string callee_device_id = 3;
+  SessionScope requested_scope = 4;
+  int64 expires_at_ms = 5;
+}
+
+message CallResponse {
+  string session_id = 1;
+  CallDecision decision = 2;
+  SessionScope granted_scope = 3;
+  string reason = 4;
+}
+
+message SessionEnd {
+  string session_id = 1;
+  EndReason reason = 2;
+  string detail = 3;
+}
+
+message Envelope {
+  uint32 protocol_version = 1;
+  string message_id = 2;
+  int64 timestamp_ms = 3;
+
+  oneof payload {
+    Hello hello = 10;
+    HelloAck hello_ack = 11;
+    RegisterRequest register_request = 12;
+    RegisterResponse register_response = 13;
+    HeartbeatRequest heartbeat_request = 14;
+    HeartbeatResponse heartbeat_response = 15;
+    CallRequest call_request = 16;
+    CallResponse call_response = 17;
+    SessionEnd session_end = 18;
+  }
+}

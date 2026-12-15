@@ -1,0 +1,19 @@
+# Rust build outputs
+client/target/
+client/app/src-tauri/gen/
+
+# Frontend dependencies and build artifacts
+client/app/node_modules/
+client/app/dist/
+client/app/tsconfig.tsbuildinfo
+
+# Local Docker env overrides
+deploy/docker/.env
+
+# Python bytecode
+**/__pycache__/
+*.pyc
+
+# OS files
+.DS_Store
+Thumbs.db

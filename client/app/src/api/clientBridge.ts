@@ -1,0 +1,224 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { ClientSnapshot, EndReason, SessionScope } from "../types/session";
+
+export interface ClientBridge {
+  getSnapshot(): Promise<ClientSnapshot>;
+  startCall(peerId: string, scope: SessionScope): Promise<ClientSnapshot>;
+  simulateIncomingCall(callerId: string, scope: SessionScope): Promise<ClientSnapshot>;
+  acceptCall(sessionId: string, grantedScope: SessionScope): Promise<ClientSnapshot>;
+  rejectCall(sessionId: string): Promise<ClientSnapshot>;
+  revokeControl(): Promise<ClientSnapshot>;
+  endSession(reason?: EndReason): Promise<ClientSnapshot>;
+  resetSession(): Promise<ClientSnapshot>;
+  simulateRemoteAccept(grantedScope: SessionScope): Promise<ClientSnapshot>;
+  simulateRemoteReject(): Promise<ClientSnapshot>;
+  subscribe(onChange: (snapshot: ClientSnapshot) => void): Promise<UnlistenFn>;
+}
+
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export function createMockBridge(initialCanHost = true): ClientBridge {
+  let seq = 1;
+  let state: ClientSnapshot = {
+    local_device_id: initialCanHost ? "linux-desk-01" : "android-ctrl-01",
+    online: true,
+    capabilities: {
+      can_control: true,
+      can_host: initialCanHost,
+      platform: initialCanHost ? "linux" : "android",
+    },
+    session: { kind: "idle" },
+    activity_log: ["M0 prototype mock adapter ready"],
+  };
+  const listeners = new Set<(snapshot: ClientSnapshot) => void>();
+
+  const emit = (msg?: string): ClientSnapshot => {
+    if (msg) {
+      state = {
+        ...state,
+        activity_log: [msg, ...state.activity_log].slice(0, 12),
+      };
+    }
+    const copy = structuredClone(state);
+    for (const fn of listeners) {
+      fn(copy);
+    }
+    return copy;
+  };
+
+  const validPeer = (peerId: string) => /^[A-Za-z0-9_-]{4,64}$/.test(peerId);
+
+  return {
+    async getSnapshot() {
+      return structuredClone(state);
+    },
+    async startCall(peerId, scope) {
+      const trimmed = peerId.trim();
+      if (!validPeer(trimmed)) {
+        throw new Error("invalid device id (4-64 chars: A-Za-z0-9_-)");
+      }
+      if (trimmed === state.local_device_id) {
+        throw new Error("cannot call self");
+      }
+      if (state.session.kind !== "idle") {
+        throw new Error("session is not idle");
+      }
+      const sid = `sess-${String(seq++).padStart(4, "0")}`;
+      state.session = {
+        kind: "calling",
+        session_id: sid,
+        peer_id: trimmed,
+        requested_scope: scope,
+      };
+      return emit(`Calling ${trimmed} (${scope})`);
+    },
+    async simulateIncomingCall(callerId, scope) {
+      if (!state.capabilities.can_host) {
+        throw new Error("device cannot act as host");
+      }
+      const trimmed = callerId.trim();
+      if (!validPeer(trimmed)) {
+        throw new Error("invalid caller device id");
+      }
+      if (state.session.kind !== "idle") {
+        throw new Error("session is not idle");
+      }
+      const sid = `sess-${String(seq++).padStart(4, "0")}`;
+      state.session = {
+        kind: "incoming",
+        session_id: sid,
+        peer_id: trimmed,
+        requested_scope: scope,
+      };
+      return emit(`Incoming call ${sid} from ${trimmed} (${scope})`);
+    },
+    async acceptCall(sessionId, grantedScope) {
+      if (state.session.kind !== "incoming" || state.session.session_id !== sessionId) {
+        throw new Error("no matching incoming call");
+      }
+      if (state.session.requested_scope === "view_only" && grantedScope === "control") {
+        throw new Error("cannot escalate granted scope beyond requested scope");
+      }
+      state.session = {
+        kind: "active",
+        session_id: sessionId,
+        peer_id: state.session.peer_id,
+        role: "host",
+        granted_scope: grantedScope,
+        input_enabled: grantedScope === "control",
+      };
+      return emit(`Accepted ${sessionId} as ${grantedScope}`);
+    },
+    async rejectCall(sessionId) {
+      if (state.session.kind !== "incoming" || state.session.session_id !== sessionId) {
+        throw new Error("no matching incoming call");
+      }
+      state.session = {
+        kind: "ended",
+        session_id: sessionId,
+        peer_id: state.session.peer_id,
+        reason: "revoked",
+      };
+      return emit(`Rejected ${sessionId}`);
+    },
+    async revokeControl() {
+      if (state.session.kind !== "active") {
+        throw new Error("no active session");
+      }
+      state.session = {
+        ...state.session,
+        granted_scope: "view_only",
+        input_enabled: false,
+      };
+      return emit("Control revoked -> downgraded to view_only, inputs released");
+    },
+    async endSession(reason = "user_ended") {
+      if (
+        state.session.kind !== "calling" &&
+        state.session.kind !== "incoming" &&
+        state.session.kind !== "active"
+      ) {
+        throw new Error("no active or pending session");
+      }
+      const sid = state.session.session_id;
+      state.session = {
+        kind: "ended",
+        session_id: sid,
+        peer_id: state.session.peer_id,
+        reason,
+      };
+      return emit(`Ended ${sid} (${reason})`);
+    },
+    async resetSession() {
+      state.session = { kind: "idle" };
+      return emit("Reset session to idle");
+    },
+    async simulateRemoteAccept(grantedScope) {
+      if (state.session.kind !== "calling") {
+        throw new Error("no outgoing call in progress");
+      }
+      if (state.session.requested_scope === "view_only" && grantedScope === "control") {
+        throw new Error("remote cannot escalate beyond view_only");
+      }
+      state.session = {
+        kind: "active",
+        session_id: state.session.session_id,
+        peer_id: state.session.peer_id,
+        role: "controller",
+        granted_scope: grantedScope,
+        input_enabled: grantedScope === "control",
+      };
+      return emit(`Peer accepted ${state.session.session_id} (${grantedScope})`);
+    },
+    async simulateRemoteReject() {
+      if (state.session.kind !== "calling") {
+        throw new Error("no outgoing call in progress");
+      }
+      const sid = state.session.session_id;
+      state.session = {
+        kind: "ended",
+        session_id: sid,
+        peer_id: state.session.peer_id,
+        reason: "revoked",
+      };
+      return emit(`Peer rejected ${sid}`);
+    },
+    async subscribe(onChange) {
+      listeners.add(onChange);
+      return () => {
+        listeners.delete(onChange);
+      };
+    },
+  };
+}
+
+export function createClientBridge(): ClientBridge {
+  if (!isTauriRuntime()) {
+    return createMockBridge(true);
+  }
+  return {
+    getSnapshot: () => invoke<ClientSnapshot>("get_snapshot"),
+    startCall: (peerId, scope) =>
+      invoke<ClientSnapshot>("start_call", { peerId, scope }),
+    simulateIncomingCall: (callerId, scope) =>
+      invoke<ClientSnapshot>("simulate_incoming_call", { callerId, scope }),
+    acceptCall: (sessionId, grantedScope) =>
+      invoke<ClientSnapshot>("accept_call", { sessionId, grantedScope }),
+    rejectCall: (sessionId) =>
+      invoke<ClientSnapshot>("reject_call", { sessionId }),
+    revokeControl: () => invoke<ClientSnapshot>("revoke_control"),
+    endSession: (reason = "user_ended") =>
+      invoke<ClientSnapshot>("end_session", { reason }),
+    resetSession: () => invoke<ClientSnapshot>("reset_session"),
+    simulateRemoteAccept: (grantedScope) =>
+      invoke<ClientSnapshot>("simulate_remote_accept", { grantedScope }),
+    simulateRemoteReject: () => invoke<ClientSnapshot>("simulate_remote_reject"),
+    subscribe: (onChange) =>
+      listen<ClientSnapshot>("session-state-changed", (event) => {
+        onChange(event.payload);
+      }),
+  };
+}

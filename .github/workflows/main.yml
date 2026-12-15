@@ -1,0 +1,131 @@
+name: Main
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.calc.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compute main build plan
+        id: calc
+        run: |
+          set -eo pipefail
+          BEFORE="${{ github.event.before }}"
+          AFTER="${{ github.sha }}"
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            JOBS=$(python3 scripts/ci/plan.py main </dev/null)
+          else
+            JOBS=$(git diff --no-renames --name-only -z "${BEFORE}...${AFTER}" | python3 scripts/ci/plan.py main)
+          fi
+          echo "jobs=${JOBS}" >> "$GITHUB_OUTPUT"
+
+  build-images:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'build-images')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/deploy/compose-smoke.sh
+
+  build-linux:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'build-linux')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: client/app/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
+      - run: |
+          cd client/app
+          pnpm install --frozen-lockfile
+          pnpm build
+      - run: |
+          cd client
+          cargo build --release -p novadesk-app
+
+  build-windows:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'build-windows')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: client/app/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          cd client/app
+          pnpm install --frozen-lockfile
+          pnpm build
+      - shell: bash
+        run: |
+          cd client
+          cargo build --release -p novadesk-app
+
+  build-android:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'build-android')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - run: |
+          cd client
+          cargo check -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media --target aarch64-linux-android
+
+  merged-smoke:
+    needs:
+      - plan
+      - build-images
+      - build-linux
+      - build-windows
+      - build-android
+    if: always() && contains(fromJSON(needs.plan.outputs.jobs), 'merged-smoke')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          python3 - <<'PY'
+          import json, sys
+          planned = json.loads("""${{ needs.plan.outputs.jobs }}""")
+          results = {
+              "build-images": "${{ needs.build-images.result }}",
+              "build-linux": "${{ needs.build-linux.result }}",
+              "build-windows": "${{ needs.build-windows.result }}",
+              "build-android": "${{ needs.build-android.result }}",
+          }
+          for job in planned:
+              if job == "merged-smoke":
+                  continue
+              if results.get(job) != "success":
+                  sys.exit(f"build job {job!r} status was {results.get(job)!r}")
+          print(f"Main smoke summary passed: {planned}")
+          PY

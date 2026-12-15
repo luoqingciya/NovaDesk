@@ -1,0 +1,19 @@
+[package]
+name = "novadesk-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "novadesk_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+novadesk-application = { path = "../../crates/application" }
+novadesk-domain = { path = "../../crates/domain" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tauri = { version = "2", features = [] }

@@ -1,0 +1,178 @@
+name: PR Quick
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quick-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.calc.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Self-test CI planner
+        run: python3 -B -m unittest discover -s scripts/ci
+      - name: Compute quick job plan
+        id: calc
+        run: |
+          set -eo pipefail
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          JOBS=$(git diff --no-renames --name-only -z "${BASE}...${HEAD}" | python3 scripts/ci/plan.py quick)
+          echo "jobs=${JOBS}" >> "$GITHUB_OUTPUT"
+
+  docs:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'docs')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/ci/check_docs.py
+
+  go:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'go')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: server/go.sum
+      - name: Go format, vet, and short tests
+        working-directory: server
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -short ./...
+
+  rust:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'rust')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install Linux Tauri system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
+      - name: Rust format, clippy, and unit tests
+        run: |
+          mkdir -p client/app/dist
+          cd client
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media -p novadesk-platform-linux
+
+  rust-fmt:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'rust-fmt')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cd client && cargo fmt --all -- --check
+
+  ui:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'ui')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: client/app/pnpm-lock.yaml
+      - working-directory: client/app
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm lint
+          pnpm test
+
+  contract:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'contract')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: server/go.sum
+      - run: ./scripts/protocol/check.sh
+
+  compose-config:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'compose-config')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose -f deploy/docker/compose.yaml config -q
+
+  package-config:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'package-config')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m json.tool client/app/src-tauri/tauri.conf.json >/dev/null
+
+  gate:
+    name: PR Quick
+    if: always()
+    needs:
+      - plan
+      - docs
+      - go
+      - rust
+      - rust-fmt
+      - ui
+      - contract
+      - compose-config
+      - package-config
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all planned jobs succeeded
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          if "${{ needs.plan.result }}" != "success":
+              sys.exit("plan job failed")
+          planned = json.loads("""${{ needs.plan.outputs.jobs }}""")
+          results = {
+              "docs": "${{ needs.docs.result }}",
+              "go": "${{ needs.go.result }}",
+              "rust": "${{ needs.rust.result }}",
+              "rust-fmt": "${{ needs.rust-fmt.result }}",
+              "ui": "${{ needs.ui.result }}",
+              "contract": "${{ needs.contract.result }}",
+              "compose-config": "${{ needs.compose-config.result }}",
+              "package-config": "${{ needs.package-config.result }}",
+          }
+          for job in planned:
+              res = results.get(job)
+              if res != "success":
+                  sys.exit(f"planned job {job!r} status was {res!r}, expected 'success'")
+          print(f"PR Quick passed. Planned jobs: {planned}")
+          PY

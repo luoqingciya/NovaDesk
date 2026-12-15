@@ -1,0 +1,10 @@
+[package]
+name = "novadesk-application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+novadesk-domain = { path = "../domain" }
+serde = { workspace = true }
+thiserror = { workspace = true }

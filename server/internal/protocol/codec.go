@@ -1,0 +1,262 @@
+package protocol
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/luoqingciya/NovaDesk/server/internal/domain"
+	protocolv1 "github.com/luoqingciya/NovaDesk/server/internal/protocol/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+const ProtocolVersionV1 uint32 = 1
+
+var (
+	ErrUnsupportedVersion = errors.New("unsupported protocol version")
+	ErrMissingPayload     = errors.New("missing envelope payload")
+	ErrInvalidField       = errors.New("invalid protocol field")
+)
+
+func EncodeEnvelope(env *protocolv1.Envelope) ([]byte, error) {
+	if err := ValidateEnvelope(env); err != nil {
+		return nil, err
+	}
+	return proto.Marshal(env)
+}
+
+func DecodeAndValidateEnvelope(data []byte) (*protocolv1.Envelope, error) {
+	var env protocolv1.Envelope
+	if err := proto.Unmarshal(data, &env); err != nil {
+		return nil, fmt.Errorf("protobuf decode: %w", err)
+	}
+	if err := ValidateEnvelope(&env); err != nil {
+		return nil, err
+	}
+	return &env, nil
+}
+
+func ValidateEnvelope(env *protocolv1.Envelope) error {
+	if env == nil {
+		return ErrMissingPayload
+	}
+	if env.ProtocolVersion != ProtocolVersionV1 {
+		return fmt.Errorf("%w: %d", ErrUnsupportedVersion, env.ProtocolVersion)
+	}
+	if strings.TrimSpace(env.MessageId) == "" {
+		return fmt.Errorf("%w: message_id must not be empty", ErrInvalidField)
+	}
+	if env.Payload == nil {
+		return ErrMissingPayload
+	}
+
+	switch p := env.Payload.(type) {
+	case *protocolv1.Envelope_Hello:
+		if p.Hello.MinProtocolVersion == 0 || p.Hello.MaxProtocolVersion < p.Hello.MinProtocolVersion {
+			return fmt.Errorf("%w: hello protocol version range", ErrInvalidField)
+		}
+	case *protocolv1.Envelope_HelloAck:
+		if p.HelloAck.Accepted && p.HelloAck.SelectedProtocolVersion != ProtocolVersionV1 {
+			return fmt.Errorf("%w: %d", ErrUnsupportedVersion, p.HelloAck.SelectedProtocolVersion)
+		}
+	case *protocolv1.Envelope_RegisterRequest:
+		req := p.RegisterRequest
+		if strings.TrimSpace(req.DeviceId) == "" {
+			return fmt.Errorf("%w: register_request.device_id", ErrInvalidField)
+		}
+		if len(req.PublicKey) == 0 {
+			return fmt.Errorf("%w: register_request.public_key", ErrInvalidField)
+		}
+		if req.Capabilities == nil {
+			return fmt.Errorf("%w: register_request.capabilities", ErrInvalidField)
+		}
+	case *protocolv1.Envelope_RegisterResponse:
+	case *protocolv1.Envelope_HeartbeatRequest:
+		if strings.TrimSpace(p.HeartbeatRequest.DeviceId) == "" {
+			return fmt.Errorf("%w: heartbeat_request.device_id", ErrInvalidField)
+		}
+	case *protocolv1.Envelope_HeartbeatResponse:
+	case *protocolv1.Envelope_CallRequest:
+		call := p.CallRequest
+		if strings.TrimSpace(call.SessionId) == "" || strings.TrimSpace(call.CallerDeviceId) == "" || strings.TrimSpace(call.CalleeDeviceId) == "" {
+			return fmt.Errorf("%w: call_request ids must not be empty", ErrInvalidField)
+		}
+		if call.RequestedScope == protocolv1.SessionScope_SESSION_SCOPE_UNSPECIFIED {
+			return fmt.Errorf("%w: call_request.requested_scope", ErrInvalidField)
+		}
+	case *protocolv1.Envelope_CallResponse:
+		resp := p.CallResponse
+		if strings.TrimSpace(resp.SessionId) == "" {
+			return fmt.Errorf("%w: call_response.session_id", ErrInvalidField)
+		}
+		switch resp.Decision {
+		case protocolv1.CallDecision_CALL_DECISION_UNSPECIFIED:
+			return fmt.Errorf("%w: call_response.decision", ErrInvalidField)
+		case protocolv1.CallDecision_CALL_DECISION_REJECT:
+			if resp.GrantedScope != protocolv1.SessionScope_SESSION_SCOPE_UNSPECIFIED {
+				return fmt.Errorf("%w: rejected call must not grant scope", ErrInvalidField)
+			}
+		case protocolv1.CallDecision_CALL_DECISION_ACCEPT_VIEW_ONLY:
+			if resp.GrantedScope == protocolv1.SessionScope_SESSION_SCOPE_CONTROL {
+				return fmt.Errorf("%w: cannot grant control on accept_view_only", ErrInvalidField)
+			}
+			if resp.GrantedScope == protocolv1.SessionScope_SESSION_SCOPE_UNSPECIFIED {
+				return fmt.Errorf("%w: accepted call must specify granted_scope", ErrInvalidField)
+			}
+		case protocolv1.CallDecision_CALL_DECISION_ACCEPT_CONTROL:
+			if resp.GrantedScope == protocolv1.SessionScope_SESSION_SCOPE_UNSPECIFIED {
+				return fmt.Errorf("%w: accepted call must specify granted_scope", ErrInvalidField)
+			}
+		default:
+			return fmt.Errorf("%w: unknown decision", ErrInvalidField)
+		}
+	case *protocolv1.Envelope_SessionEnd:
+		end := p.SessionEnd
+		if strings.TrimSpace(end.SessionId) == "" {
+			return fmt.Errorf("%w: session_end.session_id", ErrInvalidField)
+		}
+		if end.Reason == protocolv1.EndReason_END_REASON_UNSPECIFIED {
+			return fmt.Errorf("%w: session_end.reason", ErrInvalidField)
+		}
+	default:
+		return ErrMissingPayload
+	}
+	return nil
+}
+
+func CapabilitiesFromPB(caps *protocolv1.DeviceCapabilities) (domain.DeviceCapabilities, error) {
+	if caps == nil {
+		return domain.DeviceCapabilities{}, fmt.Errorf("%w: capabilities", ErrInvalidField)
+	}
+	switch caps.Platform {
+	case "linux", "windows":
+	case "android":
+		if caps.CanHost {
+			return domain.DeviceCapabilities{}, fmt.Errorf("%w: android cannot host", ErrInvalidField)
+		}
+	default:
+		return domain.DeviceCapabilities{}, fmt.Errorf("%w: unknown platform %q", ErrInvalidField, caps.Platform)
+	}
+	return domain.DeviceCapabilities{
+		CanControl: caps.CanControl,
+		CanHost:    caps.CanHost,
+		Platform:   caps.Platform,
+	}, nil
+}
+
+func CanonicalValidSamples() map[string]*protocolv1.Envelope {
+	return map[string]*protocolv1.Envelope{
+		"hello_v1": {
+			ProtocolVersion: ProtocolVersionV1,
+			MessageId:       "msg-hello-1",
+			TimestampMs:     1765800000000,
+			Payload: &protocolv1.Envelope_Hello{
+				Hello: &protocolv1.Hello{
+					MinProtocolVersion: 1,
+					MaxProtocolVersion: 1,
+					ClientVersion:      "0.1.0-m0",
+				},
+			},
+		},
+		"hello_ack_v1": {
+			ProtocolVersion: ProtocolVersionV1,
+			MessageId:       "msg-hello-ack-1",
+			TimestampMs:     1765800000010,
+			Payload: &protocolv1.Envelope_HelloAck{
+				HelloAck: &protocolv1.HelloAck{
+					SelectedProtocolVersion: 1,
+					Accepted:                true,
+					ServerVersion:           "0.1.0-m0",
+				},
+			},
+		},
+		"register_request_linux": {
+			ProtocolVersion: ProtocolVersionV1,
+			MessageId:       "msg-reg-1",
+			TimestampMs:     1765800000100,
+			Payload: &protocolv1.Envelope_RegisterRequest{
+				RegisterRequest: &protocolv1.RegisterRequest{
+					DeviceId:  "linux-host-01",
+					PublicKey: []byte{1, 2, 3, 4, 5, 6, 7, 8},
+					Capabilities: &protocolv1.DeviceCapabilities{
+						CanControl: true,
+						CanHost:    true,
+						Platform:   "linux",
+					},
+					Nonce: "nonce-abc",
+				},
+			},
+		},
+		"register_response_ok": {
+			ProtocolVersion: ProtocolVersionV1,
+			MessageId:       "msg-reg-resp-1",
+			TimestampMs:     1765800000120,
+			Payload: &protocolv1.Envelope_RegisterResponse{
+				RegisterResponse: &protocolv1.RegisterResponse{
+					Accepted:        true,
+					LeaseTtlSeconds: 60,
+				},
+			},
+		},
+		"heartbeat_request": {
+			ProtocolVersion: ProtocolVersionV1,
+			MessageId:       "msg-hb-1",
+			TimestampMs:     1765800005000,
+			Payload: &protocolv1.Envelope_HeartbeatRequest{
+				HeartbeatRequest: &protocolv1.HeartbeatRequest{
+					DeviceId: "linux-host-01",
+				},
+			},
+		},
+		"heartbeat_response": {
+			ProtocolVersion: ProtocolVersionV1,
+			MessageId:       "msg-hb-resp-1",
+			TimestampMs:     1765800005010,
+			Payload: &protocolv1.Envelope_HeartbeatResponse{
+				HeartbeatResponse: &protocolv1.HeartbeatResponse{
+					LeaseTtlSeconds: 60,
+					ServerTimeMs:    1765800005010,
+				},
+			},
+		},
+		"call_request_control": {
+			ProtocolVersion: ProtocolVersionV1,
+			MessageId:       "msg-call-1",
+			TimestampMs:     1765800010000,
+			Payload: &protocolv1.Envelope_CallRequest{
+				CallRequest: &protocolv1.CallRequest{
+					SessionId:      "sess-m0-001",
+					CallerDeviceId: "android-ctrl-01",
+					CalleeDeviceId: "linux-host-01",
+					RequestedScope: protocolv1.SessionScope_SESSION_SCOPE_CONTROL,
+					ExpiresAtMs:    1765800040000,
+				},
+			},
+		},
+		"call_response_accept_view": {
+			ProtocolVersion: ProtocolVersionV1,
+			MessageId:       "msg-call-resp-1",
+			TimestampMs:     1765800012000,
+			Payload: &protocolv1.Envelope_CallResponse{
+				CallResponse: &protocolv1.CallResponse{
+					SessionId:    "sess-m0-001",
+					Decision:     protocolv1.CallDecision_CALL_DECISION_ACCEPT_VIEW_ONLY,
+					GrantedScope: protocolv1.SessionScope_SESSION_SCOPE_VIEW_ONLY,
+					Reason:       "host downgraded to view-only",
+				},
+			},
+		},
+		"session_end_revoked": {
+			ProtocolVersion: ProtocolVersionV1,
+			MessageId:       "msg-end-1",
+			TimestampMs:     1765800050000,
+			Payload: &protocolv1.Envelope_SessionEnd{
+				SessionEnd: &protocolv1.SessionEnd{
+					SessionId: "sess-m0-001",
+					Reason:    protocolv1.EndReason_END_REASON_REVOKED,
+					Detail:    "user revoked session",
+				},
+			},
+		},
+	}
+}
