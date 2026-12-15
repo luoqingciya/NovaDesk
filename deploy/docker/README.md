@@ -2,11 +2,22 @@
 
 包含 `signal`（设备租约与会话撮合）和 `relay`（转发与凭证校验）两个独立容器。
 
+> 如需完整的**在线部署（自动 TLS / Systemd）**与**离线交付包（断网 Docker / Systemd / 无 Root 二进制）**方案，请参阅 [服务端部署总览](../README.md)。
+
+## Compose 清单说明
+
+| 文件 | 适用场景 | 密钥方式 |
+| --- | --- | --- |
+| [compose.yaml](compose.yaml) | 本地源码构建与 CI 冒烟验证（`compose-smoke.sh`） | 支持 Hex 环境变量或文件挂载 |
+| [compose.prod.yaml](compose.prod.yaml) | 在线生产环境（拉取 `ghcr.io` 预构建镜像） | 强制只读挂载 `keys/voucher_*` 文件 |
+| [compose.tls.yaml](compose.tls.yaml) | 与 `compose.prod.yaml` 叠加启用 Caddy 自动 HTTPS/WSS | 复用 `compose.prod.yaml` |
+| [compose.offline.yaml](compose.offline.yaml) | 离线环境加载本地镜像包（`pull_policy: never`） | 强制只读挂载 `keys/voucher_*` 文件 |
+
 ## 环境变量配置
 
 | 变量 | 作用 | 默认值 / 说明 |
 | --- | --- | --- |
-| `NOVADESK_VERSION` | `/info` 返回的服务版本标签 | `0.1.0-rc.1` |
+| `NOVADESK_VERSION` | `/info` 返回的服务版本标签 | `0.1.0-Alpha.1` |
 | `SIGNAL_HOST_PORT` | `signal` 宿主机映射端口 | `18081` |
 | `RELAY_HOST_PORT` | `relay` 宿主机映射端口 | `18082` |
 | `NOVADESK_LEASE_TTL` | 设备注册租约有效期 | `60s` |
@@ -27,7 +38,7 @@
 ./scripts/deploy/gen-keys.sh ./deploy/docker/keys
 ```
 
-将 `voucher_signing.key` 只读挂载到 `signal` 容器并通过 `NOVADESK_VOUCHER_SIGNING_KEY_FILE` 引用；将 `voucher_verify.pub` 只读挂载到 `relay` 容器并通过 `NOVADESK_VOUCHER_VERIFY_KEY_FILE` 引用（可配合 Docker secrets 或只读 bind mount）。
+使用生产 Compose（`compose.prod.yaml` 或 `compose.offline.yaml`）时，仅将 `voucher_signing.key` 只读挂载至 `signal`，仅将 `voucher_verify.pub` 只读挂载至 `relay`。
 
 ## 启动与健康校验
 
@@ -48,9 +59,9 @@ curl -s http://127.0.0.1:18082/info
 
 ## 升级、回滚与排障
 
-- **平滑升级与指纹核验**：拉取新镜像或更新源码后重新 `up -d --build`，重启完成后再次比对 `signal` 与 `relay` `/info` 中的 `voucher_key_fingerprint`，确认重启前后指纹完全一致。在线设备租约保存在内存中，服务重启后客户端将自动或按重连周期重新发起 `RegisterRequest` 上线。
-- **快速回滚**：将 Compose 版本变量或镜像标签切回上一已验收版本并执行 `docker compose up -d`，保持密钥文件或配置不变，客户端无需更换受信任密钥。
-- **排障详见**：[运维、升级、回滚与故障排查手册](../../docs/operations.md)。
+- **平滑升级与指纹核验**：拉取新镜像或更新源码后重新启动，完成后再次核验 `/info` 中的 `voucher_key_fingerprint`，也可使用 `novadesk-ctl doctor` 一键检查。
+- **快速回滚**：将镜像标签切回上一已验收版本并重启，保持密钥文件不变。
+- **排障详见**：[运维、升级与故障排查手册](../../docs/operations.md) 与 [部署总览](../README.md)。
 
 ## 停止与清理
 

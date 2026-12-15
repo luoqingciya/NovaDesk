@@ -1,45 +1,46 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { createClientBridge, type ClientBridge } from "./api/clientBridge";
 import { IncomingCallModal } from "./components/IncomingCallModal";
-import type { ClientSnapshot, PlatformKind, SessionScope } from "./types/session";
+import {
+  detectInitialLocale,
+  MESSAGES,
+  persistLocale,
+  type Locale,
+} from "./i18n";
+import type { ClientSnapshot, SessionScope } from "./types/session";
 
 type WorkspaceTab = "devices" | "session" | "host" | "logs";
 
-interface QuickDevicePreset {
-  id: string;
-  label: string;
-  platform: PlatformKind;
-  hint: string;
-}
-
-const SAVED_DEVICES: QuickDevicePreset[] = [
-  {
-    id: "win-host-01",
-    label: "Windows Desktop",
-    platform: "windows",
-    hint: "Direct LAN / Relay · Dual 1080p",
-  },
-  {
-    id: "linux-desk-02",
-    label: "Linux Workstation",
-    platform: "linux",
-    hint: "X11 / Wayland Portal",
-  },
-];
-
 interface AppProps {
   bridge?: ClientBridge;
+  initialLocale?: Locale;
 }
 
-export function App({ bridge: providedBridge }: AppProps) {
+export function App({ bridge: providedBridge, initialLocale }: AppProps) {
   const [bridge] = useState<ClientBridge>(() => providedBridge ?? createClientBridge());
   const [snapshot, setSnapshot] = useState<ClientSnapshot | null>(null);
+  const [locale, setLocale] = useState<Locale>(() => detectInitialLocale(initialLocale));
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("devices");
   const [peerIdInput, setPeerIdInput] = useState("win-host-01");
   const [simCallerInput, setSimCallerInput] = useState("android-ctrl-02");
   const [simScope, setSimScope] = useState<SessionScope>("control");
   const [softKeyText, setSoftKeyText] = useState("");
   const [error, setError] = useState<string | null>(null);
+
+  const t = MESSAGES[locale];
+
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = t.htmlLang;
+      document.title = t.appTitle;
+    }
+  }, [t]);
+
+  useEffect(() => {
+    if (initialLocale) {
+      void bridge.setLocale(initialLocale).catch(() => {});
+    }
+  }, [bridge, initialLocale]);
 
   useEffect(() => {
     let mounted = true;
@@ -85,10 +86,16 @@ export function App({ bridge: providedBridge }: AppProps) {
     }
   };
 
+  const handleLocaleChange = (nextLocale: Locale) => {
+    setLocale(nextLocale);
+    persistLocale(nextLocale);
+    void runAction(() => bridge.setLocale(nextLocale));
+  };
+
   if (!snapshot) {
     return (
       <main className="uu-main">
-        <p>Loading NovaDesk client...</p>
+        <p>{t.loading}</p>
       </main>
     );
   }
@@ -96,6 +103,7 @@ export function App({ bridge: providedBridge }: AppProps) {
   const { session, capabilities } = snapshot;
   const isIdle = session.kind === "idle";
   const isIncoming = session.kind === "incoming";
+  const isDesktop = capabilities.platform !== "android";
 
   const handleCallSubmit = (e: FormEvent, scope: SessionScope) => {
     e.preventDefault();
@@ -104,12 +112,12 @@ export function App({ bridge: providedBridge }: AppProps) {
 
   const viewTitle =
     activeTab === "devices"
-      ? "我的设备与快速连接"
+      ? t.titleDevices
       : activeTab === "session"
-        ? "远程桌面控制台"
+        ? t.titleSession
         : activeTab === "host"
-          ? "本机被控与共享管理"
-          : "运行与安全审计日志";
+          ? t.titleHost
+          : t.titleLogs;
 
   const showDevicesSection = activeTab === "devices";
   const showSessionStage =
@@ -120,7 +128,7 @@ export function App({ bridge: providedBridge }: AppProps) {
 
   return (
     <div className="uu-shell">
-      <aside className="uu-sidebar" aria-label="Primary navigation">
+      <aside className="uu-sidebar" aria-label={t.sidebarAria}>
         <div className="uu-brand">
           <div className="uu-brand-mark" aria-hidden="true">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
@@ -143,8 +151,27 @@ export function App({ bridge: providedBridge }: AppProps) {
           </div>
           <div>
             <div className="uu-brand-title">NovaDesk</div>
-            <div className="uu-brand-ver tabular">v0.1.0-Alpha.1</div>
+            <div className="uu-brand-ver tabular">{t.brandSubtitle}</div>
           </div>
+        </div>
+
+        <div className="uu-lang-switch" role="group" aria-label={t.langGroupAria}>
+          <button
+            type="button"
+            className={locale === "zh-CN" ? "primary" : undefined}
+            aria-pressed={locale === "zh-CN"}
+            onClick={() => handleLocaleChange("zh-CN")}
+          >
+            {t.langZh}
+          </button>
+          <button
+            type="button"
+            className={locale === "en-US" ? "primary" : undefined}
+            aria-pressed={locale === "en-US"}
+            onClick={() => handleLocaleChange("en-US")}
+          >
+            {t.langEn}
+          </button>
         </div>
 
         <nav className="uu-nav">
@@ -154,7 +181,7 @@ export function App({ bridge: providedBridge }: AppProps) {
             aria-current={activeTab === "devices" ? "page" : undefined}
             onClick={() => setActiveTab("devices")}
           >
-            我的设备
+            {t.navDevices}
           </button>
           <button
             type="button"
@@ -162,7 +189,7 @@ export function App({ bridge: providedBridge }: AppProps) {
             aria-current={activeTab === "session" ? "page" : undefined}
             onClick={() => setActiveTab("session")}
           >
-            远程桌面
+            {t.navSession}
           </button>
           {capabilities.can_host && (
             <button
@@ -171,7 +198,7 @@ export function App({ bridge: providedBridge }: AppProps) {
               aria-current={activeTab === "host" ? "page" : undefined}
               onClick={() => setActiveTab("host")}
             >
-              本机共享
+              {t.navHost}
             </button>
           )}
           <button
@@ -180,39 +207,58 @@ export function App({ bridge: providedBridge }: AppProps) {
             aria-current={activeTab === "logs" ? "page" : undefined}
             onClick={() => setActiveTab("logs")}
           >
-            运行日志
+            {t.navLogs}
           </button>
         </nav>
 
-        <section className="uu-local-card" aria-label="Local device identity">
-          <div className="uu-local-title">
-            <span className="uu-dot" aria-hidden="true" />
-            <span>Local Device: {snapshot.local_device_id}</span>
-          </div>
-          <div className="uu-local-meta tabular">
-            Key: <code>{snapshot.device_fingerprint}</code>
-          </div>
-          <div className="uu-local-meta">
-            <span>
-              {capabilities.can_control ? "Controller: Enabled" : "Controller: Disabled"}
-            </span>
-            <span> · </span>
-            <span>
-              {capabilities.can_host ? "Host: Enabled" : "Host: Controller-Only"}
-            </span>
-          </div>
-        </section>
+        <div className="uu-sidebar-footer">
+          {isDesktop && (
+            <section className="uu-tray-card" aria-label={t.trayTitle}>
+              <label className="uu-tray-toggle">
+                <input
+                  type="checkbox"
+                  checked={snapshot.close_to_tray}
+                  onChange={(e) =>
+                    void runAction(() => bridge.setCloseToTray(e.target.checked))
+                  }
+                />
+                <span>{t.trayCloseToggle}</span>
+              </label>
+              <div className="actions">
+                <button
+                  type="button"
+                  onClick={() => void bridge.hideToTray()}
+                >
+                  {t.trayHideBtn}
+                </button>
+              </div>
+            </section>
+          )}
+
+          <section className="uu-local-card" aria-label={t.localCardAria}>
+            <div className="uu-local-title">
+              <span className="uu-dot" aria-hidden="true" />
+              <span>{t.localDevice(snapshot.local_device_id)}</span>
+            </div>
+            <div className="uu-local-meta tabular">
+              {t.keyFingerprint} <code>{snapshot.device_fingerprint}</code>
+            </div>
+            <div className="uu-local-meta">
+              <span>{t.controllerState(capabilities.can_control)}</span>
+              <span> · </span>
+              <span>{t.hostState(capabilities.can_host)}</span>
+            </div>
+          </section>
+        </div>
       </aside>
 
       <main className="uu-main">
         <header className="uu-header">
           <h1>{viewTitle}</h1>
-          <div className="uu-status-strip" aria-label="Device capabilities">
-            <span className="uu-status-item">Platform: {capabilities.platform}</span>
-            <span className="uu-status-item">
-              {snapshot.online ? "Status: Online" : "Status: Offline"}
-            </span>
-            <span className="uu-status-item">Path: {snapshot.connection.path}</span>
+          <div className="uu-status-strip" aria-label={t.statusStripAria}>
+            <span className="uu-status-item">{t.platformBadge(capabilities.platform)}</span>
+            <span className="uu-status-item">{t.onlineBadge(snapshot.online)}</span>
+            <span className="uu-status-item">{t.pathBadge(snapshot.connection.path)}</span>
           </div>
         </header>
 
@@ -225,19 +271,19 @@ export function App({ bridge: providedBridge }: AppProps) {
         {showDevicesSection && (
           <>
             <section className="card" aria-labelledby="connect-heading">
-              <h2 id="connect-heading">Connect to Remote Device</h2>
+              <h2 id="connect-heading">{t.connectHeading}</h2>
               <form
                 className="uu-connect-bar"
                 onSubmit={(e) => handleCallSubmit(e, "view_only")}
               >
                 <div className="uu-connect-field">
-                  <label htmlFor="peer-id-input">Remote Device ID</label>
+                  <label htmlFor="peer-id-input">{t.remoteIdLabel}</label>
                   <input
                     id="peer-id-input"
                     type="text"
                     value={peerIdInput}
                     onChange={(e) => setPeerIdInput(e.target.value)}
-                    placeholder="e.g. win-host-01"
+                    placeholder={t.remoteIdPlaceholder}
                     disabled={!isIdle}
                   />
                 </div>
@@ -250,10 +296,10 @@ export function App({ bridge: providedBridge }: AppProps) {
                       void runAction(() => bridge.startCall(peerIdInput, "control"))
                     }
                   >
-                    Request Control
+                    {t.requestControlBtn}
                   </button>
                   <button type="submit" disabled={!isIdle}>
-                    Request View-Only
+                    {t.requestViewOnlyBtn}
                   </button>
                 </div>
               </form>
@@ -261,9 +307,9 @@ export function App({ bridge: providedBridge }: AppProps) {
 
             <section className="uu-device-container" aria-labelledby="device-cards-heading">
               <div className="card">
-                <h2 id="device-cards-heading">常用远程设备</h2>
+                <h2 id="device-cards-heading">{t.deviceCardsHeading}</h2>
                 <div className="uu-device-grid">
-                  {SAVED_DEVICES.map((dev) => {
+                  {t.savedDevices.map((dev) => {
                     const selected = peerIdInput === dev.id;
                     return (
                       <article
@@ -302,7 +348,7 @@ export function App({ bridge: providedBridge }: AppProps) {
                             disabled={!isIdle}
                             onClick={() => setPeerIdInput(dev.id)}
                           >
-                            Select {dev.id}
+                            {t.selectDeviceBtn(dev.id)}
                           </button>
                           <button
                             type="button"
@@ -313,7 +359,7 @@ export function App({ bridge: providedBridge }: AppProps) {
                               void runAction(() => bridge.startCall(dev.id, "control"));
                             }}
                           >
-                            Quick Connect
+                            {t.quickConnectBtn}
                           </button>
                         </div>
                       </article>
@@ -327,19 +373,15 @@ export function App({ bridge: providedBridge }: AppProps) {
 
         {showSessionStage && (
           <section className="card" aria-labelledby="session-heading">
-            <h2 id="session-heading">Session Status</h2>
+            <h2 id="session-heading">{t.sessionHeading}</h2>
             {session.kind === "idle" && (
               <div className="uu-stage">
-                <div className="uu-stage-canvas">
-                  Idle — ready to initiate or receive a 1:1 session.
-                </div>
+                <div className="uu-stage-canvas">{t.idleStageText}</div>
               </div>
             )}
             {session.kind === "calling" && (
               <>
-                <p>
-                  Calling <strong>{session.peer_id}</strong> ({session.requested_scope})...
-                </p>
+                <p>{t.callingText(session.peer_id, session.requested_scope)}</p>
                 <div className="actions">
                   <button
                     type="button"
@@ -347,7 +389,7 @@ export function App({ bridge: providedBridge }: AppProps) {
                       void runAction(() => bridge.simulateRemoteAccept("view_only"))
                     }
                   >
-                    Simulate Peer Accept (View)
+                    {t.simRemoteAcceptViewBtn}
                   </button>
                   <button
                     type="button"
@@ -356,95 +398,91 @@ export function App({ bridge: providedBridge }: AppProps) {
                       void runAction(() => bridge.simulateRemoteAccept("control"))
                     }
                   >
-                    Simulate Peer Accept (Control)
+                    {t.simRemoteAcceptControlBtn}
                   </button>
                   <button
                     type="button"
                     className="danger"
                     onClick={() => void runAction(() => bridge.simulateRemoteReject())}
                   >
-                    Simulate Peer Reject
+                    {t.simRemoteRejectBtn}
                   </button>
                   <button
                     type="button"
                     onClick={() => void runAction(() => bridge.endSession("user_ended"))}
                   >
-                    Cancel Call
+                    {t.cancelCallBtn}
                   </button>
                 </div>
               </>
             )}
             {session.kind === "incoming" && (
               <div className="uu-stage">
-                <div className="uu-stage-canvas">
-                  Incoming request from {session.peer_id} awaiting decision...
-                </div>
+                <div className="uu-stage-canvas">{t.incomingStageText(session.peer_id)}</div>
               </div>
             )}
             {session.kind === "active" && (
               <div className="uu-stage">
                 <div className="uu-stage-bar">
                   <div className="uu-stage-metrics tabular">
-                    <span>Session: {session.session_id}</span>
-                    <span>Peer: {session.peer_id}</span>
-                    <span>Role: {session.role}</span>
-                    <span>Scope: {session.granted_scope}</span>
-                    <span>
-                      Input: {session.input_enabled ? "Authorized" : "Blocked"}
-                    </span>
-                    <span>Scale: {snapshot.scale_mode}</span>
-                    <span>Orientation: {snapshot.mobile.orientation}</span>
-                    <span>Zoom: {snapshot.mobile.zoom.toFixed(1)}x</span>
-                    <span>Lifecycle: {snapshot.mobile.lifecycle}</span>
+                    <span>{t.metricSession(session.session_id)}</span>
+                    <span>{t.metricPeer(session.peer_id)}</span>
+                    <span>{t.metricRole(session.role)}</span>
+                    <span>{t.metricScope(session.granted_scope)}</span>
+                    <span>{t.metricInput(session.input_enabled)}</span>
+                    <span>{t.metricScale(snapshot.scale_mode)}</span>
+                    <span>{t.metricOrientation(snapshot.mobile.orientation)}</span>
+                    <span>{t.metricZoom(snapshot.mobile.zoom)}</span>
+                    <span>{t.metricLifecycle(snapshot.mobile.lifecycle)}</span>
                     {snapshot.connection.endpoint && (
-                      <span>Endpoint: {snapshot.connection.endpoint}</span>
+                      <span>{t.metricEndpoint(snapshot.connection.endpoint)}</span>
                     )}
                     {snapshot.connection.short_auth_code && (
-                      <span>SAS: {snapshot.connection.short_auth_code}</span>
+                      <span>{t.metricSas(snapshot.connection.short_auth_code)}</span>
                     )}
                     {snapshot.connection.rtt_ms !== null && (
-                      <span>RTT: {snapshot.connection.rtt_ms}ms</span>
+                      <span>{t.metricRtt(snapshot.connection.rtt_ms)}</span>
                     )}
                   </div>
-                  <div className="uu-segmented" role="group" aria-label="Scale mode">
+                  <div className="uu-segmented" role="group" aria-label={t.scaleGroupAria}>
                     <button
                       type="button"
                       className={snapshot.scale_mode === "fit" ? "primary" : undefined}
                       onClick={() => void runAction(() => bridge.setScaleMode("fit"))}
                     >
-                      Scale: Fit
+                      {t.scaleFitBtn}
                     </button>
                     <button
                       type="button"
                       className={snapshot.scale_mode === "actual" ? "primary" : undefined}
                       onClick={() => void runAction(() => bridge.setScaleMode("actual"))}
                     >
-                      Scale: 100% Actual
+                      {t.scaleActualBtn}
                     </button>
                     <button
                       type="button"
                       className={snapshot.scale_mode === "stretch" ? "primary" : undefined}
                       onClick={() => void runAction(() => bridge.setScaleMode("stretch"))}
                     >
-                      Scale: Stretch
+                      {t.scaleStretchBtn}
                     </button>
                   </div>
                 </div>
 
                 {snapshot.connection.fallback_reason && (
                   <div className="error-banner" role="status">
-                    Fallback Reason: {snapshot.connection.fallback_reason}
+                    {t.fallbackReasonBanner(snapshot.connection.fallback_reason)}
                   </div>
                 )}
 
                 <div className="uu-stage-canvas">
                   {session.input_enabled
-                    ? `Active Control Viewport (${snapshot.scale_mode})`
-                    : `Read-Only Viewport (${snapshot.scale_mode}) — remote input blocked`}
+                    ? t.activeControlViewport(snapshot.scale_mode)
+                    : t.readOnlyViewport(snapshot.scale_mode)}
                 </div>
 
                 <div className="uu-stage-controls">
-                  <div className="actions" aria-label="Connection path">
+                  <div className="actions" aria-label={t.connectionPathAria}>
                     <button
                       type="button"
                       className={
@@ -454,7 +492,7 @@ export function App({ bridge: providedBridge }: AppProps) {
                         void runAction(() => bridge.switchConnectionPath("direct"))
                       }
                     >
-                      Use Direct (LAN)
+                      {t.useDirectBtn}
                     </button>
                     <button
                       type="button"
@@ -467,7 +505,7 @@ export function App({ bridge: providedBridge }: AppProps) {
                         )
                       }
                     >
-                      Simulate Relay Fallback
+                      {t.simRelayBtn}
                     </button>
                     <button
                       type="button"
@@ -478,17 +516,17 @@ export function App({ bridge: providedBridge }: AppProps) {
                         )
                       }
                     >
-                      Simulate Transport Failure
+                      {t.simFailureBtn}
                     </button>
                   </div>
 
-                  <div className="actions" aria-label="Soft keyboard controls">
+                  <div className="actions" aria-label={t.softKeyboardAria}>
                     <input
-                      aria-label="Soft keyboard input"
+                      aria-label={t.softKeyboardInputAria}
                       type="text"
                       value={softKeyText}
                       disabled={!session.input_enabled}
-                      placeholder="Type text for soft keyboard"
+                      placeholder={t.softKeyboardPlaceholder}
                       onChange={(e) => setSoftKeyText(e.target.value)}
                     />
                     <button
@@ -500,7 +538,7 @@ export function App({ bridge: providedBridge }: AppProps) {
                         void runAction(() => bridge.sendSoftKeyboardText(textToSend));
                       }}
                     >
-                      Send Soft Keyboard
+                      {t.sendSoftKeyboardBtn}
                     </button>
                   </div>
 
@@ -510,7 +548,7 @@ export function App({ bridge: providedBridge }: AppProps) {
                       disabled={!session.input_enabled}
                       onClick={() => void runAction(() => bridge.sendMockInput(640, 360))}
                     >
-                      Send Test Pointer Input
+                      {t.sendPointerBtn}
                     </button>
                     <button
                       type="button"
@@ -525,7 +563,7 @@ export function App({ bridge: providedBridge }: AppProps) {
                         )
                       }
                     >
-                      Toggle Orientation
+                      {t.toggleOrientationBtn}
                     </button>
                     <button
                       type="button"
@@ -538,7 +576,7 @@ export function App({ bridge: providedBridge }: AppProps) {
                         )
                       }
                     >
-                      Zoom +
+                      {t.zoomInBtn}
                     </button>
                     <button
                       type="button"
@@ -551,7 +589,7 @@ export function App({ bridge: providedBridge }: AppProps) {
                         )
                       }
                     >
-                      Zoom -
+                      {t.zoomOutBtn}
                     </button>
                     <button
                       type="button"
@@ -561,26 +599,26 @@ export function App({ bridge: providedBridge }: AppProps) {
                         )
                       }
                     >
-                      Reset Zoom
+                      {t.resetZoomBtn}
                     </button>
                     <button
                       type="button"
                       onClick={() => void runAction(() => bridge.triggerAppBackground())}
                     >
-                      Background (Release Keys)
+                      {t.backgroundBtn}
                     </button>
                     <button
                       type="button"
                       onClick={() => void runAction(() => bridge.triggerAppResume())}
                     >
-                      Resume Foreground
+                      {t.resumeBtn}
                     </button>
                     {session.granted_scope === "control" && (
                       <button
                         type="button"
                         onClick={() => void runAction(() => bridge.revokeControl())}
                       >
-                        Revoke Control
+                        {t.revokeControlBtn}
                       </button>
                     )}
                     <button
@@ -590,7 +628,7 @@ export function App({ bridge: providedBridge }: AppProps) {
                         void runAction(() => bridge.endSession("user_ended"))
                       }
                     >
-                      End Session
+                      {t.endSessionBtn}
                     </button>
                   </div>
                 </div>
@@ -600,8 +638,7 @@ export function App({ bridge: providedBridge }: AppProps) {
               <>
                 <div className="uu-stage">
                   <div className="uu-stage-canvas">
-                    Session {session.session_id} ended ({session.reason}). Fresh
-                    approval required to reconnect.
+                    {t.endedStageText(session.session_id, session.reason)}
                   </div>
                 </div>
                 <div className="actions">
@@ -610,7 +647,7 @@ export function App({ bridge: providedBridge }: AppProps) {
                     className="primary"
                     onClick={() => void runAction(() => bridge.resetSession())}
                   >
-                    Return to Idle
+                    {t.returnIdleBtn}
                   </button>
                 </div>
               </>
@@ -621,14 +658,12 @@ export function App({ bridge: providedBridge }: AppProps) {
         {(showHostSection || showLogsSection) && (
           <section className="card" aria-labelledby="sim-heading">
             <h2 id="sim-heading">
-              {showHostSection
-                ? "Incoming Request Simulator & Activity Log"
-                : "Controller Activity Log"}
+              {showHostSection ? t.hostSimHeading : t.controllerLogsHeading}
             </h2>
             {showHostSection && (
               <div className="actions">
                 <input
-                  aria-label="Simulated caller ID"
+                  aria-label={t.simCallerAria}
                   type="text"
                   value={simCallerInput}
                   onChange={(e) => setSimCallerInput(e.target.value)}
@@ -644,7 +679,7 @@ export function App({ bridge: providedBridge }: AppProps) {
                     );
                   }}
                 >
-                  Simulate Incoming (View-Only)
+                  {t.simIncomingViewBtn}
                 </button>
                 <button
                   type="button"
@@ -656,12 +691,12 @@ export function App({ bridge: providedBridge }: AppProps) {
                     );
                   }}
                 >
-                  Simulate Incoming (Control)
+                  {t.simIncomingControlBtn}
                 </button>
               </div>
             )}
             {showLogsSection && (
-              <ul className="log-list" aria-label="Activity log">
+              <ul className="log-list" aria-label={t.activityLogAria}>
                 {snapshot.activity_log.map((entry, idx) => (
                   <li key={`${idx}-${entry}`}>{entry}</li>
                 ))}
@@ -673,6 +708,7 @@ export function App({ bridge: providedBridge }: AppProps) {
 
       <IncomingCallModal
         open={isIncoming}
+        locale={locale}
         sessionId={isIncoming ? session.session_id : ""}
         callerId={isIncoming ? session.peer_id : ""}
         requestedScope={isIncoming ? session.requested_scope : simScope}

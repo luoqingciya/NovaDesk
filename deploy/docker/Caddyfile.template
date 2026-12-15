@@ -1,0 +1,21 @@
+${NOVADESK_DOMAIN} {
+    @signal path /ws/signal/* /signal/*
+    handle @signal {
+        uri strip_prefix /signal
+        reverse_proxy signal:8080
+    }
+
+    @relay path /ws/relay/* /relay/*
+    handle @relay {
+        uri strip_prefix /relay
+        reverse_proxy relay:8080
+    }
+
+    handle /healthz {
+        reverse_proxy signal:8080
+    }
+
+    handle {
+        respond "NovaDesk TLS gateway" 200
+    }
+}

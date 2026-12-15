@@ -183,13 +183,61 @@ body {
 }
 
 .uu-local-card {
-  margin-block-start: auto;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 0.85rem;
   display: grid;
   gap: 0.35rem;
+}
+
+.uu-sidebar-footer {
+  margin-block-start: auto;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.uu-lang-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: clip;
+}
+
+.uu-lang-switch button {
+  border: 0;
+  border-radius: 0;
+  padding: 0.4rem 0.5rem;
+  font-size: var(--text-sm);
+  background: var(--bg-surface);
+}
+
+.uu-lang-switch button:first-child {
+  border-inline-end: 1px solid var(--border);
+}
+
+.uu-lang-switch button.primary {
+  background: var(--brand);
+  color: var(--brand-text);
+}
+
+.uu-tray-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.75rem 0.85rem;
+  display: grid;
+  gap: 0.55rem;
+}
+
+.uu-tray-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  cursor: pointer;
 }
 
 .uu-local-title {
@@ -562,7 +610,7 @@ dialog:modal {
     justify-content: center;
   }
 
-  .uu-local-card {
+  .uu-sidebar-footer {
     margin-block-start: 0;
   }
 

@@ -128,7 +128,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker compose -f deploy/docker/compose.yaml config -q
+      - run: |
+          docker compose -f deploy/docker/compose.yaml config -q
+          docker compose -f deploy/docker/compose.prod.yaml config -q
+          docker compose -f deploy/docker/compose.prod.yaml -f deploy/docker/compose.tls.yaml config -q
+          docker compose -f deploy/docker/compose.offline.yaml config -q
 
   package-config:
     needs: plan

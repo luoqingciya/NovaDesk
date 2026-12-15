@@ -66,7 +66,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: ./scripts/deploy/compose-smoke.sh
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: server/go.sum
+      - run: |
+          ./scripts/deploy/compose-smoke.sh
+          ./scripts/deploy/offline-bundle-smoke.sh
 
   session-e2e:
     needs: plan
@@ -185,10 +191,38 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: client/app/pnpm-lock.yaml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-34 build-tools;34.0.0 ndk;27.2.12479018"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
       - run: |
           python3 -m json.tool client/app/src-tauri/tauri.conf.json >/dev/null
           python3 -m json.tool client/app/src-tauri/tauri.android.conf.json >/dev/null
-          python3 scripts/ci/check_android_manifest.py
+          export NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          OUT_DIR="dist-pr-android"
+          ANDROID_TARGET="aarch64"
+          export OUT_DIR ANDROID_TARGET
+          ./scripts/release/build_android_apk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr-android-apk
+          path: dist-pr-android/*.apk
+          retention-days: 7
+          if-no-files-found: error
 
   gate:
     name: PR Review

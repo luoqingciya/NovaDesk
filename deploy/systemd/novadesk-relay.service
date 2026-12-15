@@ -1,0 +1,26 @@
+[Unit]
+Description=NovaDesk Relay Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=novadesk
+Group=novadesk
+EnvironmentFile=/etc/novadesk/server.env
+Environment=NOVADESK_LISTEN_ADDR=:18082
+Environment=NOVADESK_VOUCHER_VERIFY_KEY_FILE=/etc/novadesk/keys/voucher_verify.pub
+ExecStart=/usr/local/bin/novadesk-relay
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/novadesk/keys/voucher_verify.pub
+AmbientCapabilities=
+CapabilityBoundingSet=
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

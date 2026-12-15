@@ -82,4 +82,6 @@ export interface ClientSnapshot {
   capabilities: DeviceCapabilities;
   session: SessionState;
   activity_log: string[];
+  close_to_tray: boolean;
+  locale: string;
 }

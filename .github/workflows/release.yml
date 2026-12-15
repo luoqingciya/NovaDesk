@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 concurrency:
   group: release-${{ github.ref_name }}
@@ -110,6 +111,47 @@ jobs:
           path: dist-release/
           if-no-files-found: error
 
+  package-android:
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: client/app/pnpm-lock.yaml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-34 build-tools;34.0.0 ndk;27.2.12479018"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install Android host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config
+      - name: Build and sign Android APK
+        run: |
+          export NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          VERSION="${{ github.ref_name }}"
+          OUT_DIR="dist-release"
+          ANDROID_TARGET="aarch64"
+          export VERSION OUT_DIR ANDROID_TARGET
+          ./scripts/release/build_android_apk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist-release/*.apk
+          if-no-files-found: error
+
   build-images:
     needs: verify-tag
     runs-on: ubuntu-latest
@@ -118,19 +160,39 @@ jobs:
       relay_digest: ${{ steps.digests.outputs.relay_digest }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: server/go.sum
       - run: ./scripts/deploy/compose-smoke.sh
-      - name: Build release server images and record digests
+      - name: Build, push GHCR images, and build offline server bundle
         id: digests
+        env:
+          GHCR_TOKEN: ${{ github.token }}
         run: |
-          docker build -f server/Dockerfile --target signal -t "novadesk-signal:${{ github.ref_name }}" server
-          docker build -f server/Dockerfile --target relay -t "novadesk-relay:${{ github.ref_name }}" server
-          SIGNAL_ID=$(docker image inspect "novadesk-signal:${{ github.ref_name }}" --format '{{.Id}}')
-          RELAY_ID=$(docker image inspect "novadesk-relay:${{ github.ref_name }}" --format '{{.Id}}')
+          OWNER_LOWER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          TAG="${{ github.ref_name }}"
+          CLEAN_VER="${TAG#v}"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build -f server/Dockerfile --target signal -t "ghcr.io/${OWNER_LOWER}/novadesk-signal:${TAG}" -t "novadesk-signal:${CLEAN_VER}" server
+          docker build -f server/Dockerfile --target relay -t "ghcr.io/${OWNER_LOWER}/novadesk-relay:${TAG}" -t "novadesk-relay:${CLEAN_VER}" server
+          docker push "ghcr.io/${OWNER_LOWER}/novadesk-signal:${TAG}"
+          docker push "ghcr.io/${OWNER_LOWER}/novadesk-relay:${TAG}"
+          SIGNAL_ID=$(docker image inspect "ghcr.io/${OWNER_LOWER}/novadesk-signal:${TAG}" --format '{{.Id}}')
+          RELAY_ID=$(docker image inspect "ghcr.io/${OWNER_LOWER}/novadesk-relay:${TAG}" --format '{{.Id}}')
           echo "signal_digest=${SIGNAL_ID}" >> "$GITHUB_OUTPUT"
           echo "relay_digest=${RELAY_ID}" >> "$GITHUB_OUTPUT"
+          ./scripts/deploy/build-offline-bundle.sh --version "${TAG}" --with-docker-images --output-dir dist-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-server-offline
+          path: |
+            dist-server/*.tar.gz
+            dist-server/*.sha256
+          if-no-files-found: error
 
   publish:
-    needs: [package-linux, package-windows, build-images]
+    needs: [package-linux, package-windows, package-android, build-images]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
