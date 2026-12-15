@@ -54,3 +54,15 @@
 ```bash
 ./scripts/e2e/direct-e2e.sh
 ```
+
+## 5. Android 仅主控端与防卡键重连 E2E（[android_controller_e2e.rs](../../client/plugins/platform-android/tests/android_controller_e2e.rs)）
+
+启动真实 Go `signal` 与 `relay` 并执行清单权限审计，验证：
+
+1. Android 主控端分别连接 Windows 与 Linux 被控端，解码 720p 视频帧并完成横竖屏切换、缩放触控、软键盘组合键输入与切后台 `ReleaseAll` 释放；
+2. 桌面端呼叫 Android 设备返回 `hosting_not_supported`；
+3. 拖拽按住期间断网触发被控端全键释放与 `END_REASON_PEER_OFFLINE`，重连后新会话 cleanly 建立且无泄漏。
+
+```bash
+./scripts/e2e/android-e2e.sh
+```

@@ -2,6 +2,12 @@ export type PlatformKind = "linux" | "windows" | "android";
 export type SessionScope = "view_only" | "control";
 export type SessionRole = "controller" | "host";
 export type ScaleMode = "fit" | "actual" | "stretch";
+export type Orientation = "portrait" | "landscape";
+export type AppLifecycleState =
+  | "foreground"
+  | "background"
+  | "disconnected"
+  | "reconnecting";
 export type ConnectionPath =
   | "disconnected"
   | "negotiating_direct"
@@ -58,12 +64,21 @@ export interface ConnectionStatus {
   short_auth_code: string | null;
 }
 
+export interface MobileControlState {
+  orientation: Orientation;
+  zoom: number;
+  lifecycle: AppLifecycleState;
+  sticky_ctrl: boolean;
+  sticky_alt: boolean;
+}
+
 export interface ClientSnapshot {
   local_device_id: string;
   device_fingerprint: string;
   online: boolean;
   scale_mode: ScaleMode;
   connection: ConnectionStatus;
+  mobile: MobileControlState;
   capabilities: DeviceCapabilities;
   session: SessionState;
   activity_log: string[];

@@ -5,11 +5,33 @@ use novadesk_domain::{
     CallDecision, ConnectionPath, ConnectionStatus, DeviceCapabilities, DeviceId, EndReason,
     ScaleMode, SessionScope, SessionState,
 };
+use novadesk_platform_android::{AppLifecycleState, Orientation, SoftKeyboardTranslator};
 use novadesk_transport::DeviceKeypair;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MobileControlState {
+    pub orientation: Orientation,
+    pub zoom: f64,
+    pub lifecycle: AppLifecycleState,
+    pub sticky_ctrl: bool,
+    pub sticky_alt: bool,
+}
+
+impl Default for MobileControlState {
+    fn default() -> Self {
+        Self {
+            orientation: Orientation::Portrait,
+            zoom: 1.0,
+            lifecycle: AppLifecycleState::Foreground,
+            sticky_ctrl: false,
+            sticky_alt: false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ClientSnapshot {
@@ -18,6 +40,7 @@ pub struct ClientSnapshot {
     pub online: bool,
     pub scale_mode: ScaleMode,
     pub connection: ConnectionStatus,
+    pub mobile: MobileControlState,
     pub capabilities: DeviceCapabilities,
     pub session: SessionState,
     pub activity_log: Vec<String>,
@@ -130,6 +153,8 @@ pub struct AppState {
     service: Mutex<AppClientService>,
     scale_mode: Mutex<ScaleMode>,
     connection: Mutex<ConnectionStatus>,
+    mobile: Mutex<MobileControlState>,
+    keyboard_translator: Mutex<SoftKeyboardTranslator>,
     device_fingerprint: String,
     logs: LogSink,
 }
@@ -157,6 +182,8 @@ impl AppState {
             service: Mutex::new(service),
             scale_mode: Mutex::new(ScaleMode::Fit),
             connection: Mutex::new(ConnectionStatus::disconnected()),
+            mobile: Mutex::new(MobileControlState::default()),
+            keyboard_translator: Mutex::new(SoftKeyboardTranslator::default()),
             device_fingerprint,
             logs,
         }
@@ -169,12 +196,14 @@ impl AppState {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| ConnectionStatus::disconnected());
+        let mobile = self.mobile.lock().map(|g| g.clone()).unwrap_or_default();
         ClientSnapshot {
             local_device_id: svc.local_id().to_string(),
             device_fingerprint: self.device_fingerprint.clone(),
             online: true,
             scale_mode,
             connection,
+            mobile,
             capabilities: svc.capabilities().clone(),
             session: svc.state().clone(),
             activity_log: self.logs.list(),
@@ -370,6 +399,95 @@ impl AppState {
         ));
         Ok(self.snapshot_from(&svc))
     }
+
+    pub fn set_viewport_transform_sync(
+        &self,
+        orientation: Orientation,
+        zoom: f64,
+    ) -> Result<ClientSnapshot, String> {
+        let clamped_zoom = if zoom.is_finite() {
+            zoom.clamp(1.0, 5.0)
+        } else {
+            1.0
+        };
+        {
+            let mut mobile = self
+                .mobile
+                .lock()
+                .map_err(|_| "mobile lock poisoned".to_string())?;
+            mobile.orientation = orientation;
+            mobile.zoom = clamped_zoom;
+        }
+        self.logs.push(format!(
+            "Viewport transform -> {orientation:?}, {clamped_zoom:.1}x"
+        ));
+        self.get_snapshot_sync()
+    }
+
+    pub fn send_soft_keyboard_text_sync(&self, text: &str) -> Result<ClientSnapshot, String> {
+        let svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+        if !matches!(
+            svc.state(),
+            SessionState::Active {
+                input_enabled: true,
+                ..
+            }
+        ) {
+            return Err("remote input blocked in read-only or inactive session".to_string());
+        }
+        let event_count = {
+            let mut translator = self
+                .keyboard_translator
+                .lock()
+                .map_err(|_| "keyboard lock poisoned".to_string())?;
+            translator.translate_text(text).len()
+        };
+        {
+            let mut mobile = self
+                .mobile
+                .lock()
+                .map_err(|_| "mobile lock poisoned".to_string())?;
+            mobile.sticky_ctrl = false;
+            mobile.sticky_alt = false;
+        }
+        self.logs.push(format!(
+            "Sent soft keyboard batch ({event_count} key events)"
+        ));
+        Ok(self.snapshot_from(&svc))
+    }
+
+    pub fn trigger_app_background_sync(&self) -> Result<ClientSnapshot, String> {
+        let svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+        if let Ok(mut translator) = self.keyboard_translator.lock() {
+            let _ = translator.release_all_modifiers();
+        }
+        {
+            let mut mobile = self
+                .mobile
+                .lock()
+                .map_err(|_| "mobile lock poisoned".to_string())?;
+            mobile.lifecycle = AppLifecycleState::Background;
+            mobile.sticky_ctrl = false;
+            mobile.sticky_alt = false;
+        }
+        self.logs
+            .push("App backgrounded -> released all held inputs".to_string());
+        Ok(self.snapshot_from(&svc))
+    }
+
+    pub fn trigger_app_resume_sync(&self) -> Result<ClientSnapshot, String> {
+        let svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+        {
+            let mut mobile = self
+                .mobile
+                .lock()
+                .map_err(|_| "mobile lock poisoned".to_string())?;
+            mobile.lifecycle = AppLifecycleState::Foreground;
+        }
+        self.logs
+            .push("App foregrounded -> resumed session viewport".to_string());
+        Ok(self.snapshot_from(&svc))
+    }
 }
 
 impl Default for AppState {
@@ -526,6 +644,49 @@ fn simulate_transport_failure(
     Ok(snap)
 }
 
+#[tauri::command]
+fn set_viewport_transform(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    orientation: Orientation,
+    zoom: f64,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.set_viewport_transform_sync(orientation, zoom)?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn send_soft_keyboard_text(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.send_soft_keyboard_text_sync(&text)?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn trigger_app_background(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.trigger_app_background_sync()?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn trigger_app_resume(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.trigger_app_resume_sync()?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -544,7 +705,11 @@ pub fn run() {
             set_scale_mode,
             send_mock_input,
             switch_connection_path,
-            simulate_transport_failure
+            simulate_transport_failure,
+            set_viewport_transform,
+            send_soft_keyboard_text,
+            trigger_app_background,
+            trigger_app_resume
         ])
         .run(tauri::generate_context!())
         .expect("error while running NovaDesk Tauri application");
@@ -697,5 +862,38 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn mobile_controls_respect_readonly_and_release_on_background() {
+        let state = AppState::new();
+        assert!(state.send_soft_keyboard_text_sync("abc").is_err());
+
+        state
+            .start_call_sync("win-host-01", SessionScope::Control)
+            .unwrap();
+        state
+            .simulate_remote_accept_sync(SessionScope::Control)
+            .unwrap();
+
+        let snap = state
+            .set_viewport_transform_sync(Orientation::Landscape, 9.0)
+            .unwrap();
+        assert_eq!(snap.mobile.orientation, Orientation::Landscape);
+        assert_eq!(snap.mobile.zoom, 5.0);
+
+        let snap = state.send_soft_keyboard_text_sync("SecretKey123").unwrap();
+        assert!(snap
+            .activity_log
+            .iter()
+            .all(|entry| !entry.contains("SecretKey123")));
+
+        let snap = state.trigger_app_background_sync().unwrap();
+        assert_eq!(snap.mobile.lifecycle, AppLifecycleState::Background);
+        let snap = state.trigger_app_resume_sync().unwrap();
+        assert_eq!(snap.mobile.lifecycle, AppLifecycleState::Foreground);
+
+        state.revoke_control_sync().unwrap();
+        assert!(state.send_soft_keyboard_text_sync("abc").is_err());
     }
 }

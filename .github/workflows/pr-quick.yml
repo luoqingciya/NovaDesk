@@ -75,7 +75,7 @@ jobs:
           cd client
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test -p novadesk-domain -p novadesk-application -p novadesk-host -p novadesk-protocol -p novadesk-media -p novadesk-platform-linux -p novadesk-transport
+          cargo test -p novadesk-domain -p novadesk-application -p novadesk-host -p novadesk-protocol -p novadesk-media -p novadesk-platform-linux -p novadesk-platform-android -p novadesk-transport
 
   rust-fmt:
     needs: plan
@@ -136,7 +136,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: python3 -m json.tool client/app/src-tauri/tauri.conf.json >/dev/null
+      - run: |
+          python3 -m json.tool client/app/src-tauri/tauri.conf.json >/dev/null
+          python3 scripts/ci/check_android_manifest.py
 
   gate:
     name: PR Quick

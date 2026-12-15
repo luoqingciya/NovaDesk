@@ -1,0 +1,16 @@
+[package]
+name = "novadesk-platform-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+novadesk-domain = { path = "../../crates/domain" }
+novadesk-media = { path = "../../crates/media" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+novadesk-protocol = { path = "../../crates/protocol" }
+novadesk-transport = { path = "../../crates/transport" }
+tokio = { workspace = true }

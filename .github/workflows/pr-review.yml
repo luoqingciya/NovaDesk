@@ -84,6 +84,7 @@ jobs:
           ./scripts/e2e/relay-e2e.sh
           ./scripts/e2e/control-e2e.sh
           ./scripts/e2e/direct-e2e.sh
+          ./scripts/e2e/android-e2e.sh
 
   test-linux:
     needs: plan
@@ -137,7 +138,7 @@ jobs:
       - shell: bash
         run: |
           cd client
-          cargo test -p novadesk-domain -p novadesk-application -p novadesk-host -p novadesk-protocol -p novadesk-media -p novadesk-platform-windows -p novadesk-transport -p novadesk-app
+          cargo test -p novadesk-domain -p novadesk-application -p novadesk-host -p novadesk-protocol -p novadesk-media -p novadesk-platform-windows -p novadesk-platform-android -p novadesk-transport -p novadesk-app
 
   test-android:
     needs: plan
@@ -150,7 +151,10 @@ jobs:
           targets: aarch64-linux-android
       - run: |
           cd client
-          cargo check -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media -p novadesk-transport --target aarch64-linux-android
+          cargo check -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media -p novadesk-platform-android -p novadesk-transport --target aarch64-linux-android
+          cargo test -p novadesk-platform-android --lib
+          cd ..
+          python3 scripts/ci/check_android_manifest.py
 
   package-linux:
     needs: plan
@@ -158,7 +162,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: python3 -m json.tool client/app/src-tauri/tauri.conf.json >/dev/null
+      - run: |
+          python3 -m json.tool client/app/src-tauri/tauri.conf.json >/dev/null
+          python3 scripts/ci/check_android_manifest.py
 
   package-windows:
     needs: plan
@@ -175,7 +181,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: python3 -m json.tool client/app/src-tauri/tauri.conf.json >/dev/null
+      - run: |
+          python3 -m json.tool client/app/src-tauri/tauri.conf.json >/dev/null
+          python3 scripts/ci/check_android_manifest.py
 
   gate:
     name: PR Review

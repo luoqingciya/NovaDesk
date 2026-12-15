@@ -4,6 +4,7 @@ import type {
   ClientSnapshot,
   ConnectionPath,
   EndReason,
+  Orientation,
   ScaleMode,
   SessionScope,
 } from "../types/session";
@@ -26,6 +27,13 @@ export interface ClientBridge {
     fallbackReason?: string,
   ): Promise<ClientSnapshot>;
   simulateTransportFailure(reason?: string): Promise<ClientSnapshot>;
+  setViewportTransform(
+    orientation: Orientation,
+    zoom: number,
+  ): Promise<ClientSnapshot>;
+  sendSoftKeyboardText(text: string): Promise<ClientSnapshot>;
+  triggerAppBackground(): Promise<ClientSnapshot>;
+  triggerAppResume(): Promise<ClientSnapshot>;
   subscribe(onChange: (snapshot: ClientSnapshot) => void): Promise<UnlistenFn>;
 }
 
@@ -46,6 +54,13 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
       fallback_reason: null,
       rtt_ms: null,
       short_auth_code: null,
+    },
+    mobile: {
+      orientation: "portrait",
+      zoom: 1.0,
+      lifecycle: "foreground",
+      sticky_ctrl: false,
+      sticky_alt: false,
     },
     capabilities: {
       can_control: true,
@@ -317,6 +332,43 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
       };
       return emit(`Transport failure (${reason}) -> session ${sid} cleaned up`);
     },
+    async setViewportTransform(orientation, zoom) {
+      const clamped = Number.isFinite(zoom) ? Math.min(5.0, Math.max(1.0, zoom)) : 1.0;
+      state.mobile = {
+        ...state.mobile,
+        orientation,
+        zoom: clamped,
+      };
+      return emit(`Viewport transform -> ${orientation}, ${clamped.toFixed(1)}x`);
+    },
+    async sendSoftKeyboardText(text) {
+      if (state.session.kind !== "active" || !state.session.input_enabled) {
+        throw new Error("remote input blocked in read-only or inactive mode");
+      }
+      const keyEventCount = text.length * 2;
+      state.mobile = {
+        ...state.mobile,
+        sticky_ctrl: false,
+        sticky_alt: false,
+      };
+      return emit(`Sent soft keyboard batch (${keyEventCount} key events)`);
+    },
+    async triggerAppBackground() {
+      state.mobile = {
+        ...state.mobile,
+        lifecycle: "background",
+        sticky_ctrl: false,
+        sticky_alt: false,
+      };
+      return emit("App backgrounded -> released all held inputs");
+    },
+    async triggerAppResume() {
+      state.mobile = {
+        ...state.mobile,
+        lifecycle: "foreground",
+      };
+      return emit("App foregrounded -> resumed session viewport");
+    },
     async subscribe(onChange) {
       listeners.add(onChange);
       return () => {
@@ -358,6 +410,13 @@ export function createClientBridge(): ClientBridge {
       invoke<ClientSnapshot>("simulate_transport_failure", {
         reason: reason ?? null,
       }),
+    setViewportTransform: (orientation, zoom) =>
+      invoke<ClientSnapshot>("set_viewport_transform", { orientation, zoom }),
+    sendSoftKeyboardText: (text) =>
+      invoke<ClientSnapshot>("send_soft_keyboard_text", { text }),
+    triggerAppBackground: () =>
+      invoke<ClientSnapshot>("trigger_app_background"),
+    triggerAppResume: () => invoke<ClientSnapshot>("trigger_app_resume"),
     subscribe: (onChange) =>
       listen<ClientSnapshot>("session-state-changed", (event) => {
         onChange(event.payload);
