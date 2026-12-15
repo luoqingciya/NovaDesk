@@ -1969,6 +1969,7 @@ version = "0.1.0"
 dependencies = [
  "novadesk-application",
  "novadesk-domain",
+ "novadesk-platform-android",
  "novadesk-transport",
  "serde",
  "serde_json",
@@ -2014,6 +2015,19 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "novadesk-platform-android"
+version = "0.1.0"
+dependencies = [
+ "novadesk-domain",
+ "novadesk-media",
+ "novadesk-protocol",
+ "novadesk-transport",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

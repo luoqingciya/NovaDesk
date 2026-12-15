@@ -2,7 +2,7 @@
 
 可自托管的跨平台远程桌面项目。客户端采用 Rust + Tauri 2，服务端采用 Go，二者与协议定义在同一个仓库维护。
 
-**当前处于 M4 直连与回退阶段**：已完成 Protocol v1 `CandidateOffer` 候选地址协商、Go 信令转发与权限守卫、局域网直连 TCP 竞速与统一 E2E 加密通道（`EncryptedSessionChannel`）、直连超时/受限网络自动回退中继（`SessionConnector`）、身份变化禁回退硬阻断、路径切换防卡键释放、Tauri/React 连接路径与回退原因展示，以及跨进程直连/回退 E2E 测试。Android 集成将在 M5 推进。
+**当前处于 M5 Android 集成阶段**：已完成纯 Rust 仅主控 `novadesk-platform-android` 插件（触控手势与横竖屏/捏合缩放映射、软键盘文本与粘滞修饰键、720p 视频帧解码、切后台全键释放与有界退避重连）、受限权限 `AndroidManifest.xml` 与 CI 自动审计脚本、Tauri/React 仅主控交互界面（隐藏共享入口、隐私保护日志），以及跨进程 Android 主控 E2E 测试。发布候选打包与长测将在 M6 推进。
 
 ## 文档索引
 
@@ -14,6 +14,7 @@
 - [M2 中继只读会话报告](docs/m2-relay-report.md) — 签名中继凭证、E2E 加密通道与 720p 压测实测数据
 - [M3 桌面双向控制报告](docs/m3-desktop-control-report.md) — 多屏缩放、只读切换、防卡键与 Wayland Portal 恢复令牌
 - [M4 直连与回退报告](docs/m4-direct-fallback-report.md) — 候选地址协商、直连竞速、超时回退与路径状态展示
+- [M5 Android 集成报告](docs/m5-android-integration-report.md) — 仅主控插件、触控与软键盘映射、权限审计与防卡键
 - [ADR-0001 技术选型](docs/adr/0001-m0-tech-selection.md) — M0 技术选型与后续候选路径
 - [服务端 Docker Compose 部署](deploy/docker/README.md) — `signal` 与 `relay` 容器运行说明
 
@@ -24,8 +25,9 @@
 ## 本地开发与验证命令
 
 ```bash
-# 1. CI 调度器单测与文档链接校验
+# 1. CI 调度器单测、Android 清单权限审计与文档链接校验
 python3 -B -m unittest discover -s scripts/ci
+python3 scripts/ci/check_android_manifest.py
 python3 scripts/ci/check_docs.py
 
 # 2. 协议漂移检查与 Rust <-> Go 双向互通验证
@@ -41,11 +43,12 @@ cd client/app && pnpm install && pnpm typecheck && pnpm lint && pnpm test && pnp
 # 5. Rust 全工作区格式化、Clippy 与测试（需先完成第 4 步生成 dist/）
 cd client && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 
-# 6. 跨进程 Rust <-> Go 信令、强制中继、双向控制与直连/回退端到端测试
+# 6. 跨进程 Rust <-> Go 信令、强制中继、双向控制、直连/回退与 Android 主控端到端测试
 ./scripts/e2e/signaling-e2e.sh
 ./scripts/e2e/relay-e2e.sh
 ./scripts/e2e/control-e2e.sh
 ./scripts/e2e/direct-e2e.sh
+./scripts/e2e/android-e2e.sh
 
 # 7. Docker Compose 容器构建与健康检查冒烟测试
 ./scripts/deploy/compose-smoke.sh

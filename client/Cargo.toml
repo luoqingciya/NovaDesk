@@ -9,6 +9,7 @@ members = [
     "crates/platform-linux",
     "crates/platform-windows",
     "crates/transport",
+    "plugins/platform-android",
     "app/src-tauri",
 ]
 

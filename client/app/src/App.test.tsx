@@ -100,4 +100,44 @@ describe("NovaDesk M0 UI", () => {
     expect(await screen.findByText("Path: disconnected")).toBeInTheDocument();
     expect(screen.getByText(/ended \(timeout\)/)).toBeInTheDocument();
   });
+
+  it("enforces controller-only Android UI with orientation, zoom, soft keyboard, and background release", async () => {
+    const user = userEvent.setup();
+    render(<App bridge={createMockBridge(false)} />);
+
+    expect(await screen.findByText(/Local Device: android-ctrl-01/)).toBeInTheDocument();
+    expect(screen.getByText("Host: Controller-Only")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Simulate Incoming (Control)" }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Request Control" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Simulate Peer Accept (Control)" }),
+    );
+    expect(await screen.findByText("Orientation: portrait")).toBeInTheDocument();
+    expect(screen.getByText("Zoom: 1.0x")).toBeInTheDocument();
+    expect(screen.getByText("Lifecycle: foreground")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Toggle Orientation" }));
+    expect(await screen.findByText("Orientation: landscape")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Zoom +" }));
+    expect(await screen.findByText("Zoom: 1.5x")).toBeInTheDocument();
+
+    const kbInput = screen.getByLabelText("Soft keyboard input");
+    await user.type(kbInput, "TopSecret42");
+    await user.click(screen.getByRole("button", { name: "Send Soft Keyboard" }));
+    expect(await screen.findByText(/Sent soft keyboard batch/)).toBeInTheDocument();
+    expect(screen.queryByText(/TopSecret42/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Background (Release Keys)" }));
+    expect(await screen.findByText("Lifecycle: background")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Resume Foreground" }));
+    expect(await screen.findByText("Lifecycle: foreground")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Revoke Control" }));
+    expect(screen.getByRole("button", { name: "Send Soft Keyboard" })).toBeDisabled();
+  });
 });

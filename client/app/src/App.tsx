@@ -13,6 +13,7 @@ export function App({ bridge: providedBridge }: AppProps) {
   const [peerIdInput, setPeerIdInput] = useState("win-host-01");
   const [simCallerInput, setSimCallerInput] = useState("android-ctrl-02");
   const [simScope, setSimScope] = useState<SessionScope>("control");
+  const [softKeyText, setSoftKeyText] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -197,6 +198,15 @@ export function App({ bridge: providedBridge }: AppProps) {
                   Input: {session.input_enabled ? "Authorized" : "Blocked"}
                 </span>
                 <span className="badge">Scale: {snapshot.scale_mode}</span>
+                <span className="badge">
+                  Orientation: {snapshot.mobile.orientation}
+                </span>
+                <span className="badge">
+                  Zoom: {snapshot.mobile.zoom.toFixed(1)}x
+                </span>
+                <span className="badge">
+                  Lifecycle: {snapshot.mobile.lifecycle}
+                </span>
                 {snapshot.connection.endpoint && (
                   <span className="badge">
                     Endpoint: {snapshot.connection.endpoint}
@@ -275,6 +285,27 @@ export function App({ bridge: providedBridge }: AppProps) {
                   ? `Active Control Viewport (${snapshot.scale_mode})`
                   : `Read-Only Viewport (${snapshot.scale_mode}) — remote input blocked`}
               </div>
+              <div className="actions" aria-label="Soft keyboard controls">
+                <input
+                  aria-label="Soft keyboard input"
+                  type="text"
+                  value={softKeyText}
+                  disabled={!session.input_enabled}
+                  placeholder="Type text for soft keyboard"
+                  onChange={(e) => setSoftKeyText(e.target.value)}
+                />
+                <button
+                  type="button"
+                  disabled={!session.input_enabled}
+                  onClick={() => {
+                    const textToSend = softKeyText;
+                    setSoftKeyText("");
+                    void runAction(() => bridge.sendSoftKeyboardText(textToSend));
+                  }}
+                >
+                  Send Soft Keyboard
+                </button>
+              </div>
               <div className="actions">
                 <button
                   type="button"
@@ -282,6 +313,69 @@ export function App({ bridge: providedBridge }: AppProps) {
                   onClick={() => void runAction(() => bridge.sendMockInput(640, 360))}
                 >
                   Send Test Pointer Input
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void runAction(() =>
+                      bridge.setViewportTransform(
+                        snapshot.mobile.orientation === "portrait"
+                          ? "landscape"
+                          : "portrait",
+                        snapshot.mobile.zoom,
+                      ),
+                    )
+                  }
+                >
+                  Toggle Orientation
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void runAction(() =>
+                      bridge.setViewportTransform(
+                        snapshot.mobile.orientation,
+                        Math.min(5.0, snapshot.mobile.zoom + 0.5),
+                      ),
+                    )
+                  }
+                >
+                  Zoom +
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void runAction(() =>
+                      bridge.setViewportTransform(
+                        snapshot.mobile.orientation,
+                        Math.max(1.0, snapshot.mobile.zoom - 0.5),
+                      ),
+                    )
+                  }
+                >
+                  Zoom -
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void runAction(() =>
+                      bridge.setViewportTransform(snapshot.mobile.orientation, 1.0),
+                    )
+                  }
+                >
+                  Reset Zoom
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void runAction(() => bridge.triggerAppBackground())}
+                >
+                  Background (Release Keys)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void runAction(() => bridge.triggerAppResume())}
+                >
+                  Resume Foreground
                 </button>
                 {session.granted_scope === "control" && (
                   <button
@@ -322,40 +416,46 @@ export function App({ bridge: providedBridge }: AppProps) {
       </div>
 
       <section className="card" aria-labelledby="sim-heading">
-        <h2 id="sim-heading">M0 Incoming Request Simulator & Activity Log</h2>
-        <div className="actions">
-          <input
-            aria-label="Simulated caller ID"
-            type="text"
-            value={simCallerInput}
-            onChange={(e) => setSimCallerInput(e.target.value)}
-            disabled={!isIdle || !capabilities.can_host}
-          />
-          <button
-            type="button"
-            disabled={!isIdle || !capabilities.can_host}
-            onClick={() => {
-              setSimScope("view_only");
-              void runAction(() =>
-                bridge.simulateIncomingCall(simCallerInput, "view_only"),
-              );
-            }}
-          >
-            Simulate Incoming (View-Only)
-          </button>
-          <button
-            type="button"
-            disabled={!isIdle || !capabilities.can_host}
-            onClick={() => {
-              setSimScope("control");
-              void runAction(() =>
-                bridge.simulateIncomingCall(simCallerInput, "control"),
-              );
-            }}
-          >
-            Simulate Incoming (Control)
-          </button>
-        </div>
+        <h2 id="sim-heading">
+          {capabilities.can_host
+            ? "M0 Incoming Request Simulator & Activity Log"
+            : "Controller Activity Log"}
+        </h2>
+        {capabilities.can_host && (
+          <div className="actions">
+            <input
+              aria-label="Simulated caller ID"
+              type="text"
+              value={simCallerInput}
+              onChange={(e) => setSimCallerInput(e.target.value)}
+              disabled={!isIdle}
+            />
+            <button
+              type="button"
+              disabled={!isIdle}
+              onClick={() => {
+                setSimScope("view_only");
+                void runAction(() =>
+                  bridge.simulateIncomingCall(simCallerInput, "view_only"),
+                );
+              }}
+            >
+              Simulate Incoming (View-Only)
+            </button>
+            <button
+              type="button"
+              disabled={!isIdle}
+              onClick={() => {
+                setSimScope("control");
+                void runAction(() =>
+                  bridge.simulateIncomingCall(simCallerInput, "control"),
+                );
+              }}
+            >
+              Simulate Incoming (Control)
+            </button>
+          </div>
+        )}
         <ul className="log-list" aria-label="Activity log">
           {snapshot.activity_log.map((entry, idx) => (
             <li key={`${idx}-${entry}`}>{entry}</li>
