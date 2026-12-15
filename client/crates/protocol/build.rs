@@ -2,11 +2,21 @@ use std::path::PathBuf;
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let proto_root = manifest_dir
-        .join("../../../protocol")
-        .canonicalize()
-        .expect("protocol directory should exist");
-    let proto_file = proto_root.join("novadesk/v1/signaling.proto");
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("crate should live three levels under repo root");
+    let proto_root = repo_root.join("protocol");
+    let proto_file = proto_root
+        .join("novadesk")
+        .join("v1")
+        .join("signaling.proto");
+    assert!(
+        proto_file.exists(),
+        "signaling.proto not found at {}",
+        proto_file.display()
+    );
 
     println!("cargo:rerun-if-changed={}", proto_file.display());
 
