@@ -1,5 +1,6 @@
 use serde::Serialize;
 
+pub mod portal;
 pub mod probe;
 pub mod wayland;
 pub mod x11;

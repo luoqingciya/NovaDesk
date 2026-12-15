@@ -195,11 +195,44 @@ export function App({ bridge: providedBridge }: AppProps) {
                 <span className="badge">
                   Input: {session.input_enabled ? "Authorized" : "Blocked"}
                 </span>
+                <span className="badge">Scale: {snapshot.scale_mode}</span>
+              </div>
+              <div className="actions" aria-label="Scale mode">
+                <button
+                  type="button"
+                  className={snapshot.scale_mode === "fit" ? "primary" : undefined}
+                  onClick={() => void runAction(() => bridge.setScaleMode("fit"))}
+                >
+                  Scale: Fit
+                </button>
+                <button
+                  type="button"
+                  className={snapshot.scale_mode === "actual" ? "primary" : undefined}
+                  onClick={() => void runAction(() => bridge.setScaleMode("actual"))}
+                >
+                  Scale: 100% Actual
+                </button>
+                <button
+                  type="button"
+                  className={snapshot.scale_mode === "stretch" ? "primary" : undefined}
+                  onClick={() => void runAction(() => bridge.setScaleMode("stretch"))}
+                >
+                  Scale: Stretch
+                </button>
               </div>
               <div className="viewport-placeholder">
-                M0 Video Viewport Placeholder — media stream attaches in M2
+                {session.input_enabled
+                  ? `Active Control Viewport (${snapshot.scale_mode})`
+                  : `Read-Only Viewport (${snapshot.scale_mode}) — remote input blocked`}
               </div>
               <div className="actions">
+                <button
+                  type="button"
+                  disabled={!session.input_enabled}
+                  onClick={() => void runAction(() => bridge.sendMockInput(640, 360))}
+                >
+                  Send Test Pointer Input
+                </button>
                 {session.granted_scope === "control" && (
                   <button
                     type="button"

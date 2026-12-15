@@ -1994,6 +1994,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "novadesk-host"
+version = "0.1.0"
+dependencies = [
+ "novadesk-domain",
+ "novadesk-media",
+ "novadesk-protocol",
+ "novadesk-transport",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "novadesk-media"
 version = "0.1.0"
 dependencies = [
@@ -2007,14 +2019,19 @@ dependencies = [
 name = "novadesk-platform-linux"
 version = "0.1.0"
 dependencies = [
+ "novadesk-domain",
+ "novadesk-host",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "novadesk-platform-windows"
 version = "0.1.0"
 dependencies = [
+ "novadesk-domain",
+ "novadesk-host",
  "novadesk-media",
  "serde",
  "windows-sys 0.52.0",

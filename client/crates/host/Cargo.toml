@@ -1,0 +1,15 @@
+[package]
+name = "novadesk-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+novadesk-domain = { path = "../domain" }
+novadesk-media = { path = "../media" }
+novadesk-transport = { path = "../transport" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+novadesk-protocol = { path = "../protocol" }
+tokio = { workspace = true }

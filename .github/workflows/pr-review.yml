@@ -82,6 +82,7 @@ jobs:
       - run: |
           ./scripts/e2e/signaling-e2e.sh
           ./scripts/e2e/relay-e2e.sh
+          ./scripts/e2e/control-e2e.sh
 
   test-linux:
     needs: plan
@@ -135,7 +136,7 @@ jobs:
       - shell: bash
         run: |
           cd client
-          cargo test -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media -p novadesk-platform-windows -p novadesk-transport -p novadesk-app
+          cargo test -p novadesk-domain -p novadesk-application -p novadesk-host -p novadesk-protocol -p novadesk-media -p novadesk-platform-windows -p novadesk-transport -p novadesk-app
 
   test-android:
     needs: plan

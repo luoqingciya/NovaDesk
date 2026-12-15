@@ -6,7 +6,10 @@ pub mod signaling;
 use novadesk_protocol::ProtocolError;
 use thiserror::Error;
 
-pub use e2e_channel::{EncryptedRelayChannel, PeerEndpoint, PeerIdentityStore, SessionCipherState};
+pub use e2e_channel::{
+    ControlPacket, E2EPacket, EncryptedRelayChannel, InputPacket, PeerEndpoint, PeerIdentityStore,
+    SessionCipherState,
+};
 pub use identity::DeviceKeypair;
 pub use relay_client::RelayClient;
 pub use signaling::SignalingClient;
@@ -132,5 +135,41 @@ mod tests {
             .verify_or_pin(&peer, &kp2.public_key_bytes())
             .unwrap_err();
         assert!(matches!(err, TransportError::PeerIdentityMismatch { .. }));
+    }
+
+    #[test]
+    fn e2e_multiplexed_packets_round_trip() {
+        use novadesk_domain::{
+            DisplayTopology, MonitorGeometry, PointerButton, RemoteInputEvent, SessionScope,
+        };
+
+        let video = E2EPacket::Video(vec![1, 2, 3, 4]);
+        let input = E2EPacket::Input(InputPacket {
+            seq: 7,
+            event: RemoteInputEvent::PointerButton {
+                button: PointerButton::Left,
+                pressed: true,
+            },
+        });
+        let control = E2EPacket::Control(ControlPacket::DisplayTopology(DisplayTopology {
+            monitors: vec![MonitorGeometry {
+                id: 1,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                primary: true,
+            }],
+        }));
+        let scope_ctrl = E2EPacket::Control(ControlPacket::ScopeChanged {
+            scope: SessionScope::ViewOnly,
+        });
+
+        for pkt in [video, input, control, scope_ctrl] {
+            let encoded = pkt.encode_payload().unwrap();
+            let decoded = E2EPacket::decode_payload(&encoded).unwrap();
+            assert_eq!(decoded, pkt);
+        }
     }
 }

@@ -5,8 +5,9 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use futures_util::{SinkExt, StreamExt};
 use hkdf::Hkdf;
-use novadesk_domain::{DeviceId, SessionRole};
+use novadesk_domain::{DeviceId, DisplayTopology, RemoteInputEvent, SessionRole, SessionScope};
 use rand_core::OsRng;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -18,6 +19,81 @@ use x25519_dalek::{EphemeralSecret, PublicKey};
 const HANDSHAKE_FRAME_LEN: usize = 4 + 32 + 64; // magic "NDK1" + 32B eph_pub + 64B ed25519 sig
 const HANDSHAKE_MAGIC: &[u8; 4] = b"NDK1";
 const DATA_MAGIC: &[u8; 4] = b"NDDF";
+const CHANNEL_VIDEO: u8 = 0x01;
+const CHANNEL_INPUT: u8 = 0x02;
+const CHANNEL_CONTROL: u8 = 0x03;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ControlPacket {
+    ScopeChanged { scope: SessionScope },
+    DisplayTopology(DisplayTopology),
+    RevokeControl,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputPacket {
+    pub seq: u64,
+    pub event: RemoteInputEvent,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum E2EPacket {
+    Video(Vec<u8>),
+    Input(InputPacket),
+    Control(ControlPacket),
+}
+
+impl E2EPacket {
+    pub fn encode_payload(&self) -> Result<Vec<u8>, TransportError> {
+        match self {
+            E2EPacket::Video(data) => {
+                let mut out = Vec::with_capacity(1 + data.len());
+                out.push(CHANNEL_VIDEO);
+                out.extend_from_slice(data);
+                Ok(out)
+            }
+            E2EPacket::Input(pkt) => {
+                let json = serde_json::to_vec(pkt)
+                    .map_err(|e| TransportError::AeadError(e.to_string()))?;
+                let mut out = Vec::with_capacity(1 + json.len());
+                out.push(CHANNEL_INPUT);
+                out.extend_from_slice(&json);
+                Ok(out)
+            }
+            E2EPacket::Control(ctrl) => {
+                let json = serde_json::to_vec(ctrl)
+                    .map_err(|e| TransportError::AeadError(e.to_string()))?;
+                let mut out = Vec::with_capacity(1 + json.len());
+                out.push(CHANNEL_CONTROL);
+                out.extend_from_slice(&json);
+                Ok(out)
+            }
+        }
+    }
+
+    pub fn decode_payload(raw: &[u8]) -> Result<Self, TransportError> {
+        let (&tag, body) = raw
+            .split_first()
+            .ok_or_else(|| TransportError::AeadError("empty E2E packet".to_string()))?;
+        match tag {
+            CHANNEL_VIDEO => Ok(E2EPacket::Video(body.to_vec())),
+            CHANNEL_INPUT => {
+                let pkt: InputPacket = serde_json::from_slice(body)
+                    .map_err(|e| TransportError::AeadError(e.to_string()))?;
+                Ok(E2EPacket::Input(pkt))
+            }
+            CHANNEL_CONTROL => {
+                let ctrl: ControlPacket = serde_json::from_slice(body)
+                    .map_err(|e| TransportError::AeadError(e.to_string()))?;
+                Ok(E2EPacket::Control(ctrl))
+            }
+            other => Err(TransportError::AeadError(format!(
+                "unknown E2E channel tag: {other}"
+            ))),
+        }
+    }
+}
 
 /// In-memory TOFU (Trust On First Use) peer public-key pinning store.
 #[derive(Debug, Default, Clone)]
@@ -294,6 +370,16 @@ impl EncryptedRelayChannel {
         .await
         .map_err(|_| TransportError::Timeout)??;
         self.cipher.decrypt_frame(&raw)
+    }
+
+    pub async fn send_packet(&mut self, packet: &E2EPacket) -> Result<(), TransportError> {
+        let payload = packet.encode_payload()?;
+        self.send_encrypted(&payload).await
+    }
+
+    pub async fn recv_packet(&mut self, timeout: Duration) -> Result<E2EPacket, TransportError> {
+        let raw = self.recv_decrypted(timeout).await?;
+        E2EPacket::decode_payload(&raw)
     }
 
     pub async fn close(mut self) -> Result<(), TransportError> {

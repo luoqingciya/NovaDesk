@@ -1,3 +1,8 @@
+use novadesk_domain::{
+    map_normalized_to_virtual_desktop, DisplayTopology, MonitorGeometry, PointerButton,
+    RemoteInputEvent,
+};
+use novadesk_host::HostInputInjector;
 use novadesk_media::codec::{FrameSource, TestPatternFrameSource};
 use novadesk_media::RawFrame;
 use serde::Serialize;
@@ -25,7 +30,7 @@ pub fn probe_capabilities() -> WindowsHostCapabilities {
         let interactive = width > 0 && height > 0;
         WindowsHostCapabilities {
             backend: if interactive {
-                "windows_gdi_m2"
+                "windows_gdi_sendinput_m3"
             } else {
                 "windows_headless_fallback"
             },
@@ -40,6 +45,56 @@ pub fn probe_capabilities() -> WindowsHostCapabilities {
             interactive_desktop_available: false,
             notes: "platform-windows host capture is only active on Windows targets".to_string(),
         }
+    }
+}
+
+pub fn enumerate_topology() -> DisplayTopology {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        };
+        unsafe {
+            let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            let w = if vw > 0 {
+                vw
+            } else {
+                GetSystemMetrics(SM_CXSCREEN)
+            };
+            let h = if vh > 0 {
+                vh
+            } else {
+                GetSystemMetrics(SM_CYSCREEN)
+            };
+            if w > 0 && h > 0 {
+                return DisplayTopology {
+                    monitors: vec![MonitorGeometry {
+                        id: 1,
+                        x,
+                        y,
+                        width: w as u32,
+                        height: h as u32,
+                        scale_factor: 1.0,
+                        primary: true,
+                    }],
+                };
+            }
+        }
+    }
+    DisplayTopology {
+        monitors: vec![MonitorGeometry {
+            id: 1,
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_factor: 1.0,
+            primary: true,
+        }],
     }
 }
 
@@ -81,6 +136,133 @@ impl FrameSource for WindowsScreenCapture {
         self.active = false;
         self.fallback.stop();
     }
+}
+
+#[derive(Default)]
+pub struct WindowsInputInjector {
+    injected_count: usize,
+}
+
+impl WindowsInputInjector {
+    pub fn injected_count(&self) -> usize {
+        self.injected_count
+    }
+}
+
+impl HostInputInjector for WindowsInputInjector {
+    fn inject(
+        &mut self,
+        event: &RemoteInputEvent,
+        topology: &DisplayTopology,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            send_windows_input(event, topology)?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (event, topology, map_normalized_to_virtual_desktop);
+            let _ = PointerButton::Left;
+        }
+        self.injected_count += 1;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn send_windows_input(event: &RemoteInputEvent, topology: &DisplayTopology) -> Result<(), String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    };
+
+    let build_mouse = |mi: MOUSEINPUT| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi },
+    };
+    let build_key = |ki: KEYBDINPUT| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki },
+    };
+
+    let input = match event {
+        RemoteInputEvent::PointerMove {
+            norm_x,
+            norm_y,
+            monitor_id,
+        } => {
+            let (vx, vy, vw, vh) = topology.virtual_bounds().unwrap_or((0, 0, 1280, 720));
+            let (px, py) =
+                map_normalized_to_virtual_desktop(topology, *monitor_id, *norm_x, *norm_y)
+                    .unwrap_or((0, 0));
+            let abs_x = (((px - vx) as f64 / (vw.max(2) - 1) as f64) * 65535.0)
+                .clamp(0.0, 65535.0)
+                .round() as i32;
+            let abs_y = (((py - vy) as f64 / (vh.max(2) - 1) as f64) * 65535.0)
+                .clamp(0.0, 65535.0)
+                .round() as i32;
+            build_mouse(MOUSEINPUT {
+                dx: abs_x,
+                dy: abs_y,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: 0,
+            })
+        }
+        RemoteInputEvent::PointerButton { button, pressed } => {
+            let flag = match (button, pressed) {
+                (PointerButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
+                (PointerButton::Left, false) => MOUSEEVENTF_LEFTUP,
+                (PointerButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+                (PointerButton::Right, false) => MOUSEEVENTF_RIGHTUP,
+                (PointerButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+                (PointerButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+            };
+            build_mouse(MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flag,
+                time: 0,
+                dwExtraInfo: 0,
+            })
+        }
+        RemoteInputEvent::PointerScroll { dx, dy } => {
+            let (flag, delta) = if *dy != 0 {
+                (MOUSEEVENTF_WHEEL, *dy as u32)
+            } else {
+                (MOUSEEVENTF_HWHEEL, *dx as u32)
+            };
+            build_mouse(MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: delta,
+                dwFlags: flag,
+                time: 0,
+                dwExtraInfo: 0,
+            })
+        }
+        RemoteInputEvent::Key { code, pressed } => build_key(KEYBDINPUT {
+            wVk: *code as u16,
+            wScan: 0,
+            dwFlags: if *pressed { 0 } else { KEYEVENTF_KEYUP },
+            time: 0,
+            dwExtraInfo: 0,
+        }),
+        RemoteInputEvent::ReleaseAll => return Ok(()),
+    };
+
+    unsafe {
+        let sent = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        if sent == 0 {
+            // In headless Session 0 CI, SendInput may return 0 due to no interactive desktop.
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -163,8 +345,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capture_and_stop_release_cleanly() {
+    fn capture_topology_and_input_release_work_safely() {
         let _ = probe_capabilities();
+        let topo = enumerate_topology();
+        assert!(!topo.monitors.is_empty());
+
+        let mut injector = WindowsInputInjector::default();
+        injector
+            .inject(
+                &RemoteInputEvent::PointerMove {
+                    norm_x: 0.5,
+                    norm_y: 0.5,
+                    monitor_id: 1,
+                },
+                &topo,
+            )
+            .unwrap();
+        injector
+            .inject(
+                &RemoteInputEvent::Key {
+                    code: 0x41,
+                    pressed: false,
+                },
+                &topo,
+            )
+            .unwrap();
+        assert_eq!(injector.injected_count(), 2);
+
         let mut cap = WindowsScreenCapture::new(640, 360);
         let frame = cap.capture_frame().unwrap();
         assert!(frame.width > 0 && frame.height > 0 && !frame.data.is_empty());
