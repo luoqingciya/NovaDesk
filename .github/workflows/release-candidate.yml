@@ -99,10 +99,21 @@ jobs:
       - name: Build frontend and Windows installers
         shell: bash
         run: |
+          set -euo pipefail
           cd client/app
           pnpm install --frozen-lockfile
           pnpm build
-          pnpm dlx @tauri-apps/cli@^2 build --bundles nsis,msi
+          MSI_OVERRIDE="src-tauri/tauri.msi.tmp.conf.json"
+          rm -f "${MSI_OVERRIDE}"
+          trap 'rm -f "${MSI_OVERRIDE}"' EXIT
+          MSI_MODE=$(node ../../scripts/release/msi_version.mjs src-tauri/tauri.conf.json "${MSI_OVERRIDE}" | tr -d '\r')
+          if [ "${MSI_MODE}" = "compatible" ]; then
+            pnpm dlx @tauri-apps/cli@^2 build --bundles nsis,msi
+          else
+            echo "Non-numeric pre-release detected; building NSIS with exact version and MSI with ${MSI_MODE}"
+            pnpm dlx @tauri-apps/cli@^2 build --bundles nsis
+            pnpm dlx @tauri-apps/cli@^2 build --bundles msi --config "${MSI_OVERRIDE}"
+          fi
       - name: Collect Windows artifacts
         shell: bash
         run: |
