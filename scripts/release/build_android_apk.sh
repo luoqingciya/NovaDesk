@@ -89,7 +89,25 @@ if [[ ! -f "${GRADLE_FILE}" ]] || ! grep -q "cn.luoqingciya.NovaDesk.android" "$
   exit 1
 fi
 
-pnpm dlx @tauri-apps/cli@^2 android build --apk --target "${ANDROID_TARGET}" --ci
+export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.workers.max=2"
+
+APK_BUILD_OK=false
+for attempt in 1 2 3; do
+  echo "Building Android APK (attempt ${attempt}/3)..."
+  if pnpm dlx @tauri-apps/cli@^2 android build --apk --target "${ANDROID_TARGET}" --ci; then
+    APK_BUILD_OK=true
+    break
+  fi
+  if [[ "${attempt}" -lt 3 ]]; then
+    WAIT_SEC=$((attempt * 15))
+    echo "Android Gradle build failed (attempt ${attempt}/3); retrying in ${WAIT_SEC}s..." >&2
+    sleep "${WAIT_SEC}"
+  fi
+done
+if [[ "${APK_BUILD_OK}" != "true" ]]; then
+  echo "ERROR: Android APK build failed after 3 attempts." >&2
+  exit 1
+fi
 
 APK_OUTPUT_DIR="${GEN_ANDROID_DIR}/app/build/outputs/apk"
 RAW_APK="$(find "${APK_OUTPUT_DIR}" -type f -name '*-release*.apk' | sort | head -n 1 || true)"

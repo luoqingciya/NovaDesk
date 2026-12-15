@@ -31,7 +31,7 @@ Usage: install.sh [OPTIONS]
   --version <tag>            Release tag/version (default: v0.1.0-Alpha.1)
   --install-dir <dir>        Installation directory (default: /opt/novadesk)
   --repo <owner/repo>        GitHub repository (default: luoqingciya/NovaDesk)
-  --registry <prefix>        Container registry prefix (default: ghcr.io/<owner>)
+  --registry <prefix>        Container registry prefix (default: ghcr.io/<repo>)
   --build-local              Build images/binaries from local checkout instead of pulling
   --non-interactive          Run without interactive prompts
 EOF
@@ -56,8 +56,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-OWNER_LOWER="$(echo "${REPO%%/*}" | tr '[:upper:]' '[:lower:]')"
-REGISTRY="${REGISTRY:-ghcr.io/${OWNER_LOWER}}"
+REPO_LOWER="$(echo "${REPO}" | tr '[:upper:]' '[:lower:]')"
+REGISTRY="${REGISTRY:-ghcr.io/${REPO_LOWER}}"
 CLEAN_VERSION="${VERSION#v}"
 
 if [[ "${RUNTIME}" != "docker" && "${RUNTIME}" != "systemd" ]]; then
@@ -119,8 +119,8 @@ if [[ "${RUNTIME}" == "docker" ]]; then
   chmod 0700 "${KEYS_DIR}"
 
   fetch_repo_file "deploy/docker/compose.prod.yaml" "${INSTALL_DIR}/compose.prod.yaml"
-  SIGNAL_IMAGE="${REGISTRY}/novadesk-signal"
-  RELAY_IMAGE="${REGISTRY}/novadesk-relay"
+  SIGNAL_IMAGE="${REGISTRY}/signal"
+  RELAY_IMAGE="${REGISTRY}/relay"
   IMAGE_TAG="${VERSION}"
 
   if [[ "${BUILD_LOCAL}" == "true" ]]; then
