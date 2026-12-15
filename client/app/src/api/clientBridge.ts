@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { Locale } from "../i18n";
 import type {
   ClientSnapshot,
   ConnectionPath,
@@ -34,6 +35,10 @@ export interface ClientBridge {
   sendSoftKeyboardText(text: string): Promise<ClientSnapshot>;
   triggerAppBackground(): Promise<ClientSnapshot>;
   triggerAppResume(): Promise<ClientSnapshot>;
+  setCloseToTray(enabled: boolean): Promise<ClientSnapshot>;
+  setLocale(locale: Locale): Promise<ClientSnapshot>;
+  hideToTray(): Promise<void>;
+  quitApp(): Promise<void>;
   subscribe(onChange: (snapshot: ClientSnapshot) => void): Promise<UnlistenFn>;
 }
 
@@ -69,6 +74,8 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
     },
     session: { kind: "idle" },
     activity_log: ["M0 prototype mock adapter ready"],
+    close_to_tray: initialCanHost,
+    locale: "zh-CN",
   };
   const listeners = new Set<(snapshot: ClientSnapshot) => void>();
 
@@ -369,6 +376,20 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
       };
       return emit("App foregrounded -> resumed session viewport");
     },
+    async setCloseToTray(enabled) {
+      state.close_to_tray = state.capabilities.platform === "android" ? false : enabled;
+      return emit(`Close to tray -> ${state.close_to_tray}`);
+    },
+    async setLocale(locale) {
+      state.locale = locale;
+      return emit(`Locale -> ${locale}`);
+    },
+    async hideToTray() {
+      emit("Window hidden to system tray");
+    },
+    async quitApp() {
+      emit("Quit requested");
+    },
     async subscribe(onChange) {
       listeners.add(onChange);
       return () => {
@@ -417,6 +438,11 @@ export function createClientBridge(): ClientBridge {
     triggerAppBackground: () =>
       invoke<ClientSnapshot>("trigger_app_background"),
     triggerAppResume: () => invoke<ClientSnapshot>("trigger_app_resume"),
+    setCloseToTray: (enabled) =>
+      invoke<ClientSnapshot>("set_close_to_tray", { enabled }),
+    setLocale: (locale) => invoke<ClientSnapshot>("set_locale", { locale }),
+    hideToTray: () => invoke<void>("hide_to_tray"),
+    quitApp: () => invoke<void>("quit_app"),
     subscribe: (onChange) =>
       listen<ClientSnapshot>("session-state-changed", (event) => {
         onChange(event.payload);

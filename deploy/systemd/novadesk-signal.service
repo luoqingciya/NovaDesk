@@ -1,0 +1,26 @@
+[Unit]
+Description=NovaDesk Signaling Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=novadesk
+Group=novadesk
+EnvironmentFile=/etc/novadesk/server.env
+Environment=NOVADESK_LISTEN_ADDR=:18081
+Environment=NOVADESK_VOUCHER_SIGNING_KEY_FILE=/etc/novadesk/keys/voucher_signing.key
+ExecStart=/usr/local/bin/novadesk-signal
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/novadesk/keys/voucher_signing.key
+AmbientCapabilities=
+CapabilityBoundingSet=
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

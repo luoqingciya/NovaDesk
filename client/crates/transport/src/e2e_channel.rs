@@ -306,8 +306,7 @@ impl ChannelStream {
 
     async fn close(self) -> Result<(), TransportError> {
         match self {
-            Self::WebSocket(mut ws) => ws
-                .close(None)
+            Self::WebSocket(mut ws) => tokio_tungstenite::WebSocketStream::close(ws.as_mut(), None)
                 .await
                 .map_err(|e| TransportError::WebSocket(e.to_string())),
             Self::DirectTcp(mut tcp) => {

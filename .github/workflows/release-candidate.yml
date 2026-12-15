@@ -129,18 +129,52 @@ jobs:
   verify-android:
     needs: validate
     runs-on: ubuntu-latest
+    environment: android-signing
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.commit_sha }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: client/app/pnpm-lock.yaml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-34 build-tools;34.0.0 ndk;27.2.12479018"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-      - name: Verify controller-only Android target and manifest audit
+      - name: Verify controller-only Android target and build APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          REQUIRE_RELEASE_SIGNING: "false"
         run: |
           python3 scripts/ci/check_android_manifest.py
           cd client
           cargo check -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media -p novadesk-platform-android -p novadesk-transport --target aarch64-linux-android
+          cd ..
+          export NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          VERSION="${{ inputs.version }}"
+          OUT_DIR="dist-rc/android"
+          ANDROID_TARGET="aarch64"
+          export VERSION OUT_DIR ANDROID_TARGET
+          ./scripts/release/build_android_apk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rc-android
+          path: dist-rc/android/*.apk
+          if-no-files-found: error
 
   build-images:
     needs: validate
@@ -152,9 +186,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.commit_sha }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: server/go.sum
       - name: Run Compose smoke & restart stability check
         run: ./scripts/deploy/compose-smoke.sh
-      - name: Build server images and record local digests
+      - name: Build server images, offline bundle, and record digests
         id: digests
         run: |
           docker build -f server/Dockerfile --target signal -t "novadesk-signal:${{ inputs.version }}" server
@@ -163,6 +201,14 @@ jobs:
           RELAY_ID=$(docker image inspect "novadesk-relay:${{ inputs.version }}" --format '{{.Id}}')
           echo "signal_digest=${SIGNAL_ID}" >> "$GITHUB_OUTPUT"
           echo "relay_digest=${RELAY_ID}" >> "$GITHUB_OUTPUT"
+          ./scripts/deploy/build-offline-bundle.sh --version "${{ inputs.version }}" --with-docker-images --output-dir dist-rc/server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rc-server-offline
+          path: |
+            dist-rc/server/*.tar.gz
+            dist-rc/server/*.sha256
+          if-no-files-found: error
 
   manifest:
     needs: [package-linux, package-windows, verify-android, build-images]

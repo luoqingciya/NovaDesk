@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+APP_DIR="${ROOT_DIR}/client/app"
+TAURI_DIR="${APP_DIR}/src-tauri"
+GEN_ANDROID_DIR="${TAURI_DIR}/gen/android"
+
+DEFAULT_VERSION="$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("'"${TAURI_DIR}/tauri.conf.json"'").read_text())["version"])')"
+VERSION="${VERSION:-${1:-${DEFAULT_VERSION}}}"
+VERSION="${VERSION#v}"
+OUT_DIR_RAW="${OUT_DIR:-${2:-dist-android}}"
+ANDROID_TARGET="${ANDROID_TARGET:-${3:-aarch64}}"
+
+if [[ "${OUT_DIR_RAW}" = /* ]]; then
+  OUT_DIR="${OUT_DIR_RAW}"
+else
+  OUT_DIR="${ROOT_DIR}/${OUT_DIR_RAW}"
+fi
+
+if [[ -z "${ANDROID_HOME:-}" || ! -d "${ANDROID_HOME}" ]]; then
+  echo "ERROR: ANDROID_HOME must be set to a valid Android SDK directory." >&2
+  exit 1
+fi
+export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+
+if [[ -z "${NDK_HOME:-}" ]]; then
+  LATEST_NDK="$(ls -1d "${ANDROID_HOME}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+  if [[ -z "${LATEST_NDK}" || ! -d "${LATEST_NDK}" ]]; then
+    echo "ERROR: NDK_HOME is not set and no NDK found under ${ANDROID_HOME}/ndk/." >&2
+    exit 1
+  fi
+  export NDK_HOME="${LATEST_NDK}"
+fi
+
+BUILD_TOOLS_DIR="$(ls -1d "${ANDROID_HOME}/build-tools/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+if [[ -z "${BUILD_TOOLS_DIR}" || ! -x "${BUILD_TOOLS_DIR}/zipalign" || ! -x "${BUILD_TOOLS_DIR}/apksigner" ]]; then
+  echo "ERROR: zipalign/apksigner not found under ${ANDROID_HOME}/build-tools/." >&2
+  exit 1
+fi
+ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
+APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+
+TMP_DIR="$(mktemp -d)"
+cleanup() {
+  rm -rf "${TMP_DIR}"
+}
+trap cleanup EXIT
+
+cd "${ROOT_DIR}"
+python3 scripts/ci/check_android_manifest.py
+
+cd "${APP_DIR}"
+pnpm install --frozen-lockfile
+pnpm build
+
+if [[ ! -d "${GEN_ANDROID_DIR}" ]]; then
+  pnpm dlx @tauri-apps/cli@^2 android init --ci --skip-targets-install
+fi
+
+GEN_MANIFEST="${GEN_ANDROID_DIR}/app/src/main/AndroidManifest.xml"
+if [[ ! -f "${GEN_MANIFEST}" ]]; then
+  echo "ERROR: generated AndroidManifest.xml missing at ${GEN_MANIFEST}" >&2
+  exit 1
+fi
+
+for forbidden in \
+  BIND_ACCESSIBILITY_SERVICE \
+  FOREGROUND_SERVICE_MEDIA_PROJECTION \
+  SYSTEM_ALERT_WINDOW \
+  CAPTURE_VIDEO_OUTPUT \
+  PROJECT_MEDIA \
+  INJECT_EVENTS \
+  RECORD_AUDIO \
+  AccessibilityService \
+  mediaProjection; do
+  if grep -q "${forbidden}" "${GEN_MANIFEST}"; then
+    echo "ERROR: forbidden token '${forbidden}' found in generated ${GEN_MANIFEST}" >&2
+    exit 1
+  fi
+done
+
+GRADLE_FILE="${GEN_ANDROID_DIR}/app/build.gradle.kts"
+if [[ ! -f "${GRADLE_FILE}" ]]; then
+  GRADLE_FILE="${GEN_ANDROID_DIR}/app/build.gradle"
+fi
+if [[ ! -f "${GRADLE_FILE}" ]] || ! grep -q "cn.luoqingciya.NovaDesk.android" "${GRADLE_FILE}"; then
+  echo "ERROR: expected applicationId 'cn.luoqingciya.NovaDesk.android' missing in ${GRADLE_FILE}" >&2
+  exit 1
+fi
+
+pnpm dlx @tauri-apps/cli@^2 android build --apk --target "${ANDROID_TARGET}" --ci
+
+APK_OUTPUT_DIR="${GEN_ANDROID_DIR}/app/build/outputs/apk"
+RAW_APK="$(find "${APK_OUTPUT_DIR}" -type f -name '*-release*.apk' | sort | head -n 1 || true)"
+if [[ -z "${RAW_APK}" ]]; then
+  RAW_APK="$(find "${APK_OUTPUT_DIR}" -type f -name '*.apk' | sort | head -n 1 || true)"
+fi
+if [[ -z "${RAW_APK}" || ! -f "${RAW_APK}" ]]; then
+  echo "ERROR: no APK artifact found under ${APK_OUTPUT_DIR}" >&2
+  exit 1
+fi
+echo "Found built APK: ${RAW_APK}"
+
+ALIGNED_APK="${TMP_DIR}/aligned.apk"
+"${ZIPALIGN}" -p -f 4 "${RAW_APK}" "${ALIGNED_APK}"
+
+KEYSTORE_PATH="${TMP_DIR}/signing.keystore"
+REQUIRE_RELEASE_SIGNING="${REQUIRE_RELEASE_SIGNING:-false}"
+if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" && -n "${ANDROID_KEYSTORE_PASSWORD:-}" && -n "${ANDROID_KEY_ALIAS:-}" && -n "${ANDROID_KEY_PASSWORD:-}" ]]; then
+  printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d ' \t\r\n' | base64 -d > "${KEYSTORE_PATH}"
+  KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
+  KEY_ALIAS="${ANDROID_KEY_ALIAS}"
+  KEY_PASS="${ANDROID_KEY_PASSWORD}"
+  echo "Signing APK with configured release keystore (alias: ${KEY_ALIAS})..."
+elif [[ "${REQUIRE_RELEASE_SIGNING}" == "true" ]]; then
+  echo "ERROR: REQUIRE_RELEASE_SIGNING=true, but one or more signing secrets are missing:" >&2
+  echo "  ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD" >&2
+  exit 1
+else
+  KS_PASS="novadesk-alpha-store"
+  KEY_PASS="${KS_PASS}"
+  KEY_ALIAS="novadesk-alpha"
+  keytool -genkeypair -v \
+    -keystore "${KEYSTORE_PATH}" \
+    -storetype PKCS12 \
+    -storepass "${KS_PASS}" \
+    -alias "${KEY_ALIAS}" \
+    -keypass "${KEY_PASS}" \
+    -keyalg RSA \
+    -keysize 2048 \
+    -validity 3650 \
+    -dname "CN=NovaDesk Alpha, O=NovaDesk, C=CN" >/dev/null 2>&1
+  echo "Signing APK with ephemeral Alpha debug/testing keystore..."
+fi
+
+mkdir -p "${OUT_DIR}"
+FINAL_APK="${OUT_DIR}/NovaDesk_${VERSION}_android-${ANDROID_TARGET}.apk"
+"${APKSIGNER}" sign \
+  --ks "${KEYSTORE_PATH}" \
+  --ks-pass "pass:${KS_PASS}" \
+  --ks-key-alias "${KEY_ALIAS}" \
+  --key-pass "pass:${KEY_PASS}" \
+  --out "${FINAL_APK}" \
+  "${ALIGNED_APK}"
+
+"${APKSIGNER}" verify --print-certs "${FINAL_APK}"
+echo "Built and signed Android APK: ${FINAL_APK}"

@@ -9,7 +9,14 @@ use novadesk_platform_android::{AppLifecycleState, Orientation, SoftKeyboardTran
 use novadesk_transport::DeviceKeypair;
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(desktop)]
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+#[cfg(desktop)]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+#[cfg(desktop)]
+use tauri::Manager;
 use tauri::{AppHandle, Emitter, State};
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,6 +51,8 @@ pub struct ClientSnapshot {
     pub capabilities: DeviceCapabilities,
     pub session: SessionState,
     pub activity_log: Vec<String>,
+    pub close_to_tray: bool,
+    pub locale: String,
 }
 
 #[derive(Default)]
@@ -157,6 +166,9 @@ pub struct AppState {
     keyboard_translator: Mutex<SoftKeyboardTranslator>,
     device_fingerprint: String,
     logs: LogSink,
+    close_to_tray: Mutex<bool>,
+    locale: Mutex<String>,
+    quitting: AtomicBool,
 }
 
 impl AppState {
@@ -186,6 +198,9 @@ impl AppState {
             keyboard_translator: Mutex::new(SoftKeyboardTranslator::default()),
             device_fingerprint,
             logs,
+            close_to_tray: Mutex::new(cfg!(not(target_os = "android"))),
+            locale: Mutex::new("zh-CN".to_string()),
+            quitting: AtomicBool::new(false),
         }
     }
 
@@ -197,6 +212,16 @@ impl AppState {
             .map(|g| g.clone())
             .unwrap_or_else(|_| ConnectionStatus::disconnected());
         let mobile = self.mobile.lock().map(|g| g.clone()).unwrap_or_default();
+        let close_to_tray = self
+            .close_to_tray
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(cfg!(not(target_os = "android")));
+        let locale = self
+            .locale
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "zh-CN".to_string());
         ClientSnapshot {
             local_device_id: svc.local_id().to_string(),
             device_fingerprint: self.device_fingerprint.clone(),
@@ -207,7 +232,57 @@ impl AppState {
             capabilities: svc.capabilities().clone(),
             session: svc.state().clone(),
             activity_log: self.logs.list(),
+            close_to_tray,
+            locale,
         }
+    }
+
+    #[cfg_attr(not(any(desktop, test)), allow(dead_code))]
+    pub fn close_to_tray_enabled(&self) -> bool {
+        self.close_to_tray.lock().map(|g| *g).unwrap_or(false)
+    }
+
+    pub fn mark_quitting(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg_attr(not(any(desktop, test)), allow(dead_code))]
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::SeqCst)
+    }
+
+    pub fn set_close_to_tray_sync(&self, enabled: bool) -> Result<ClientSnapshot, String> {
+        let effective = if cfg!(target_os = "android") {
+            false
+        } else {
+            enabled
+        };
+        {
+            let mut guard = self
+                .close_to_tray
+                .lock()
+                .map_err(|_| "close_to_tray lock poisoned".to_string())?;
+            *guard = effective;
+        }
+        self.logs.push(format!("Close to tray -> {effective}"));
+        self.get_snapshot_sync()
+    }
+
+    pub fn set_locale_sync(&self, locale: &str) -> Result<ClientSnapshot, String> {
+        let normalized = match locale.trim() {
+            "zh-CN" | "zh" => "zh-CN",
+            "en-US" | "en" => "en-US",
+            other => return Err(format!("unsupported locale: {other}")),
+        };
+        {
+            let mut guard = self
+                .locale
+                .lock()
+                .map_err(|_| "locale lock poisoned".to_string())?;
+            *guard = normalized.to_string();
+        }
+        self.logs.push(format!("Locale -> {normalized}"));
+        self.get_snapshot_sync()
     }
 
     fn set_connection(&self, status: ConnectionStatus) -> Result<(), String> {
@@ -687,10 +762,174 @@ fn trigger_app_resume(
     Ok(snap)
 }
 
+#[tauri::command]
+fn set_close_to_tray(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.set_close_to_tray_sync(enabled)?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_locale(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    locale: String,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.set_locale_sync(&locale)?;
+    #[cfg(desktop)]
+    refresh_tray_menu(&app, &snap.locale);
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn hide_to_tray(app: AppHandle) -> Result<(), String> {
+    #[cfg(desktop)]
+    if let Some(window) = app.get_webview_window("main") {
+        window.hide().map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(desktop))]
+    let _ = app;
+    Ok(())
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle, state: State<'_, AppState>) {
+    state.mark_quitting();
+    app.exit(0);
+}
+
+#[cfg(desktop)]
+fn tray_labels(locale: &str) -> (&'static str, &'static str, &'static str, &'static str) {
+    if locale.starts_with("en") {
+        (
+            "NovaDesk · Running",
+            "Show NovaDesk",
+            "Hide to Tray",
+            "Quit NovaDesk",
+        )
+    } else {
+        (
+            "NovaDesk · 运行中",
+            "显示主窗口",
+            "隐藏到托盘",
+            "退出 NovaDesk",
+        )
+    }
+}
+
+#[cfg(desktop)]
+fn build_tray_menu(app: &AppHandle, locale: &str) -> tauri::Result<Menu<tauri::Wry>> {
+    let (status_lbl, show_lbl, hide_lbl, quit_lbl) = tray_labels(locale);
+    let status_item = MenuItem::with_id(app, "tray-status", status_lbl, false, None::<&str>)?;
+    let show_item = MenuItem::with_id(app, "tray-show", show_lbl, true, None::<&str>)?;
+    let hide_item = MenuItem::with_id(app, "tray-hide", hide_lbl, true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "tray-quit", quit_lbl, true, None::<&str>)?;
+    Menu::with_items(
+        app,
+        &[&status_item, &show_item, &hide_item, &separator, &quit_item],
+    )
+}
+
+#[cfg(desktop)]
+fn refresh_tray_menu(app: &AppHandle, locale: &str) {
+    if let Some(tray) = app.tray_by_id("novadesk-tray") {
+        if let Ok(menu) = build_tray_menu(app, locale) {
+            let _ = tray.set_menu(Some(menu));
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn restore_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[cfg(desktop)]
+fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
+    let initial_locale = app
+        .try_state::<AppState>()
+        .and_then(|st| st.locale.lock().map(|g| g.clone()).ok())
+        .unwrap_or_else(|| "zh-CN".to_string());
+    let menu = build_tray_menu(app.handle(), &initial_locale)?;
+
+    let mut builder = TrayIconBuilder::with_id("novadesk-tray")
+        .menu(&menu)
+        .tooltip("NovaDesk")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray-show" => restore_main_window(app),
+            "tray-hide" => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+            "tray-quit" => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.mark_quitting();
+                }
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(window) = app.get_webview_window("main") {
+                    if window.is_visible().unwrap_or(false) {
+                        let _ = window.hide();
+                    } else {
+                        restore_main_window(app);
+                    }
+                }
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    let _ = builder.build(app)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::new())
+        .setup(|app| {
+            #[cfg(desktop)]
+            setup_system_tray(app)?;
+            #[cfg(not(desktop))]
+            let _ = app;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            #[cfg(desktop)]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.app_handle().state::<AppState>();
+                if !state.is_quitting() && state.close_to_tray_enabled() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+            #[cfg(not(desktop))]
+            let _ = (window, event);
+        })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             start_call,
@@ -709,7 +948,11 @@ pub fn run() {
             set_viewport_transform,
             send_soft_keyboard_text,
             trigger_app_background,
-            trigger_app_resume
+            trigger_app_resume,
+            set_close_to_tray,
+            set_locale,
+            hide_to_tray,
+            quit_app
         ])
         .run(tauri::generate_context!())
         .expect("error while running NovaDesk Tauri application");
@@ -895,5 +1138,25 @@ mod tests {
 
         state.revoke_control_sync().unwrap();
         assert!(state.send_soft_keyboard_text_sync("abc").is_err());
+    }
+
+    #[test]
+    fn tray_and_locale_state_round_trip() {
+        let state = AppState::new();
+        let snap = state.get_snapshot_sync().unwrap();
+        assert_eq!(snap.locale, "zh-CN");
+        assert_eq!(snap.close_to_tray, cfg!(not(target_os = "android")));
+
+        let snap = state.set_locale_sync("en-US").unwrap();
+        assert_eq!(snap.locale, "en-US");
+        assert!(state.set_locale_sync("fr-FR").is_err());
+
+        let snap = state.set_close_to_tray_sync(false).unwrap();
+        assert!(!snap.close_to_tray);
+        assert!(!state.close_to_tray_enabled());
+
+        assert!(!state.is_quitting());
+        state.mark_quitting();
+        assert!(state.is_quitting());
     }
 }

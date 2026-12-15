@@ -1,8 +1,10 @@
 import { useEffect, useRef } from "react";
+import { MESSAGES, type Locale } from "../i18n";
 import type { SessionScope } from "../types/session";
 
 interface IncomingCallModalProps {
   open: boolean;
+  locale: Locale;
   sessionId: string;
   callerId: string;
   requestedScope: SessionScope;
@@ -12,6 +14,7 @@ interface IncomingCallModalProps {
 
 export function IncomingCallModal({
   open,
+  locale,
   sessionId,
   callerId,
   requestedScope,
@@ -19,6 +22,8 @@ export function IncomingCallModal({
   onReject,
 }: IncomingCallModalProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const t = MESSAGES[locale];
+  const body = t.incomingDialogBody(requestedScope);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -50,11 +55,15 @@ export function IncomingCallModal({
       aria-labelledby="incoming-call-title"
       onClose={handleClose}
     >
-      <h1 id="incoming-call-title">Incoming Remote Session Request</h1>
+      <h1 id="incoming-call-title">{t.incomingDialogTitle}</h1>
       <p>
-        Peer <strong>{callerId}</strong> is requesting{" "}
-        <strong>{requestedScope === "control" ? "Control" : "View-Only"}</strong>{" "}
-        access (session <code>{sessionId}</code>).
+        {body.prefix}
+        <strong>{callerId}</strong>
+        {body.middle}
+        <strong>{body.scopeLabel}</strong>
+        {body.suffix}
+        <code>{sessionId}</code>
+        {body.closing}
       </p>
       <div className="actions">
         <button
@@ -63,13 +72,13 @@ export function IncomingCallModal({
           autoFocus
           onClick={() => onReject(sessionId)}
         >
-          Reject
+          {t.rejectBtn}
         </button>
         <button
           type="button"
           onClick={() => onAccept(sessionId, "view_only")}
         >
-          Accept View-Only
+          {t.acceptViewOnlyBtn}
         </button>
         <button
           type="button"
@@ -77,7 +86,7 @@ export function IncomingCallModal({
           disabled={requestedScope !== "control"}
           onClick={() => onAccept(sessionId, "control")}
         >
-          Allow Control
+          {t.allowControlBtn}
         </button>
       </div>
     </dialog>
