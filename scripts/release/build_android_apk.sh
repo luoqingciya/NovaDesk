@@ -114,7 +114,7 @@ if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" && -n "${ANDROID_KEYSTORE_PASSWORD:-}" &
   echo "Signing APK with configured release keystore..."
 else
   KS_PASS="novadesk-alpha-store"
-  KEY_PASS="novadesk-alpha-key"
+  KEY_PASS="${KS_PASS}"
   KEY_ALIAS="novadesk-alpha"
   keytool -genkeypair -v \
     -keystore "${KEYSTORE_PATH}" \
