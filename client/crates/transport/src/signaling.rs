@@ -282,8 +282,7 @@ impl SignalingClient {
     }
 
     pub async fn close(mut self) -> Result<(), TransportError> {
-        self.ws
-            .close(None)
+        WebSocketStream::close(&mut self.ws, None)
             .await
             .map_err(|e| TransportError::WebSocket(e.to_string()))
     }
