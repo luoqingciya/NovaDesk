@@ -30,6 +30,7 @@ func main() {
 	if err != nil {
 		logger.Warn("relay voucher verify key not configured; /ws/relay/v1 will reject until configured", "error", err)
 	}
+	voucherKeyFingerprint := config.KeyFingerprint(verifyKey)
 	hub := relayws.NewHub(verifyKey, cfg.PairWaitTimeout, cfg.RelayMaxBytesPerSec, logger)
 
 	srv := httpserver.New(
@@ -40,8 +41,9 @@ func main() {
 		func(_ context.Context) map[string]any {
 			active, waiting := hub.Stats()
 			return map[string]any{
-				"active_relays": active,
-				"waiting_peers": waiting,
+				"active_relays":           active,
+				"waiting_peers":           waiting,
+				"voucher_key_fingerprint": voucherKeyFingerprint,
 			}
 		},
 	)

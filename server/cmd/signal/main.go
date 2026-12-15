@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -18,7 +20,24 @@ import (
 
 func main() {
 	healthcheck := flag.Bool("healthcheck", false, "run local healthcheck against /healthz and exit")
+	genKeysDir := flag.String("gen-keys", "", "generate persistent Ed25519 voucher keypair files into directory and exit")
 	flag.Parse()
+
+	if *genKeysDir != "" {
+		signingPath, verifyPath, fingerprint, err := config.WriteKeypairFiles(*genKeysDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		summary := map[string]string{
+			"signing_key_file":        signingPath,
+			"verify_key_file":         verifyPath,
+			"voucher_key_fingerprint": fingerprint,
+		}
+		out, _ := json.Marshal(summary)
+		fmt.Println(string(out))
+		return
+	}
 
 	cfg := config.LoadFromEnv(":8080")
 	if *healthcheck {
@@ -34,14 +53,16 @@ func main() {
 	svc := application.NewSignalService(store, store, cfg.LeaseTTL)
 	hub := wsserver.NewHub(svc, cfg.Version, logger)
 
+	var voucherKeyFingerprint string
 	if cfg.RelayPublicURL != "" {
 		signingKey, err := config.LoadOrCreateSigningKey(cfg.VoucherSigningKeyHex, cfg.VoucherSigningKeyFile)
 		if err != nil {
 			logger.Error("failed loading voucher signing key", "error", err)
 			os.Exit(1)
 		}
+		voucherKeyFingerprint = config.KeyFingerprint(signingKey.Public().(ed25519.PublicKey))
 		hub.WithVoucherIssuer(signingKey, cfg.RelayPublicURL, cfg.VoucherTTL)
-		logger.Info("relay voucher issuer enabled", "relay_url", cfg.RelayPublicURL)
+		logger.Info("relay voucher issuer enabled", "relay_url", cfg.RelayPublicURL, "voucher_key_fingerprint", voucherKeyFingerprint)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -60,8 +81,9 @@ func main() {
 				return map[string]any{"stats_error": statsErr.Error()}
 			}
 			return map[string]any{
-				"active_leases":   leases,
-				"active_sessions": sessions,
+				"active_leases":           leases,
+				"active_sessions":         sessions,
+				"voucher_key_fingerprint": voucherKeyFingerprint,
 			}
 		},
 	)

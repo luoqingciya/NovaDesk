@@ -26,10 +26,22 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "NovaDesk Project",
+    "category": "Utility",
+    "shortDescription": "Self-hosted cross-platform remote desktop client",
+    "longDescription": "NovaDesk is an AGPLv3 self-hosted cross-platform remote desktop client with E2E encrypted signaling, relay fallback, and controller-only Android support.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/icon.ico"
-    ]
+    ],
+    "linux": {
+      "deb": {
+        "depends": []
+      },
+      "rpm": {
+        "depends": []
+      }
+    }
   }
 }

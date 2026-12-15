@@ -17,9 +17,11 @@ docker compose -f "${COMPOSE_FILE}" config -q
 SIGNAL_HOST_PORT="${SIGNAL_PORT}" RELAY_HOST_PORT="${RELAY_PORT}" \
   docker compose -p "${PROJECT_NAME}" -f "${COMPOSE_FILE}" up -d --build --wait
 
+FP_BEFORE="$(
 python3 - <<PY
-import urllib.request
+import json, urllib.request
 
+fingerprints = {}
 for name, port in [("signal", ${SIGNAL_PORT}), ("relay", ${RELAY_PORT})]:
     for path in ("/healthz", "/readyz", "/info"):
         url = f"http://127.0.0.1:{port}{path}"
@@ -28,6 +30,46 @@ for name, port in [("signal", ${SIGNAL_PORT}), ("relay", ${RELAY_PORT})]:
                 raise SystemExit(f"{name} {path} returned {resp.status}")
             body = resp.read().decode("utf-8")
             print(f"{name} {path}: {resp.status} {body.strip()}")
-PY
+            if path == "/info":
+                fingerprints[name] = json.loads(body).get("voucher_key_fingerprint", "")
 
-echo "Docker Compose smoke test passed."
+assert fingerprints["signal"], f"missing signal fingerprint: {fingerprints}"
+assert fingerprints["signal"] == fingerprints["relay"], f"key mismatch: {fingerprints}"
+print(fingerprints["signal"], end="")
+PY
+)"
+# Extract last line fingerprint cleanly
+FP_BEFORE="$(echo "${FP_BEFORE}" | tail -n 1)"
+
+SIGNAL_HOST_PORT="${SIGNAL_PORT}" RELAY_HOST_PORT="${RELAY_PORT}" \
+  docker compose -p "${PROJECT_NAME}" -f "${COMPOSE_FILE}" restart signal relay
+
+python3 - <<PY
+import json, time, urllib.request
+
+fp_before = "${FP_BEFORE}"
+for name, port in [("signal", ${SIGNAL_PORT}), ("relay", ${RELAY_PORT})]:
+    ready = False
+    for _ in range(60):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/readyz", timeout=2) as resp:
+                if resp.status == 200:
+                    ready = True
+                    break
+        except Exception:
+            time.sleep(0.5)
+    if not ready:
+        raise SystemExit(f"{name} failed to become ready after restart")
+
+    for path in ("/healthz", "/readyz", "/info"):
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
+            if resp.status != 200:
+                raise SystemExit(f"post-restart {name} {path} returned {resp.status}")
+            body = resp.read().decode("utf-8")
+            print(f"post-restart {name} {path}: {resp.status} {body.strip()}")
+            if path == "/info":
+                fp_after = json.loads(body).get("voucher_key_fingerprint", "")
+                assert fp_after == fp_before, f"{name} fingerprint drifted: {fp_before} != {fp_after}"
+
+print("Docker Compose smoke & restart identity stability test passed.")
+PY

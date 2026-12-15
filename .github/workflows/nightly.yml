@@ -1,0 +1,116 @@
+name: Nightly Regression
+
+on:
+  schedule:
+    - cron: "0 19 * * *"
+  workflow_dispatch:
+    inputs:
+      soak_seconds:
+        description: "Duration in seconds for relay E2E soak test"
+        required: false
+        default: "30"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  full-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: client/app/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-linux-android
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: server/go.sum
+      - name: Install Linux Tauri system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
+      - name: CI unit tests, docs, and Android manifest audit
+        run: |
+          python3 -B -m unittest discover -s scripts/ci
+          python3 scripts/ci/check_docs.py
+          python3 scripts/ci/check_android_manifest.py
+      - name: Protocol drift and Rust <-> Go interop
+        run: |
+          ./scripts/protocol/check.sh
+          ./scripts/protocol/interop.sh
+      - name: Go server format, vet, and race tests
+        working-directory: server
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
+      - name: Frontend checks and build
+        working-directory: client/app
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm lint
+          pnpm test
+          pnpm build
+      - name: Rust format, clippy, workspace tests, and Android target check
+        working-directory: client
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo check -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media -p novadesk-platform-android -p novadesk-transport --target aarch64-linux-android
+      - name: Cross-process E2E suites
+        run: |
+          ./scripts/e2e/signaling-e2e.sh
+          ./scripts/e2e/relay-e2e.sh
+          ./scripts/e2e/control-e2e.sh
+          ./scripts/e2e/direct-e2e.sh
+          ./scripts/e2e/android-e2e.sh
+          ./scripts/e2e/restart-e2e.sh
+      - name: Docker Compose smoke and restart stability
+        run: ./scripts/deploy/compose-smoke.sh
+      - name: Media benchmark and bounded relay soak
+        env:
+          SOAK_SECONDS: ${{ inputs.soak_seconds || '30' }}
+        run: |
+          set -euo pipefail
+          cd client
+          cargo run --release -p novadesk-media --bin novadesk-media-bench
+          cd ..
+          TMP_DIR="$(mktemp -d)"
+          trap 'kill "${SIGNAL_PID:-}" "${RELAY_PID:-}" >/dev/null 2>&1 || true; rm -rf "${TMP_DIR}"' EXIT
+          (
+            cd server
+            go build -o "${TMP_DIR}/signal" ./cmd/signal
+            go build -o "${TMP_DIR}/relay" ./cmd/relay
+          )
+          "${TMP_DIR}/signal" -gen-keys "${TMP_DIR}/keys"
+          NOVADESK_LISTEN_ADDR="127.0.0.1:18105" \
+          NOVADESK_PAIR_WAIT_TIMEOUT="10s" \
+          NOVADESK_VOUCHER_VERIFY_KEY_FILE="${TMP_DIR}/keys/voucher_verify.pub" \
+            "${TMP_DIR}/relay" >"${TMP_DIR}/relay.log" 2>&1 &
+          RELAY_PID=$!
+          NOVADESK_LISTEN_ADDR="127.0.0.1:18106" \
+          NOVADESK_LEASE_TTL="60s" \
+          NOVADESK_RELAY_PUBLIC_URL="ws://127.0.0.1:18105/ws/relay/v1" \
+          NOVADESK_VOUCHER_SIGNING_KEY_FILE="${TMP_DIR}/keys/voucher_signing.key" \
+            "${TMP_DIR}/signal" >"${TMP_DIR}/signal.log" 2>&1 &
+          SIGNAL_PID=$!
+          sleep 1
+          cd client
+          cargo run --release -p novadesk-transport --bin novadesk-relay-soak -- \
+            --signal-ws "ws://127.0.0.1:18106/ws/v1" \
+            --duration-secs "${SOAK_SECONDS}"
