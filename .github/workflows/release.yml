@@ -129,6 +129,7 @@ jobs:
         with:
           distribution: "temurin"
           java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
       - uses: android-actions/setup-android@v3
         with:
           packages: "platforms;android-34 build-tools;34.0.0 ndk;27.2.12479018"
@@ -172,21 +173,24 @@ jobs:
           go-version: "1.24"
           cache-dependency-path: server/go.sum
       - run: ./scripts/deploy/compose-smoke.sh
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build, push GHCR images, and build offline server bundle
         id: digests
-        env:
-          GHCR_TOKEN: ${{ github.token }}
         run: |
-          OWNER_LOWER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          REPO_LOWER="$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
           TAG="${{ github.ref_name }}"
           CLEAN_VER="${TAG#v}"
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker build -f server/Dockerfile --target signal -t "ghcr.io/${OWNER_LOWER}/novadesk-signal:${TAG}" -t "novadesk-signal:${CLEAN_VER}" server
-          docker build -f server/Dockerfile --target relay -t "ghcr.io/${OWNER_LOWER}/novadesk-relay:${TAG}" -t "novadesk-relay:${CLEAN_VER}" server
-          docker push "ghcr.io/${OWNER_LOWER}/novadesk-signal:${TAG}"
-          docker push "ghcr.io/${OWNER_LOWER}/novadesk-relay:${TAG}"
-          SIGNAL_ID=$(docker image inspect "ghcr.io/${OWNER_LOWER}/novadesk-signal:${TAG}" --format '{{.Id}}')
-          RELAY_ID=$(docker image inspect "ghcr.io/${OWNER_LOWER}/novadesk-relay:${TAG}" --format '{{.Id}}')
+          docker build -f server/Dockerfile --target signal -t "ghcr.io/${REPO_LOWER}/signal:${TAG}" -t "novadesk-signal:${CLEAN_VER}" server
+          docker build -f server/Dockerfile --target relay -t "ghcr.io/${REPO_LOWER}/relay:${TAG}" -t "novadesk-relay:${CLEAN_VER}" server
+          docker push "ghcr.io/${REPO_LOWER}/signal:${TAG}"
+          docker push "ghcr.io/${REPO_LOWER}/relay:${TAG}"
+          SIGNAL_ID=$(docker image inspect "ghcr.io/${REPO_LOWER}/signal:${TAG}" --format '{{.Id}}')
+          RELAY_ID=$(docker image inspect "ghcr.io/${REPO_LOWER}/relay:${TAG}" --format '{{.Id}}')
           echo "signal_digest=${SIGNAL_ID}" >> "$GITHUB_OUTPUT"
           echo "relay_digest=${RELAY_ID}" >> "$GITHUB_OUTPUT"
           ./scripts/deploy/build-offline-bundle.sh --version "${TAG}" --with-docker-images --output-dir dist-server
