@@ -237,6 +237,27 @@ impl SignalingClient {
         self.send_raw_envelope(&env).await
     }
 
+    pub async fn send_candidate_offer(
+        &mut self,
+        session_id: &str,
+        candidates: Vec<pb::DirectCandidate>,
+        direct_timeout_ms: u32,
+    ) -> Result<(), TransportError> {
+        let sender = self
+            .device_id
+            .as_ref()
+            .ok_or(TransportError::NotRegistered)?
+            .as_str()
+            .to_string();
+        let env = self.build_envelope(pb::envelope::Payload::CandidateOffer(pb::CandidateOffer {
+            session_id: session_id.to_string(),
+            sender_device_id: sender,
+            candidates,
+            direct_timeout_ms,
+        }));
+        self.send_raw_envelope(&env).await
+    }
+
     pub async fn recv_envelope(
         &mut self,
         timeout: Duration,

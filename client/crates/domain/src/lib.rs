@@ -140,6 +140,82 @@ pub enum EndReason {
     ProtocolError,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionPath {
+    Disconnected,
+    NegotiatingDirect,
+    Direct,
+    FallbackToRelay,
+    Relay,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionStatus {
+    pub path: ConnectionPath,
+    pub endpoint: Option<String>,
+    pub fallback_reason: Option<String>,
+    pub rtt_ms: Option<u32>,
+    pub short_auth_code: Option<String>,
+}
+
+impl ConnectionStatus {
+    pub fn disconnected() -> Self {
+        Self {
+            path: ConnectionPath::Disconnected,
+            endpoint: None,
+            fallback_reason: None,
+            rtt_ms: None,
+            short_auth_code: None,
+        }
+    }
+
+    pub fn negotiating_direct() -> Self {
+        Self {
+            path: ConnectionPath::NegotiatingDirect,
+            endpoint: None,
+            fallback_reason: None,
+            rtt_ms: None,
+            short_auth_code: None,
+        }
+    }
+
+    pub fn direct(endpoint: String, rtt_ms: Option<u32>, short_auth_code: Option<String>) -> Self {
+        Self {
+            path: ConnectionPath::Direct,
+            endpoint: Some(endpoint),
+            fallback_reason: None,
+            rtt_ms,
+            short_auth_code,
+        }
+    }
+
+    pub fn fallback_to_relay(reason: String) -> Self {
+        Self {
+            path: ConnectionPath::FallbackToRelay,
+            endpoint: None,
+            fallback_reason: Some(reason),
+            rtt_ms: None,
+            short_auth_code: None,
+        }
+    }
+
+    pub fn relay(
+        endpoint: String,
+        fallback_reason: Option<String>,
+        rtt_ms: Option<u32>,
+        short_auth_code: Option<String>,
+    ) -> Self {
+        Self {
+            path: ConnectionPath::Relay,
+            endpoint: Some(endpoint),
+            fallback_reason,
+            rtt_ms,
+            short_auth_code,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionState {
@@ -598,5 +674,36 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn connection_status_serialization_is_orthogonal_to_session_scope() {
+        let direct = ConnectionStatus::direct(
+            "192.168.1.42:45123".to_string(),
+            Some(4),
+            Some("A1B2-C3D4".to_string()),
+        );
+        let json = serde_json::to_string(&direct).unwrap();
+        let parsed: ConnectionStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, direct);
+        assert_eq!(parsed.path, ConnectionPath::Direct);
+
+        let relay = ConnectionStatus::relay(
+            "ws://127.0.0.1:18082/ws/relay/v1".to_string(),
+            Some("direct_timeout".to_string()),
+            Some(28),
+            Some("A1B2-C3D4".to_string()),
+        );
+        assert_eq!(relay.path, ConnectionPath::Relay);
+        assert_eq!(relay.fallback_reason.as_deref(), Some("direct_timeout"));
+
+        let mut machine = SessionMachine::new(id("host-01"), host_caps());
+        machine
+            .receive_incoming_call("sess-1", id("ctrl-01"), SessionScope::ViewOnly)
+            .unwrap();
+        machine
+            .accept_incoming("sess-1", SessionScope::ViewOnly)
+            .unwrap();
+        assert!(!machine.is_input_authorized());
     }
 }

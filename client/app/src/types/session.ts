@@ -2,6 +2,12 @@ export type PlatformKind = "linux" | "windows" | "android";
 export type SessionScope = "view_only" | "control";
 export type SessionRole = "controller" | "host";
 export type ScaleMode = "fit" | "actual" | "stretch";
+export type ConnectionPath =
+  | "disconnected"
+  | "negotiating_direct"
+  | "direct"
+  | "fallback_to_relay"
+  | "relay";
 export type EndReason =
   | "user_ended"
   | "revoked"
@@ -44,11 +50,20 @@ export type SessionState =
       reason: EndReason;
     };
 
+export interface ConnectionStatus {
+  path: ConnectionPath;
+  endpoint: string | null;
+  fallback_reason: string | null;
+  rtt_ms: number | null;
+  short_auth_code: string | null;
+}
+
 export interface ClientSnapshot {
   local_device_id: string;
   device_fingerprint: string;
   online: boolean;
   scale_mode: ScaleMode;
+  connection: ConnectionStatus;
   capabilities: DeviceCapabilities;
   session: SessionState;
   activity_log: string[];

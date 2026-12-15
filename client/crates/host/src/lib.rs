@@ -211,6 +211,12 @@ impl<F: FrameSource, I: HostInputInjector> HostSessionController<F, I> {
         release_all_held(&mut self.injector, &mut self.tracker, &self.topology)
     }
 
+    /// Releases any currently held keys or pointer buttons when switching transport paths
+    /// (e.g., direct <-> relay fallback) while preserving the active authorization scope.
+    pub fn on_transport_path_switched(&mut self) -> usize {
+        release_all_held(&mut self.injector, &mut self.tracker, &self.topology)
+    }
+
     /// Revokes sharing or handles disconnect: releases all held inputs, stops capture, clears queue.
     pub fn revoke_or_disconnect(&mut self) -> usize {
         self.ended = true;
@@ -346,5 +352,61 @@ mod tests {
             host.capture_and_enqueue().unwrap_err(),
             HostError::SessionEnded
         );
+    }
+
+    #[test]
+    fn path_switch_releases_held_keys_while_preserving_scope() {
+        let mut host = HostSessionController::new(
+            SessionScope::Control,
+            sample_topology(),
+            TestPatternFrameSource::new(1280, 720),
+            MockInjector::default(),
+        );
+        host.handle_input_packet(&InputPacket {
+            seq: 1,
+            event: RemoteInputEvent::Key {
+                code: 16,
+                pressed: true,
+            },
+        })
+        .unwrap();
+        host.handle_input_packet(&InputPacket {
+            seq: 2,
+            event: RemoteInputEvent::PointerButton {
+                button: PointerButton::Right,
+                pressed: true,
+            },
+        })
+        .unwrap();
+        assert_eq!(host.held_input_count(), 2);
+
+        let released = host.on_transport_path_switched();
+        assert_eq!(released, 2);
+        assert_eq!(host.held_input_count(), 0);
+        assert_eq!(host.granted_scope(), SessionScope::Control);
+        assert!(host.is_input_enabled());
+        assert!(!host.is_ended());
+
+        // Control remains functional after path switch
+        host.handle_input_packet(&InputPacket {
+            seq: 3,
+            event: RemoteInputEvent::PointerMove {
+                norm_x: 0.5,
+                norm_y: 0.5,
+                monitor_id: 1,
+            },
+        })
+        .unwrap();
+
+        // ViewOnly session stays read-only across path switch
+        let mut view_host = HostSessionController::new(
+            SessionScope::ViewOnly,
+            sample_topology(),
+            TestPatternFrameSource::new(1280, 720),
+            MockInjector::default(),
+        );
+        assert_eq!(view_host.on_transport_path_switched(), 0);
+        assert_eq!(view_host.granted_scope(), SessionScope::ViewOnly);
+        assert!(!view_host.is_input_enabled());
     }
 }

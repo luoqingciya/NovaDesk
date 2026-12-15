@@ -1,3 +1,4 @@
+use crate::direct::{read_framed, write_framed};
 use crate::identity::DeviceKeypair;
 use crate::signaling::WsStream;
 use crate::TransportError;
@@ -5,12 +6,16 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use futures_util::{SinkExt, StreamExt};
 use hkdf::Hkdf;
-use novadesk_domain::{DeviceId, DisplayTopology, RemoteInputEvent, SessionRole, SessionScope};
+use novadesk_domain::{
+    ConnectionPath, DeviceId, DisplayTopology, RemoteInputEvent, SessionRole, SessionScope,
+};
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::{
     error::ProtocolError as WsProtocolError, Error as WsError, Message,
 };
@@ -259,21 +264,123 @@ impl SessionCipherState {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct PeerEndpoint<'a> {
     pub id: &'a DeviceId,
     pub ed25519_pub: &'a [u8],
 }
 
-pub struct EncryptedRelayChannel {
-    ws: WsStream,
-    cipher: SessionCipherState,
+enum ChannelStream {
+    WebSocket(Box<WsStream>),
+    DirectTcp(TcpStream),
 }
 
-impl EncryptedRelayChannel {
-    /// Performs an authenticated ephemeral X25519 handshake over a paired relay stream
-    /// and verifies the peer's pinned Ed25519 identity before allowing any frame traffic.
-    pub async fn establish(
-        mut ws: WsStream,
+impl ChannelStream {
+    async fn send_binary(&mut self, data: Vec<u8>) -> Result<(), TransportError> {
+        match self {
+            Self::WebSocket(ws) => ws
+                .send(Message::Binary(data.into()))
+                .await
+                .map_err(|e| TransportError::WebSocket(e.to_string())),
+            Self::DirectTcp(tcp) => write_framed(tcp, &data).await,
+        }
+    }
+
+    async fn recv_binary(&mut self) -> Result<Vec<u8>, TransportError> {
+        match self {
+            Self::WebSocket(ws) => {
+                while let Some(item) = ws.next().await {
+                    let msg = item.map_err(map_ws_error)?;
+                    match msg {
+                        Message::Binary(data) => return Ok(data.to_vec()),
+                        Message::Close(_) => return Err(TransportError::Closed),
+                        Message::Ping(_) | Message::Pong(_) => continue,
+                        _ => continue,
+                    }
+                }
+                Err(TransportError::Closed)
+            }
+            Self::DirectTcp(tcp) => read_framed(tcp).await,
+        }
+    }
+
+    async fn close(self) -> Result<(), TransportError> {
+        match self {
+            Self::WebSocket(mut ws) => ws
+                .close(None)
+                .await
+                .map_err(|e| TransportError::WebSocket(e.to_string())),
+            Self::DirectTcp(mut tcp) => {
+                let _ = tcp.shutdown().await;
+                Ok(())
+            }
+        }
+    }
+}
+
+pub struct EncryptedSessionChannel {
+    stream: ChannelStream,
+    cipher: SessionCipherState,
+    path: ConnectionPath,
+    remote_endpoint: String,
+}
+
+impl EncryptedSessionChannel {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn establish_over_ws(
+        ws: WsStream,
+        endpoint: impl Into<String>,
+        session_id: &str,
+        role: SessionRole,
+        local_keypair: &DeviceKeypair,
+        peer: PeerEndpoint<'_>,
+        identity_store: &mut PeerIdentityStore,
+        timeout: Duration,
+    ) -> Result<Self, TransportError> {
+        Self::establish_stream(
+            ChannelStream::WebSocket(Box::new(ws)),
+            ConnectionPath::Relay,
+            endpoint.into(),
+            session_id,
+            role,
+            local_keypair,
+            peer,
+            identity_store,
+            timeout,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn establish_over_tcp(
+        tcp: TcpStream,
+        endpoint: impl Into<String>,
+        session_id: &str,
+        role: SessionRole,
+        local_keypair: &DeviceKeypair,
+        peer: PeerEndpoint<'_>,
+        identity_store: &mut PeerIdentityStore,
+        timeout: Duration,
+    ) -> Result<Self, TransportError> {
+        Self::establish_stream(
+            ChannelStream::DirectTcp(tcp),
+            ConnectionPath::Direct,
+            endpoint.into(),
+            session_id,
+            role,
+            local_keypair,
+            peer,
+            identity_store,
+            timeout,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn establish_stream(
+        mut stream: ChannelStream,
+        path: ConnectionPath,
+        remote_endpoint: String,
         session_id: &str,
         role: SessionRole,
         local_keypair: &DeviceKeypair,
@@ -293,24 +400,11 @@ impl EncryptedRelayChannel {
         hello.extend_from_slice(&my_eph_pub);
         hello.extend_from_slice(&sig);
 
-        ws.send(Message::Binary(hello.into()))
-            .await
-            .map_err(|e| TransportError::WebSocket(e.to_string()))?;
+        stream.send_binary(hello).await?;
 
-        let peer_msg = tokio::time::timeout(timeout, async {
-            while let Some(item) = ws.next().await {
-                let msg = item.map_err(|e| TransportError::WebSocket(e.to_string()))?;
-                match msg {
-                    Message::Binary(data) => return Ok(data),
-                    Message::Close(_) => return Err(TransportError::Closed),
-                    Message::Ping(_) | Message::Pong(_) => continue,
-                    _ => continue,
-                }
-            }
-            Err(TransportError::Closed)
-        })
-        .await
-        .map_err(|_| TransportError::Timeout)??;
+        let peer_msg = tokio::time::timeout(timeout, stream.recv_binary())
+            .await
+            .map_err(|_| TransportError::Timeout)??;
 
         if peer_msg.len() != HANDSHAKE_FRAME_LEN || &peer_msg[..4] != HANDSHAKE_MAGIC {
             return Err(TransportError::E2EHandshakeFailed(
@@ -339,7 +433,20 @@ impl EncryptedRelayChannel {
         };
         let cipher =
             SessionCipherState::derive(session_id, role, shared.as_bytes(), ctrl_eph, host_eph);
-        Ok(Self { ws, cipher })
+        Ok(Self {
+            stream,
+            cipher,
+            path,
+            remote_endpoint,
+        })
+    }
+
+    pub fn path(&self) -> ConnectionPath {
+        self.path
+    }
+
+    pub fn remote_endpoint(&self) -> &str {
+        &self.remote_endpoint
     }
 
     pub fn short_auth_code(&self) -> &str {
@@ -348,27 +455,13 @@ impl EncryptedRelayChannel {
 
     pub async fn send_encrypted(&mut self, plaintext: &[u8]) -> Result<(), TransportError> {
         let frame = self.cipher.encrypt_frame(plaintext)?;
-        self.ws
-            .send(Message::Binary(frame.into()))
-            .await
-            .map_err(|e| TransportError::WebSocket(e.to_string()))
+        self.stream.send_binary(frame).await
     }
 
     pub async fn recv_decrypted(&mut self, timeout: Duration) -> Result<Vec<u8>, TransportError> {
-        let raw = tokio::time::timeout(timeout, async {
-            while let Some(item) = self.ws.next().await {
-                let msg = item.map_err(map_ws_error)?;
-                match msg {
-                    Message::Binary(data) => return Ok(data),
-                    Message::Close(_) => return Err(TransportError::Closed),
-                    Message::Ping(_) | Message::Pong(_) => continue,
-                    _ => continue,
-                }
-            }
-            Err(TransportError::Closed)
-        })
-        .await
-        .map_err(|_| TransportError::Timeout)??;
+        let raw = tokio::time::timeout(timeout, self.stream.recv_binary())
+            .await
+            .map_err(|_| TransportError::Timeout)??;
         self.cipher.decrypt_frame(&raw)
     }
 
@@ -382,11 +475,61 @@ impl EncryptedRelayChannel {
         E2EPacket::decode_payload(&raw)
     }
 
-    pub async fn close(mut self) -> Result<(), TransportError> {
-        self.ws
-            .close(None)
-            .await
-            .map_err(|e| TransportError::WebSocket(e.to_string()))
+    pub async fn close(self) -> Result<(), TransportError> {
+        self.stream.close().await
+    }
+}
+
+pub struct EncryptedRelayChannel(EncryptedSessionChannel);
+
+impl EncryptedRelayChannel {
+    /// Performs an authenticated ephemeral X25519 handshake over a paired relay stream
+    /// and verifies the peer's pinned Ed25519 identity before allowing any frame traffic.
+    pub async fn establish(
+        ws: WsStream,
+        session_id: &str,
+        role: SessionRole,
+        local_keypair: &DeviceKeypair,
+        peer: PeerEndpoint<'_>,
+        identity_store: &mut PeerIdentityStore,
+        timeout: Duration,
+    ) -> Result<Self, TransportError> {
+        let inner = EncryptedSessionChannel::establish_over_ws(
+            ws,
+            "relay",
+            session_id,
+            role,
+            local_keypair,
+            peer,
+            identity_store,
+            timeout,
+        )
+        .await?;
+        Ok(Self(inner))
+    }
+
+    pub fn short_auth_code(&self) -> &str {
+        self.0.short_auth_code()
+    }
+
+    pub async fn send_encrypted(&mut self, plaintext: &[u8]) -> Result<(), TransportError> {
+        self.0.send_encrypted(plaintext).await
+    }
+
+    pub async fn recv_decrypted(&mut self, timeout: Duration) -> Result<Vec<u8>, TransportError> {
+        self.0.recv_decrypted(timeout).await
+    }
+
+    pub async fn send_packet(&mut self, packet: &E2EPacket) -> Result<(), TransportError> {
+        self.0.send_packet(packet).await
+    }
+
+    pub async fn recv_packet(&mut self, timeout: Duration) -> Result<E2EPacket, TransportError> {
+        self.0.recv_packet(timeout).await
+    }
+
+    pub async fn close(self) -> Result<(), TransportError> {
+        self.0.close().await
     }
 }
 

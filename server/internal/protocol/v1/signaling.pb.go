@@ -180,6 +180,55 @@ func (EndReason) EnumDescriptor() ([]byte, []int) {
 	return file_novadesk_v1_signaling_proto_rawDescGZIP(), []int{2}
 }
 
+type CandidateKind int32
+
+const (
+	CandidateKind_CANDIDATE_KIND_UNSPECIFIED CandidateKind = 0
+	CandidateKind_CANDIDATE_KIND_HOST        CandidateKind = 1
+	CandidateKind_CANDIDATE_KIND_REFLEXIVE   CandidateKind = 2
+)
+
+// Enum value maps for CandidateKind.
+var (
+	CandidateKind_name = map[int32]string{
+		0: "CANDIDATE_KIND_UNSPECIFIED",
+		1: "CANDIDATE_KIND_HOST",
+		2: "CANDIDATE_KIND_REFLEXIVE",
+	}
+	CandidateKind_value = map[string]int32{
+		"CANDIDATE_KIND_UNSPECIFIED": 0,
+		"CANDIDATE_KIND_HOST":        1,
+		"CANDIDATE_KIND_REFLEXIVE":   2,
+	}
+)
+
+func (x CandidateKind) Enum() *CandidateKind {
+	p := new(CandidateKind)
+	*p = x
+	return p
+}
+
+func (x CandidateKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (CandidateKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_novadesk_v1_signaling_proto_enumTypes[3].Descriptor()
+}
+
+func (CandidateKind) Type() protoreflect.EnumType {
+	return &file_novadesk_v1_signaling_proto_enumTypes[3]
+}
+
+func (x CandidateKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use CandidateKind.Descriptor instead.
+func (CandidateKind) EnumDescriptor() ([]byte, []int) {
+	return file_novadesk_v1_signaling_proto_rawDescGZIP(), []int{3}
+}
+
 type DeviceCapabilities struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	CanControl    bool                   `protobuf:"varint,1,opt,name=can_control,json=canControl,proto3" json:"can_control,omitempty"`
@@ -1092,6 +1141,150 @@ func (x *RelayAuthResponse) GetDetail() string {
 	return ""
 }
 
+type DirectCandidate struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Ip            string                 `protobuf:"bytes,1,opt,name=ip,proto3" json:"ip,omitempty"`
+	Port          uint32                 `protobuf:"varint,2,opt,name=port,proto3" json:"port,omitempty"`
+	Transport     string                 `protobuf:"bytes,3,opt,name=transport,proto3" json:"transport,omitempty"`
+	Kind          CandidateKind          `protobuf:"varint,4,opt,name=kind,proto3,enum=novadesk.v1.CandidateKind" json:"kind,omitempty"`
+	Priority      uint32                 `protobuf:"varint,5,opt,name=priority,proto3" json:"priority,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DirectCandidate) Reset() {
+	*x = DirectCandidate{}
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DirectCandidate) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DirectCandidate) ProtoMessage() {}
+
+func (x *DirectCandidate) ProtoReflect() protoreflect.Message {
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DirectCandidate.ProtoReflect.Descriptor instead.
+func (*DirectCandidate) Descriptor() ([]byte, []int) {
+	return file_novadesk_v1_signaling_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *DirectCandidate) GetIp() string {
+	if x != nil {
+		return x.Ip
+	}
+	return ""
+}
+
+func (x *DirectCandidate) GetPort() uint32 {
+	if x != nil {
+		return x.Port
+	}
+	return 0
+}
+
+func (x *DirectCandidate) GetTransport() string {
+	if x != nil {
+		return x.Transport
+	}
+	return ""
+}
+
+func (x *DirectCandidate) GetKind() CandidateKind {
+	if x != nil {
+		return x.Kind
+	}
+	return CandidateKind_CANDIDATE_KIND_UNSPECIFIED
+}
+
+func (x *DirectCandidate) GetPriority() uint32 {
+	if x != nil {
+		return x.Priority
+	}
+	return 0
+}
+
+type CandidateOffer struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	SessionId       string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	SenderDeviceId  string                 `protobuf:"bytes,2,opt,name=sender_device_id,json=senderDeviceId,proto3" json:"sender_device_id,omitempty"`
+	Candidates      []*DirectCandidate     `protobuf:"bytes,3,rep,name=candidates,proto3" json:"candidates,omitempty"`
+	DirectTimeoutMs uint32                 `protobuf:"varint,4,opt,name=direct_timeout_ms,json=directTimeoutMs,proto3" json:"direct_timeout_ms,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *CandidateOffer) Reset() {
+	*x = CandidateOffer{}
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CandidateOffer) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CandidateOffer) ProtoMessage() {}
+
+func (x *CandidateOffer) ProtoReflect() protoreflect.Message {
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CandidateOffer.ProtoReflect.Descriptor instead.
+func (*CandidateOffer) Descriptor() ([]byte, []int) {
+	return file_novadesk_v1_signaling_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *CandidateOffer) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *CandidateOffer) GetSenderDeviceId() string {
+	if x != nil {
+		return x.SenderDeviceId
+	}
+	return ""
+}
+
+func (x *CandidateOffer) GetCandidates() []*DirectCandidate {
+	if x != nil {
+		return x.Candidates
+	}
+	return nil
+}
+
+func (x *CandidateOffer) GetDirectTimeoutMs() uint32 {
+	if x != nil {
+		return x.DirectTimeoutMs
+	}
+	return 0
+}
+
 type Envelope struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	ProtocolVersion uint32                 `protobuf:"varint,1,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
@@ -1112,6 +1305,7 @@ type Envelope struct {
 	//	*Envelope_RelayGrant
 	//	*Envelope_RelayAuthRequest
 	//	*Envelope_RelayAuthResponse
+	//	*Envelope_CandidateOffer
 	Payload       isEnvelope_Payload `protobuf_oneof:"payload"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1119,7 +1313,7 @@ type Envelope struct {
 
 func (x *Envelope) Reset() {
 	*x = Envelope{}
-	mi := &file_novadesk_v1_signaling_proto_msgTypes[14]
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1131,7 +1325,7 @@ func (x *Envelope) String() string {
 func (*Envelope) ProtoMessage() {}
 
 func (x *Envelope) ProtoReflect() protoreflect.Message {
-	mi := &file_novadesk_v1_signaling_proto_msgTypes[14]
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1144,7 +1338,7 @@ func (x *Envelope) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Envelope.ProtoReflect.Descriptor instead.
 func (*Envelope) Descriptor() ([]byte, []int) {
-	return file_novadesk_v1_signaling_proto_rawDescGZIP(), []int{14}
+	return file_novadesk_v1_signaling_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *Envelope) GetProtocolVersion() uint32 {
@@ -1292,6 +1486,15 @@ func (x *Envelope) GetRelayAuthResponse() *RelayAuthResponse {
 	return nil
 }
 
+func (x *Envelope) GetCandidateOffer() *CandidateOffer {
+	if x != nil {
+		if x, ok := x.Payload.(*Envelope_CandidateOffer); ok {
+			return x.CandidateOffer
+		}
+	}
+	return nil
+}
+
 type isEnvelope_Payload interface {
 	isEnvelope_Payload()
 }
@@ -1348,6 +1551,10 @@ type Envelope_RelayAuthResponse struct {
 	RelayAuthResponse *RelayAuthResponse `protobuf:"bytes,22,opt,name=relay_auth_response,json=relayAuthResponse,proto3,oneof"`
 }
 
+type Envelope_CandidateOffer struct {
+	CandidateOffer *CandidateOffer `protobuf:"bytes,23,opt,name=candidate_offer,json=candidateOffer,proto3,oneof"`
+}
+
 func (*Envelope_Hello) isEnvelope_Payload() {}
 
 func (*Envelope_HelloAck) isEnvelope_Payload() {}
@@ -1373,6 +1580,8 @@ func (*Envelope_RelayGrant) isEnvelope_Payload() {}
 func (*Envelope_RelayAuthRequest) isEnvelope_Payload() {}
 
 func (*Envelope_RelayAuthResponse) isEnvelope_Payload() {}
+
+func (*Envelope_CandidateOffer) isEnvelope_Payload() {}
 
 var File_novadesk_v1_signaling_proto protoreflect.FileDescriptor
 
@@ -1455,7 +1664,21 @@ const file_novadesk_v1_signaling_proto_rawDesc = "" +
 	"\x06paired\x18\x02 \x01(\bR\x06paired\x12\x1d\n" +
 	"\n" +
 	"error_code\x18\x03 \x01(\tR\terrorCode\x12\x16\n" +
-	"\x06detail\x18\x04 \x01(\tR\x06detail\"\xf5\a\n" +
+	"\x06detail\x18\x04 \x01(\tR\x06detail\"\x9f\x01\n" +
+	"\x0fDirectCandidate\x12\x0e\n" +
+	"\x02ip\x18\x01 \x01(\tR\x02ip\x12\x12\n" +
+	"\x04port\x18\x02 \x01(\rR\x04port\x12\x1c\n" +
+	"\ttransport\x18\x03 \x01(\tR\ttransport\x12.\n" +
+	"\x04kind\x18\x04 \x01(\x0e2\x1a.novadesk.v1.CandidateKindR\x04kind\x12\x1a\n" +
+	"\bpriority\x18\x05 \x01(\rR\bpriority\"\xc3\x01\n" +
+	"\x0eCandidateOffer\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12(\n" +
+	"\x10sender_device_id\x18\x02 \x01(\tR\x0esenderDeviceId\x12<\n" +
+	"\n" +
+	"candidates\x18\x03 \x03(\v2\x1c.novadesk.v1.DirectCandidateR\n" +
+	"candidates\x12*\n" +
+	"\x11direct_timeout_ms\x18\x04 \x01(\rR\x0fdirectTimeoutMs\"\xbd\b\n" +
 	"\bEnvelope\x12)\n" +
 	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x12\x1d\n" +
 	"\n" +
@@ -1476,7 +1699,8 @@ const file_novadesk_v1_signaling_proto_rawDesc = "" +
 	"\vrelay_grant\x18\x14 \x01(\v2\x17.novadesk.v1.RelayGrantH\x00R\n" +
 	"relayGrant\x12M\n" +
 	"\x12relay_auth_request\x18\x15 \x01(\v2\x1d.novadesk.v1.RelayAuthRequestH\x00R\x10relayAuthRequest\x12P\n" +
-	"\x13relay_auth_response\x18\x16 \x01(\v2\x1e.novadesk.v1.RelayAuthResponseH\x00R\x11relayAuthResponseB\t\n" +
+	"\x13relay_auth_response\x18\x16 \x01(\v2\x1e.novadesk.v1.RelayAuthResponseH\x00R\x11relayAuthResponse\x12F\n" +
+	"\x0fcandidate_offer\x18\x17 \x01(\v2\x1b.novadesk.v1.CandidateOfferH\x00R\x0ecandidateOfferB\t\n" +
 	"\apayload*e\n" +
 	"\fSessionScope\x12\x1d\n" +
 	"\x19SESSION_SCOPE_UNSPECIFIED\x10\x00\x12\x1b\n" +
@@ -1493,7 +1717,11 @@ const file_novadesk_v1_signaling_proto_rawDesc = "" +
 	"\x12END_REASON_REVOKED\x10\x02\x12\x16\n" +
 	"\x12END_REASON_TIMEOUT\x10\x03\x12\x1b\n" +
 	"\x17END_REASON_PEER_OFFLINE\x10\x04\x12\x1d\n" +
-	"\x19END_REASON_PROTOCOL_ERROR\x10\x05BHZFgithub.com/luoqingciya/NovaDesk/server/internal/protocol/v1;protocolv1b\x06proto3"
+	"\x19END_REASON_PROTOCOL_ERROR\x10\x05*f\n" +
+	"\rCandidateKind\x12\x1e\n" +
+	"\x1aCANDIDATE_KIND_UNSPECIFIED\x10\x00\x12\x17\n" +
+	"\x13CANDIDATE_KIND_HOST\x10\x01\x12\x1c\n" +
+	"\x18CANDIDATE_KIND_REFLEXIVE\x10\x02BHZFgithub.com/luoqingciya/NovaDesk/server/internal/protocol/v1;protocolv1b\x06proto3"
 
 var (
 	file_novadesk_v1_signaling_proto_rawDescOnce sync.Once
@@ -1507,52 +1735,58 @@ func file_novadesk_v1_signaling_proto_rawDescGZIP() []byte {
 	return file_novadesk_v1_signaling_proto_rawDescData
 }
 
-var file_novadesk_v1_signaling_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_novadesk_v1_signaling_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
+var file_novadesk_v1_signaling_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
+var file_novadesk_v1_signaling_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_novadesk_v1_signaling_proto_goTypes = []any{
 	(SessionScope)(0),          // 0: novadesk.v1.SessionScope
 	(CallDecision)(0),          // 1: novadesk.v1.CallDecision
 	(EndReason)(0),             // 2: novadesk.v1.EndReason
-	(*DeviceCapabilities)(nil), // 3: novadesk.v1.DeviceCapabilities
-	(*Hello)(nil),              // 4: novadesk.v1.Hello
-	(*HelloAck)(nil),           // 5: novadesk.v1.HelloAck
-	(*RegisterRequest)(nil),    // 6: novadesk.v1.RegisterRequest
-	(*RegisterResponse)(nil),   // 7: novadesk.v1.RegisterResponse
-	(*HeartbeatRequest)(nil),   // 8: novadesk.v1.HeartbeatRequest
-	(*HeartbeatResponse)(nil),  // 9: novadesk.v1.HeartbeatResponse
-	(*CallRequest)(nil),        // 10: novadesk.v1.CallRequest
-	(*CallResponse)(nil),       // 11: novadesk.v1.CallResponse
-	(*SessionEnd)(nil),         // 12: novadesk.v1.SessionEnd
-	(*ErrorNotice)(nil),        // 13: novadesk.v1.ErrorNotice
-	(*RelayGrant)(nil),         // 14: novadesk.v1.RelayGrant
-	(*RelayAuthRequest)(nil),   // 15: novadesk.v1.RelayAuthRequest
-	(*RelayAuthResponse)(nil),  // 16: novadesk.v1.RelayAuthResponse
-	(*Envelope)(nil),           // 17: novadesk.v1.Envelope
+	(CandidateKind)(0),         // 3: novadesk.v1.CandidateKind
+	(*DeviceCapabilities)(nil), // 4: novadesk.v1.DeviceCapabilities
+	(*Hello)(nil),              // 5: novadesk.v1.Hello
+	(*HelloAck)(nil),           // 6: novadesk.v1.HelloAck
+	(*RegisterRequest)(nil),    // 7: novadesk.v1.RegisterRequest
+	(*RegisterResponse)(nil),   // 8: novadesk.v1.RegisterResponse
+	(*HeartbeatRequest)(nil),   // 9: novadesk.v1.HeartbeatRequest
+	(*HeartbeatResponse)(nil),  // 10: novadesk.v1.HeartbeatResponse
+	(*CallRequest)(nil),        // 11: novadesk.v1.CallRequest
+	(*CallResponse)(nil),       // 12: novadesk.v1.CallResponse
+	(*SessionEnd)(nil),         // 13: novadesk.v1.SessionEnd
+	(*ErrorNotice)(nil),        // 14: novadesk.v1.ErrorNotice
+	(*RelayGrant)(nil),         // 15: novadesk.v1.RelayGrant
+	(*RelayAuthRequest)(nil),   // 16: novadesk.v1.RelayAuthRequest
+	(*RelayAuthResponse)(nil),  // 17: novadesk.v1.RelayAuthResponse
+	(*DirectCandidate)(nil),    // 18: novadesk.v1.DirectCandidate
+	(*CandidateOffer)(nil),     // 19: novadesk.v1.CandidateOffer
+	(*Envelope)(nil),           // 20: novadesk.v1.Envelope
 }
 var file_novadesk_v1_signaling_proto_depIdxs = []int32{
-	3,  // 0: novadesk.v1.RegisterRequest.capabilities:type_name -> novadesk.v1.DeviceCapabilities
+	4,  // 0: novadesk.v1.RegisterRequest.capabilities:type_name -> novadesk.v1.DeviceCapabilities
 	0,  // 1: novadesk.v1.CallRequest.requested_scope:type_name -> novadesk.v1.SessionScope
 	1,  // 2: novadesk.v1.CallResponse.decision:type_name -> novadesk.v1.CallDecision
 	0,  // 3: novadesk.v1.CallResponse.granted_scope:type_name -> novadesk.v1.SessionScope
 	2,  // 4: novadesk.v1.SessionEnd.reason:type_name -> novadesk.v1.EndReason
-	4,  // 5: novadesk.v1.Envelope.hello:type_name -> novadesk.v1.Hello
-	5,  // 6: novadesk.v1.Envelope.hello_ack:type_name -> novadesk.v1.HelloAck
-	6,  // 7: novadesk.v1.Envelope.register_request:type_name -> novadesk.v1.RegisterRequest
-	7,  // 8: novadesk.v1.Envelope.register_response:type_name -> novadesk.v1.RegisterResponse
-	8,  // 9: novadesk.v1.Envelope.heartbeat_request:type_name -> novadesk.v1.HeartbeatRequest
-	9,  // 10: novadesk.v1.Envelope.heartbeat_response:type_name -> novadesk.v1.HeartbeatResponse
-	10, // 11: novadesk.v1.Envelope.call_request:type_name -> novadesk.v1.CallRequest
-	11, // 12: novadesk.v1.Envelope.call_response:type_name -> novadesk.v1.CallResponse
-	12, // 13: novadesk.v1.Envelope.session_end:type_name -> novadesk.v1.SessionEnd
-	13, // 14: novadesk.v1.Envelope.error_notice:type_name -> novadesk.v1.ErrorNotice
-	14, // 15: novadesk.v1.Envelope.relay_grant:type_name -> novadesk.v1.RelayGrant
-	15, // 16: novadesk.v1.Envelope.relay_auth_request:type_name -> novadesk.v1.RelayAuthRequest
-	16, // 17: novadesk.v1.Envelope.relay_auth_response:type_name -> novadesk.v1.RelayAuthResponse
-	18, // [18:18] is the sub-list for method output_type
-	18, // [18:18] is the sub-list for method input_type
-	18, // [18:18] is the sub-list for extension type_name
-	18, // [18:18] is the sub-list for extension extendee
-	0,  // [0:18] is the sub-list for field type_name
+	3,  // 5: novadesk.v1.DirectCandidate.kind:type_name -> novadesk.v1.CandidateKind
+	18, // 6: novadesk.v1.CandidateOffer.candidates:type_name -> novadesk.v1.DirectCandidate
+	5,  // 7: novadesk.v1.Envelope.hello:type_name -> novadesk.v1.Hello
+	6,  // 8: novadesk.v1.Envelope.hello_ack:type_name -> novadesk.v1.HelloAck
+	7,  // 9: novadesk.v1.Envelope.register_request:type_name -> novadesk.v1.RegisterRequest
+	8,  // 10: novadesk.v1.Envelope.register_response:type_name -> novadesk.v1.RegisterResponse
+	9,  // 11: novadesk.v1.Envelope.heartbeat_request:type_name -> novadesk.v1.HeartbeatRequest
+	10, // 12: novadesk.v1.Envelope.heartbeat_response:type_name -> novadesk.v1.HeartbeatResponse
+	11, // 13: novadesk.v1.Envelope.call_request:type_name -> novadesk.v1.CallRequest
+	12, // 14: novadesk.v1.Envelope.call_response:type_name -> novadesk.v1.CallResponse
+	13, // 15: novadesk.v1.Envelope.session_end:type_name -> novadesk.v1.SessionEnd
+	14, // 16: novadesk.v1.Envelope.error_notice:type_name -> novadesk.v1.ErrorNotice
+	15, // 17: novadesk.v1.Envelope.relay_grant:type_name -> novadesk.v1.RelayGrant
+	16, // 18: novadesk.v1.Envelope.relay_auth_request:type_name -> novadesk.v1.RelayAuthRequest
+	17, // 19: novadesk.v1.Envelope.relay_auth_response:type_name -> novadesk.v1.RelayAuthResponse
+	19, // 20: novadesk.v1.Envelope.candidate_offer:type_name -> novadesk.v1.CandidateOffer
+	21, // [21:21] is the sub-list for method output_type
+	21, // [21:21] is the sub-list for method input_type
+	21, // [21:21] is the sub-list for extension type_name
+	21, // [21:21] is the sub-list for extension extendee
+	0,  // [0:21] is the sub-list for field type_name
 }
 
 func init() { file_novadesk_v1_signaling_proto_init() }
@@ -1560,7 +1794,7 @@ func file_novadesk_v1_signaling_proto_init() {
 	if File_novadesk_v1_signaling_proto != nil {
 		return
 	}
-	file_novadesk_v1_signaling_proto_msgTypes[14].OneofWrappers = []any{
+	file_novadesk_v1_signaling_proto_msgTypes[16].OneofWrappers = []any{
 		(*Envelope_Hello)(nil),
 		(*Envelope_HelloAck)(nil),
 		(*Envelope_RegisterRequest)(nil),
@@ -1574,14 +1808,15 @@ func file_novadesk_v1_signaling_proto_init() {
 		(*Envelope_RelayGrant)(nil),
 		(*Envelope_RelayAuthRequest)(nil),
 		(*Envelope_RelayAuthResponse)(nil),
+		(*Envelope_CandidateOffer)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_novadesk_v1_signaling_proto_rawDesc), len(file_novadesk_v1_signaling_proto_rawDesc)),
-			NumEnums:      3,
-			NumMessages:   15,
+			NumEnums:      4,
+			NumMessages:   17,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -41,3 +41,16 @@
 ```bash
 ./scripts/e2e/control-e2e.sh
 ```
+
+## 4. 直连协商与受限网络中继回退 E2E（[direct_e2e.rs](../../client/crates/transport/tests/direct_e2e.rs)）
+
+启动真实 Go `signal` 与 `relay`，验证：
+
+1. 信令 `CandidateOffer` 协商后建立直连 TCP + E2E 加密信道，绕过中继传输视频与输入包；
+2. 端口不可达与 TCP 黑洞超时场景自动回退中继，并保持原有只读/控制授权范围；
+3. 对端身份公钥不匹配时直接阻断会话，禁止静默回退中继；
+4. 直连与中继均失败时清理会话，验证 `signal /info` 与 `relay /info` 无残留活动会话。
+
+```bash
+./scripts/e2e/direct-e2e.sh
+```

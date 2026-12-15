@@ -376,6 +376,53 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 				},
 			}))
 
+		case *protocolv1.Envelope_CandidateOffer:
+			if deviceID == "" {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.CandidateOffer.SessionId, "unauthorized", "device must register first"))
+				continue
+			}
+			if dupErr := h.svc.CheckDuplicateMessage(ctx, deviceID, env.MessageId); dupErr != nil {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.CandidateOffer.SessionId, "duplicate_message", dupErr.Error()))
+				continue
+			}
+			offer := p.CandidateOffer
+			if offer.SenderDeviceId != deviceID {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, offer.SessionId, "unauthorized", "sender_device_id does not match connection"))
+				continue
+			}
+			rec, ok, sessErr := h.svc.GetSession(ctx, offer.SessionId)
+			if sessErr != nil {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, offer.SessionId, "internal_error", sessErr.Error()))
+				continue
+			}
+			if !ok {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, offer.SessionId, "session_not_found", "session does not exist"))
+				continue
+			}
+			if rec.Status != domain.StatusActive {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, offer.SessionId, "session_not_active", "candidate offer requires an active session"))
+				continue
+			}
+			if deviceID != rec.CallerID && deviceID != rec.CalleeID {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, offer.SessionId, "unauthorized", "device is not a participant in session"))
+				continue
+			}
+			peerID := rec.CallerID
+			if peerID == deviceID {
+				peerID = rec.CalleeID
+			}
+			forwarded := h.newEnvelope(&protocolv1.Envelope_CandidateOffer{
+				CandidateOffer: &protocolv1.CandidateOffer{
+					SessionId:       rec.SessionID,
+					SenderDeviceId:  offer.SenderDeviceId,
+					Candidates:      offer.Candidates,
+					DirectTimeoutMs: offer.DirectTimeoutMs,
+				},
+			})
+			if !h.sendToDevice(peerID, forwarded) {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, rec.SessionID, "device_offline", "peer connection unavailable"))
+			}
+
 		default:
 			_ = conn.sendEnvelope(h.errorNotice(env.MessageId, "", "unsupported_message", "unexpected message type for signal server"))
 		}
@@ -436,6 +483,8 @@ func (h *Hub) newEnvelope(payload isEnvelopePayload) *protocolv1.Envelope {
 	case *protocolv1.Envelope_ErrorNotice:
 		env.Payload = p
 	case *protocolv1.Envelope_RelayGrant:
+		env.Payload = p
+	case *protocolv1.Envelope_CandidateOffer:
 		env.Payload = p
 	}
 	return env

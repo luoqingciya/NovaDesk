@@ -2,7 +2,7 @@
 
 可自托管的跨平台远程桌面项目。客户端采用 Rust + Tauri 2，服务端采用 Go，二者与协议定义在同一个仓库维护。
 
-**当前处于 M3 桌面双向控制阶段**：已完成多屏与缩放坐标映射（`novadesk-domain`）、E2E 加密信道多路复用（视频/输入/控制）、桌面端宿主控制编排与防卡键释放（`novadesk-host`）、Windows `SendInput` 与 Linux X11/Wayland Portal 恢复令牌管理、UI 缩放与只读护栏，以及跨进程双向控制 E2E 测试。直连协商与回退将在 M4 推进。
+**当前处于 M4 直连与回退阶段**：已完成 Protocol v1 `CandidateOffer` 候选地址协商、Go 信令转发与权限守卫、局域网直连 TCP 竞速与统一 E2E 加密通道（`EncryptedSessionChannel`）、直连超时/受限网络自动回退中继（`SessionConnector`）、身份变化禁回退硬阻断、路径切换防卡键释放、Tauri/React 连接路径与回退原因展示，以及跨进程直连/回退 E2E 测试。Android 集成将在 M5 推进。
 
 ## 文档索引
 
@@ -13,6 +13,7 @@
 - [M1 信令与授权报告](docs/m1-signaling-report.md) — Ed25519 注册鉴权、WebSocket 撮合与跨进程 E2E 测试
 - [M2 中继只读会话报告](docs/m2-relay-report.md) — 签名中继凭证、E2E 加密通道与 720p 压测实测数据
 - [M3 桌面双向控制报告](docs/m3-desktop-control-report.md) — 多屏缩放、只读切换、防卡键与 Wayland Portal 恢复令牌
+- [M4 直连与回退报告](docs/m4-direct-fallback-report.md) — 候选地址协商、直连竞速、超时回退与路径状态展示
 - [ADR-0001 技术选型](docs/adr/0001-m0-tech-selection.md) — M0 技术选型与后续候选路径
 - [服务端 Docker Compose 部署](deploy/docker/README.md) — `signal` 与 `relay` 容器运行说明
 
@@ -40,10 +41,11 @@ cd client/app && pnpm install && pnpm typecheck && pnpm lint && pnpm test && pnp
 # 5. Rust 全工作区格式化、Clippy 与测试（需先完成第 4 步生成 dist/）
 cd client && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 
-# 6. 跨进程 Rust <-> Go 信令、强制中继与双向控制端到端测试
+# 6. 跨进程 Rust <-> Go 信令、强制中继、双向控制与直连/回退端到端测试
 ./scripts/e2e/signaling-e2e.sh
 ./scripts/e2e/relay-e2e.sh
 ./scripts/e2e/control-e2e.sh
+./scripts/e2e/direct-e2e.sh
 
 # 7. Docker Compose 容器构建与健康检查冒烟测试
 ./scripts/deploy/compose-smoke.sh

@@ -2,7 +2,8 @@ use novadesk_application::{
     ClientService, HostMediaPort, InputCommand, SessionEventSink, SignalingPort,
 };
 use novadesk_domain::{
-    CallDecision, DeviceCapabilities, DeviceId, EndReason, ScaleMode, SessionScope, SessionState,
+    CallDecision, ConnectionPath, ConnectionStatus, DeviceCapabilities, DeviceId, EndReason,
+    ScaleMode, SessionScope, SessionState,
 };
 use novadesk_transport::DeviceKeypair;
 use serde::Serialize;
@@ -16,6 +17,7 @@ pub struct ClientSnapshot {
     pub device_fingerprint: String,
     pub online: bool,
     pub scale_mode: ScaleMode,
+    pub connection: ConnectionStatus,
     pub capabilities: DeviceCapabilities,
     pub session: SessionState,
     pub activity_log: Vec<String>,
@@ -127,6 +129,7 @@ type AppClientService = ClientService<MockSignalingAdapter, MockHostMediaAdapter
 pub struct AppState {
     service: Mutex<AppClientService>,
     scale_mode: Mutex<ScaleMode>,
+    connection: Mutex<ConnectionStatus>,
     device_fingerprint: String,
     logs: LogSink,
 }
@@ -153,6 +156,7 @@ impl AppState {
         Self {
             service: Mutex::new(service),
             scale_mode: Mutex::new(ScaleMode::Fit),
+            connection: Mutex::new(ConnectionStatus::disconnected()),
             device_fingerprint,
             logs,
         }
@@ -160,15 +164,30 @@ impl AppState {
 
     fn snapshot_from(&self, svc: &AppClientService) -> ClientSnapshot {
         let scale_mode = self.scale_mode.lock().map(|g| *g).unwrap_or(ScaleMode::Fit);
+        let connection = self
+            .connection
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| ConnectionStatus::disconnected());
         ClientSnapshot {
             local_device_id: svc.local_id().to_string(),
             device_fingerprint: self.device_fingerprint.clone(),
             online: true,
             scale_mode,
+            connection,
             capabilities: svc.capabilities().clone(),
             session: svc.state().clone(),
             activity_log: self.logs.list(),
         }
+    }
+
+    fn set_connection(&self, status: ConnectionStatus) -> Result<(), String> {
+        let mut guard = self
+            .connection
+            .lock()
+            .map_err(|_| "connection lock poisoned".to_string())?;
+        *guard = status;
+        Ok(())
     }
 
     pub fn set_scale_mode_sync(&self, mode: ScaleMode) -> Result<ClientSnapshot, String> {
@@ -233,12 +252,18 @@ impl AppState {
         let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
         svc.accept_call(session_id, granted_scope)
             .map_err(|e| e.to_string())?;
+        self.set_connection(ConnectionStatus::direct(
+            "192.168.1.42:45123".to_string(),
+            Some(4),
+            Some("A1B2-C3D4".to_string()),
+        ))?;
         Ok(self.snapshot_from(&svc))
     }
 
     pub fn reject_call_sync(&self, session_id: &str) -> Result<ClientSnapshot, String> {
         let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
         svc.reject_call(session_id).map_err(|e| e.to_string())?;
+        self.set_connection(ConnectionStatus::disconnected())?;
         Ok(self.snapshot_from(&svc))
     }
 
@@ -251,12 +276,14 @@ impl AppState {
     pub fn end_session_sync(&self, reason: EndReason) -> Result<ClientSnapshot, String> {
         let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
         svc.end_session(reason).map_err(|e| e.to_string())?;
+        self.set_connection(ConnectionStatus::disconnected())?;
         Ok(self.snapshot_from(&svc))
     }
 
     pub fn reset_session_sync(&self) -> Result<ClientSnapshot, String> {
         let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
         svc.reset_to_idle().map_err(|e| e.to_string())?;
+        self.set_connection(ConnectionStatus::disconnected())?;
         Ok(self.snapshot_from(&svc))
     }
 
@@ -275,6 +302,11 @@ impl AppState {
         };
         svc.receive_call_response(&sid, decision, Some(granted_scope))
             .map_err(|e| e.to_string())?;
+        self.set_connection(ConnectionStatus::direct(
+            "192.168.1.42:45123".to_string(),
+            Some(4),
+            Some("A1B2-C3D4".to_string()),
+        ))?;
         Ok(self.snapshot_from(&svc))
     }
 
@@ -286,6 +318,56 @@ impl AppState {
         };
         svc.receive_call_response(&sid, CallDecision::Reject, None)
             .map_err(|e| e.to_string())?;
+        self.set_connection(ConnectionStatus::disconnected())?;
+        Ok(self.snapshot_from(&svc))
+    }
+
+    pub fn switch_connection_path_sync(
+        &self,
+        path: ConnectionPath,
+        fallback_reason: Option<String>,
+    ) -> Result<ClientSnapshot, String> {
+        let svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+        if !matches!(svc.state(), SessionState::Active { .. }) {
+            return Err("connection path switch requires an active session".to_string());
+        }
+        let next = match path {
+            ConnectionPath::Direct => ConnectionStatus::direct(
+                "192.168.1.42:45123".to_string(),
+                Some(4),
+                Some("A1B2-C3D4".to_string()),
+            ),
+            ConnectionPath::Relay => ConnectionStatus::relay(
+                "ws://127.0.0.1:18082/ws/relay/v1".to_string(),
+                Some(fallback_reason.unwrap_or_else(|| "direct_timeout".to_string())),
+                Some(28),
+                Some("A1B2-C3D4".to_string()),
+            ),
+            ConnectionPath::NegotiatingDirect => ConnectionStatus::negotiating_direct(),
+            ConnectionPath::FallbackToRelay => ConnectionStatus::fallback_to_relay(
+                fallback_reason.unwrap_or_else(|| "direct_timeout".to_string()),
+            ),
+            ConnectionPath::Disconnected => {
+                return Err("use end_session or simulate_transport_failure to disconnect".into())
+            }
+        };
+        self.set_connection(next)?;
+        self.logs.push(format!("Connection path -> {path:?}"));
+        Ok(self.snapshot_from(&svc))
+    }
+
+    pub fn simulate_transport_failure_sync(
+        &self,
+        reason: Option<String>,
+    ) -> Result<ClientSnapshot, String> {
+        let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+        svc.end_session(EndReason::Timeout)
+            .map_err(|e| e.to_string())?;
+        self.set_connection(ConnectionStatus::disconnected())?;
+        let detail = reason.unwrap_or_else(|| "direct_and_relay_failed".to_string());
+        self.logs.push(format!(
+            "Transport failure ({detail}) -> session cleaned up"
+        ));
         Ok(self.snapshot_from(&svc))
     }
 }
@@ -421,6 +503,29 @@ fn send_mock_input(
     Ok(snap)
 }
 
+#[tauri::command]
+fn switch_connection_path(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: ConnectionPath,
+    fallback_reason: Option<String>,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.switch_connection_path_sync(path, fallback_reason)?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn simulate_transport_failure(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    reason: Option<String>,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.simulate_transport_failure_sync(reason)?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -437,7 +542,9 @@ pub fn run() {
             simulate_remote_accept,
             simulate_remote_reject,
             set_scale_mode,
-            send_mock_input
+            send_mock_input,
+            switch_connection_path,
+            simulate_transport_failure
         ])
         .run(tauri::generate_context!())
         .expect("error while running NovaDesk Tauri application");
@@ -539,5 +646,56 @@ mod tests {
 
         state.revoke_control_sync().unwrap();
         assert!(state.send_mock_input_sync(120, 240).is_err());
+    }
+
+    #[test]
+    fn connection_path_switch_preserves_scope_and_failure_cleans_session() {
+        let state = AppState::new();
+        assert_eq!(
+            state.get_snapshot_sync().unwrap().connection.path,
+            ConnectionPath::Disconnected
+        );
+        assert!(state
+            .switch_connection_path_sync(ConnectionPath::Relay, None)
+            .is_err());
+
+        let snap = state
+            .simulate_incoming_call_sync("android-ctrl-02", SessionScope::Control)
+            .unwrap();
+        let sid = match snap.session {
+            SessionState::Incoming { session_id, .. } => session_id,
+            other => panic!("unexpected state: {other:?}"),
+        };
+        let snap = state.accept_call_sync(&sid, SessionScope::Control).unwrap();
+        assert_eq!(snap.connection.path, ConnectionPath::Direct);
+
+        let snap = state
+            .switch_connection_path_sync(ConnectionPath::Relay, Some("direct_timeout".into()))
+            .unwrap();
+        assert_eq!(snap.connection.path, ConnectionPath::Relay);
+        assert_eq!(
+            snap.connection.fallback_reason.as_deref(),
+            Some("direct_timeout")
+        );
+        assert!(matches!(
+            snap.session,
+            SessionState::Active {
+                granted_scope: SessionScope::Control,
+                input_enabled: true,
+                ..
+            }
+        ));
+
+        let snap = state
+            .simulate_transport_failure_sync(Some("direct_and_relay_failed".into()))
+            .unwrap();
+        assert_eq!(snap.connection.path, ConnectionPath::Disconnected);
+        assert!(matches!(
+            snap.session,
+            SessionState::Ended {
+                reason: EndReason::Timeout,
+                ..
+            }
+        ));
     }
 }

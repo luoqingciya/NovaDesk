@@ -247,3 +247,137 @@ func TestWebSocketSignalingFlows(t *testing.T) {
 		t.Fatalf("expected peer_offline on disconnect, got %+v", endOffline)
 	}
 }
+
+func TestCandidateOfferForwardingAndGuards(t *testing.T) {
+	store := memory.NewStore()
+	svc := application.NewSignalService(store, store, 30*time.Second)
+	hub := NewHub(svc, "0.1.0-m4", nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hub.StartSweeper(ctx, 20*time.Millisecond)
+
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	ctrl := registerClient(t, wsURL, "ctrl-01", "android", false, 10)
+	defer ctrl.Close()
+	host := registerClient(t, wsURL, "host-01", "linux", true, 20)
+	defer host.Close()
+	other := registerClient(t, wsURL, "other-01", "linux", true, 30)
+	defer other.Close()
+
+	// 1. CallRequest -> pending session rejects CandidateOffer with session_not_active
+	sendEnv(t, ctrl, &protocolv1.Envelope{
+		ProtocolVersion: protocol.ProtocolVersionV1,
+		MessageId:       "call-cand-1",
+		Payload: &protocolv1.Envelope_CallRequest{
+			CallRequest: &protocolv1.CallRequest{
+				SessionId:      "sess-cand",
+				CallerDeviceId: "ctrl-01",
+				CalleeDeviceId: "host-01",
+				RequestedScope: protocolv1.SessionScope_SESSION_SCOPE_CONTROL,
+				ExpiresAtMs:    time.Now().Add(10 * time.Second).UnixMilli(),
+			},
+		},
+	})
+	_ = recvEnv(t, host).GetCallRequest()
+
+	sendEnv(t, host, &protocolv1.Envelope{
+		ProtocolVersion: protocol.ProtocolVersionV1,
+		MessageId:       "cand-pending",
+		Payload: &protocolv1.Envelope_CandidateOffer{
+			CandidateOffer: &protocolv1.CandidateOffer{
+				SessionId:       "sess-cand",
+				SenderDeviceId:  "host-01",
+				DirectTimeoutMs: 2000,
+			},
+		},
+	})
+	if errNotice := recvEnv(t, host).GetErrorNotice(); errNotice == nil || errNotice.Code != "session_not_active" {
+		t.Fatalf("expected session_not_active on pending session, got %+v", errNotice)
+	}
+
+	// 2. Accept session -> active session forwards CandidateOffer both directions
+	sendEnv(t, host, &protocolv1.Envelope{
+		ProtocolVersion: protocol.ProtocolVersionV1,
+		MessageId:       "resp-cand-1",
+		Payload: &protocolv1.Envelope_CallResponse{
+			CallResponse: &protocolv1.CallResponse{
+				SessionId:    "sess-cand",
+				Decision:     protocolv1.CallDecision_CALL_DECISION_ACCEPT_CONTROL,
+				GrantedScope: protocolv1.SessionScope_SESSION_SCOPE_CONTROL,
+			},
+		},
+	})
+	_ = recvEnv(t, ctrl).GetCallResponse()
+
+	sendEnv(t, host, &protocolv1.Envelope{
+		ProtocolVersion: protocol.ProtocolVersionV1,
+		MessageId:       "cand-h2c",
+		Payload: &protocolv1.Envelope_CandidateOffer{
+			CandidateOffer: &protocolv1.CandidateOffer{
+				SessionId:      "sess-cand",
+				SenderDeviceId: "host-01",
+				Candidates: []*protocolv1.DirectCandidate{
+					{
+						Ip:        "127.0.0.1",
+						Port:      45001,
+						Transport: "tcp",
+						Kind:      protocolv1.CandidateKind_CANDIDATE_KIND_HOST,
+						Priority:  100,
+					},
+				},
+				DirectTimeoutMs: 1500,
+			},
+		},
+	})
+	fwdCtrl := recvEnv(t, ctrl).GetCandidateOffer()
+	if fwdCtrl == nil || len(fwdCtrl.Candidates) != 1 || fwdCtrl.Candidates[0].Port != 45001 {
+		t.Fatalf("expected forwarded host candidate offer on controller, got %+v", fwdCtrl)
+	}
+
+	sendEnv(t, ctrl, &protocolv1.Envelope{
+		ProtocolVersion: protocol.ProtocolVersionV1,
+		MessageId:       "cand-c2h",
+		Payload: &protocolv1.Envelope_CandidateOffer{
+			CandidateOffer: &protocolv1.CandidateOffer{
+				SessionId:      "sess-cand",
+				SenderDeviceId: "ctrl-01",
+			},
+		},
+	})
+	fwdHost := recvEnv(t, host).GetCandidateOffer()
+	if fwdHost == nil || fwdHost.SenderDeviceId != "ctrl-01" || len(fwdHost.Candidates) != 0 {
+		t.Fatalf("expected forwarded empty candidate offer on host, got %+v", fwdHost)
+	}
+
+	// 3. Spoofed sender_device_id or non-participant device rejected with unauthorized
+	sendEnv(t, other, &protocolv1.Envelope{
+		ProtocolVersion: protocol.ProtocolVersionV1,
+		MessageId:       "cand-spoof",
+		Payload: &protocolv1.Envelope_CandidateOffer{
+			CandidateOffer: &protocolv1.CandidateOffer{
+				SessionId:      "sess-cand",
+				SenderDeviceId: "host-01",
+			},
+		},
+	})
+	if errNotice := recvEnv(t, other).GetErrorNotice(); errNotice == nil || errNotice.Code != "unauthorized" {
+		t.Fatalf("expected unauthorized on spoofed sender, got %+v", errNotice)
+	}
+
+	sendEnv(t, other, &protocolv1.Envelope{
+		ProtocolVersion: protocol.ProtocolVersionV1,
+		MessageId:       "cand-nonpart",
+		Payload: &protocolv1.Envelope_CandidateOffer{
+			CandidateOffer: &protocolv1.CandidateOffer{
+				SessionId:      "sess-cand",
+				SenderDeviceId: "other-01",
+			},
+		},
+	})
+	if errNotice := recvEnv(t, other).GetErrorNotice(); errNotice == nil || errNotice.Code != "unauthorized" {
+		t.Fatalf("expected unauthorized on non-participant, got %+v", errNotice)
+	}
+}

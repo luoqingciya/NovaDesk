@@ -247,6 +247,10 @@ func (s *SignalService) GetLease(ctx context.Context, deviceID string) (domain.D
 	return s.leases.GetLease(ctx, deviceID)
 }
 
+func (s *SignalService) GetSession(ctx context.Context, sessionID string) (domain.SessionRecord, bool, error) {
+	return s.sessions.GetSession(ctx, sessionID)
+}
+
 func (s *SignalService) Stats(ctx context.Context) (activeLeases int, activeSessions int, err error) {
 	now := s.now()
 	if _, err = s.leases.DeleteExpiredLeases(ctx, now); err != nil {

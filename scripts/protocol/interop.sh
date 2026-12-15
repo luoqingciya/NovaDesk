@@ -24,6 +24,7 @@ SAMPLES=(
   "relay_grant_host"
   "relay_auth_request_host"
   "relay_auth_response_paired"
+  "candidate_offer_host"
 )
 
 for sample in "${SAMPLES[@]}"; do

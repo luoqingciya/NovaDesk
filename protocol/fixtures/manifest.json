@@ -13,7 +13,8 @@
     "valid/error_notice_offline.pb",
     "valid/relay_grant_host.pb",
     "valid/relay_auth_request_host.pb",
-    "valid/relay_auth_response_paired.pb"
+    "valid/relay_auth_response_paired.pb",
+    "valid/candidate_offer_host.pb"
   ],
   "invalid": [
     "invalid/unknown_version_v99.pb",
@@ -23,6 +24,7 @@
     "invalid/error_notice_empty_code.pb",
     "invalid/relay_auth_invalid_role.pb",
     "invalid/invalid_grant_escalation.pb",
+    "invalid/candidate_offer_invalid_port.pb",
     "invalid/truncated_wire.pb"
   ]
 }
