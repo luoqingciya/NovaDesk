@@ -85,7 +85,6 @@ impl FrameSource for WindowsScreenCapture {
 
 #[cfg(target_os = "windows")]
 fn try_capture_gdi() -> Option<RawFrame> {
-    use std::ptr::null_mut;
     use std::time::{SystemTime, UNIX_EPOCH};
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
@@ -100,19 +99,19 @@ fn try_capture_gdi() -> Option<RawFrame> {
         if width <= 0 || height <= 0 {
             return None;
         }
-        let screen_dc = GetDC(null_mut());
-        if screen_dc.is_null() {
+        let screen_dc = GetDC(0);
+        if screen_dc == 0 {
             return None;
         }
         let mem_dc = CreateCompatibleDC(screen_dc);
-        if mem_dc.is_null() {
-            ReleaseDC(null_mut(), screen_dc);
+        if mem_dc == 0 {
+            ReleaseDC(0, screen_dc);
             return None;
         }
         let bmp = CreateCompatibleBitmap(screen_dc, width, height);
-        if bmp.is_null() {
+        if bmp == 0 {
             DeleteDC(mem_dc);
-            ReleaseDC(null_mut(), screen_dc);
+            ReleaseDC(0, screen_dc);
             return None;
         }
         let old = SelectObject(mem_dc, bmp);
@@ -154,7 +153,7 @@ fn try_capture_gdi() -> Option<RawFrame> {
         SelectObject(mem_dc, old);
         DeleteObject(bmp);
         DeleteDC(mem_dc);
-        ReleaseDC(null_mut(), screen_dc);
+        ReleaseDC(0, screen_dc);
         out
     }
 }
