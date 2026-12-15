@@ -129,6 +129,7 @@ jobs:
   verify-android:
     needs: validate
     runs-on: ubuntu-latest
+    environment: android-signing
     steps:
       - uses: actions/checkout@v4
         with:
@@ -152,6 +153,12 @@ jobs:
         with:
           targets: aarch64-linux-android
       - name: Verify controller-only Android target and build APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          REQUIRE_RELEASE_SIGNING: "false"
         run: |
           python3 scripts/ci/check_android_manifest.py
           cd client

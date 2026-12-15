@@ -106,12 +106,17 @@ ALIGNED_APK="${TMP_DIR}/aligned.apk"
 "${ZIPALIGN}" -p -f 4 "${RAW_APK}" "${ALIGNED_APK}"
 
 KEYSTORE_PATH="${TMP_DIR}/signing.keystore"
+REQUIRE_RELEASE_SIGNING="${REQUIRE_RELEASE_SIGNING:-false}"
 if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" && -n "${ANDROID_KEYSTORE_PASSWORD:-}" && -n "${ANDROID_KEY_ALIAS:-}" && -n "${ANDROID_KEY_PASSWORD:-}" ]]; then
-  echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE_PATH}"
+  printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d ' \t\r\n' | base64 -d > "${KEYSTORE_PATH}"
   KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
   KEY_ALIAS="${ANDROID_KEY_ALIAS}"
   KEY_PASS="${ANDROID_KEY_PASSWORD}"
-  echo "Signing APK with configured release keystore..."
+  echo "Signing APK with configured release keystore (alias: ${KEY_ALIAS})..."
+elif [[ "${REQUIRE_RELEASE_SIGNING}" == "true" ]]; then
+  echo "ERROR: REQUIRE_RELEASE_SIGNING=true, but one or more signing secrets are missing:" >&2
+  echo "  ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD" >&2
+  exit 1
 else
   KS_PASS="novadesk-alpha-store"
   KEY_PASS="${KS_PASS}"

@@ -114,6 +114,7 @@ jobs:
   package-android:
     needs: verify-tag
     runs-on: ubuntu-latest
+    environment: android-signing
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -139,6 +140,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config
       - name: Build and sign Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          REQUIRE_RELEASE_SIGNING: "true"
         run: |
           export NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
           VERSION="${{ github.ref_name }}"
