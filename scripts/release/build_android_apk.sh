@@ -57,6 +57,9 @@ pnpm build
 if [[ ! -d "${GEN_ANDROID_DIR}" ]]; then
   pnpm dlx @tauri-apps/cli@^2 android init --ci --skip-targets-install
 fi
+if [[ -f "${TAURI_DIR}/icons/app-icon.png" ]]; then
+  pnpm dlx @tauri-apps/cli@^2 icon src-tauri/icons/app-icon.png
+fi
 
 GEN_MANIFEST="${GEN_ANDROID_DIR}/app/src/main/AndroidManifest.xml"
 if [[ ! -f "${GEN_MANIFEST}" ]]; then

@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import appIcon from "./assets/novadesk-icon.png";
 import { createClientBridge, type ClientBridge } from "./api/clientBridge";
 import { IncomingCallModal } from "./components/IncomingCallModal";
 import {
@@ -131,23 +132,13 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
       <aside className="uu-sidebar" aria-label={t.sidebarAria}>
         <div className="uu-brand">
           <div className="uu-brand-mark" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-              <rect
-                x="3"
-                y="4"
-                width="18"
-                height="13"
-                rx="2.5"
-                stroke="currentColor"
-                strokeWidth="2"
-              />
-              <path
-                d="M8 20h8M12 17v3"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-              />
-            </svg>
+            <img
+              src={appIcon}
+              alt=""
+              width={34}
+              height={34}
+              className="uu-brand-logo"
+            />
           </div>
           <div>
             <div className="uu-brand-title">NovaDesk</div>
