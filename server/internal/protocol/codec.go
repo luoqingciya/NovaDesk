@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 
 	"github.com/luoqingciya/NovaDesk/server/internal/domain"
@@ -151,6 +152,28 @@ func ValidateEnvelope(env *protocolv1.Envelope) error {
 			return fmt.Errorf("%w: relay_auth_request.role", ErrInvalidField)
 		}
 	case *protocolv1.Envelope_RelayAuthResponse:
+	case *protocolv1.Envelope_CandidateOffer:
+		offer := p.CandidateOffer
+		if strings.TrimSpace(offer.SessionId) == "" || strings.TrimSpace(offer.SenderDeviceId) == "" {
+			return fmt.Errorf("%w: candidate_offer session_id and sender_device_id must not be empty", ErrInvalidField)
+		}
+		if len(offer.Candidates) > 16 {
+			return fmt.Errorf("%w: candidate_offer.candidates max 16", ErrInvalidField)
+		}
+		for _, c := range offer.Candidates {
+			if net.ParseIP(c.Ip) == nil {
+				return fmt.Errorf("%w: candidate_offer.candidates.ip", ErrInvalidField)
+			}
+			if c.Port < 1 || c.Port > 65535 {
+				return fmt.Errorf("%w: candidate_offer.candidates.port", ErrInvalidField)
+			}
+			if c.Transport != "tcp" {
+				return fmt.Errorf("%w: candidate_offer.candidates.transport", ErrInvalidField)
+			}
+			if c.Kind != protocolv1.CandidateKind_CANDIDATE_KIND_HOST && c.Kind != protocolv1.CandidateKind_CANDIDATE_KIND_REFLEXIVE {
+				return fmt.Errorf("%w: candidate_offer.candidates.kind", ErrInvalidField)
+			}
+		}
 	default:
 		return ErrMissingPayload
 	}
@@ -351,6 +374,27 @@ func CanonicalValidSamples() map[string]*protocolv1.Envelope {
 					Accepted: true,
 					Paired:   true,
 					Detail:   "paired",
+				},
+			},
+		},
+		"candidate_offer_host": {
+			ProtocolVersion: ProtocolVersionV1,
+			MessageId:       "msg-cand-1",
+			TimestampMs:     1765800073000,
+			Payload: &protocolv1.Envelope_CandidateOffer{
+				CandidateOffer: &protocolv1.CandidateOffer{
+					SessionId:      "sess-m4-001",
+					SenderDeviceId: "linux-host-01",
+					Candidates: []*protocolv1.DirectCandidate{
+						{
+							Ip:        "192.168.1.42",
+							Port:      45123,
+							Transport: "tcp",
+							Kind:      protocolv1.CandidateKind_CANDIDATE_KIND_HOST,
+							Priority:  100,
+						},
+					},
+					DirectTimeoutMs: 2000,
 				},
 			},
 		},

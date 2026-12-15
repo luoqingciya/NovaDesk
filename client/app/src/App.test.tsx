@@ -64,4 +64,40 @@ describe("NovaDesk M0 UI", () => {
     expect(await screen.findByText("Role: host")).toBeInTheDocument();
     expect(screen.getByText("Scope: view_only")).toBeInTheDocument();
   });
+
+  it("switches direct to relay fallback while preserving scope and cleans up on failure", async () => {
+    const user = userEvent.setup();
+    render(<App bridge={createMockBridge(true)} />);
+
+    expect(await screen.findByText("Path: disconnected")).toBeInTheDocument();
+
+    // Start View-Only call and accept as view_only -> direct path starts, input stays blocked
+    await user.click(screen.getByRole("button", { name: "Request View-Only" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Simulate Peer Accept (View)" }),
+    );
+    expect(await screen.findByText("Path: direct")).toBeInTheDocument();
+    expect(screen.getByText("Scope: view_only")).toBeInTheDocument();
+    expect(screen.getByText("Input: Blocked")).toBeInTheDocument();
+
+    // Relay fallback preserves View-Only and input remains blocked
+    await user.click(screen.getByRole("button", { name: "Simulate Relay Fallback" }));
+    expect(await screen.findByText("Path: relay")).toBeInTheDocument();
+    expect(
+      screen.getByText("Fallback Reason: direct_timeout"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Scope: view_only")).toBeInTheDocument();
+    expect(screen.getByText("Input: Blocked")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send Test Pointer Input" })).toBeDisabled();
+
+    // Switch back to direct then simulate transport failure -> ends session and resets path
+    await user.click(screen.getByRole("button", { name: "Use Direct (LAN)" }));
+    expect(await screen.findByText("Path: direct")).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "Simulate Transport Failure" }),
+    );
+    expect(await screen.findByText("Path: disconnected")).toBeInTheDocument();
+    expect(screen.getByText(/ended \(timeout\)/)).toBeInTheDocument();
+  });
 });

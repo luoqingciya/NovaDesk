@@ -119,6 +119,27 @@ message RelayAuthResponse {
   string detail = 4;
 }
 
+enum CandidateKind {
+  CANDIDATE_KIND_UNSPECIFIED = 0;
+  CANDIDATE_KIND_HOST = 1;
+  CANDIDATE_KIND_REFLEXIVE = 2;
+}
+
+message DirectCandidate {
+  string ip = 1;
+  uint32 port = 2;
+  string transport = 3;
+  CandidateKind kind = 4;
+  uint32 priority = 5;
+}
+
+message CandidateOffer {
+  string session_id = 1;
+  string sender_device_id = 2;
+  repeated DirectCandidate candidates = 3;
+  uint32 direct_timeout_ms = 4;
+}
+
 message Envelope {
   uint32 protocol_version = 1;
   string message_id = 2;
@@ -138,5 +159,6 @@ message Envelope {
     RelayGrant relay_grant = 20;
     RelayAuthRequest relay_auth_request = 21;
     RelayAuthResponse relay_auth_response = 22;
+    CandidateOffer candidate_offer = 23;
   }
 }

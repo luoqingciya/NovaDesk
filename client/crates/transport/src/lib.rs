@@ -1,3 +1,5 @@
+pub mod connector;
+pub mod direct;
 pub mod e2e_channel;
 pub mod identity;
 pub mod relay_client;
@@ -6,9 +8,11 @@ pub mod signaling;
 use novadesk_protocol::ProtocolError;
 use thiserror::Error;
 
+pub use connector::{ConnectPolicy, EstablishedSession, SessionConnector};
+pub use direct::{connect_direct_candidates, discover_local_lan_ip, DirectListener};
 pub use e2e_channel::{
-    ControlPacket, E2EPacket, EncryptedRelayChannel, InputPacket, PeerEndpoint, PeerIdentityStore,
-    SessionCipherState,
+    ControlPacket, E2EPacket, EncryptedRelayChannel, EncryptedSessionChannel, InputPacket,
+    PeerEndpoint, PeerIdentityStore, SessionCipherState,
 };
 pub use identity::DeviceKeypair;
 pub use relay_client::RelayClient;
@@ -40,6 +44,13 @@ pub enum TransportError {
     Timeout,
     #[error("signaling connection closed")]
     Closed,
+    #[error("direct connection failed: {0}")]
+    DirectFailed(String),
+    #[error("both direct ({direct_reason}) and relay ({relay_reason}) failed")]
+    ConnectionFailed {
+        direct_reason: String,
+        relay_reason: String,
+    },
 }
 
 #[cfg(test)]
@@ -171,5 +182,153 @@ mod tests {
             let decoded = E2EPacket::decode_payload(&encoded).unwrap();
             assert_eq!(decoded, pkt);
         }
+    }
+
+    #[tokio::test]
+    async fn direct_listener_races_candidates_and_establishes_e2e_channel() {
+        use novadesk_domain::ConnectionPath;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let listener = DirectListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let live_port = listener.local_addr().port();
+
+        let candidates = vec![
+            pb::DirectCandidate {
+                ip: "127.0.0.1".to_string(),
+                port: u32::from(closed_port),
+                transport: "tcp".to_string(),
+                kind: pb::CandidateKind::Host as i32,
+                priority: 200,
+            },
+            pb::DirectCandidate {
+                ip: "127.0.0.1".to_string(),
+                port: u32::from(live_port),
+                transport: "tcp".to_string(),
+                kind: pb::CandidateKind::Host as i32,
+                priority: 100,
+            },
+        ];
+
+        let host_kp = DeviceKeypair::from_seed([11u8; 32]);
+        let ctrl_kp = DeviceKeypair::from_seed([22u8; 32]);
+        let host_id = DeviceId::new("linux-host-01").unwrap();
+        let ctrl_id = DeviceId::new("win-ctrl-01").unwrap();
+
+        let host_pk = host_kp.public_key_bytes();
+        let ctrl_pk = ctrl_kp.public_key_bytes();
+
+        let host_task = tokio::spawn({
+            let host_kp = host_kp.clone();
+            let ctrl_id = ctrl_id.clone();
+            async move {
+                let (tcp, addr) = listener
+                    .accept_with_timeout(Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                let mut store = PeerIdentityStore::new();
+                let mut ch = EncryptedSessionChannel::establish_over_tcp(
+                    tcp,
+                    addr.to_string(),
+                    "sess-direct-unit",
+                    SessionRole::Host,
+                    &host_kp,
+                    PeerEndpoint {
+                        id: &ctrl_id,
+                        ed25519_pub: &ctrl_pk,
+                    },
+                    &mut store,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+                assert_eq!(ch.path(), ConnectionPath::Direct);
+                let pkt = ch.recv_packet(Duration::from_secs(2)).await.unwrap();
+                ch.send_packet(&E2EPacket::Video(vec![9, 8, 7]))
+                    .await
+                    .unwrap();
+                (ch.short_auth_code().to_string(), pkt)
+            }
+        });
+
+        let (tcp, addr) = connect_direct_candidates(&candidates, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(addr.port(), live_port);
+        let mut ctrl_store = PeerIdentityStore::new();
+        let mut ctrl_ch = EncryptedSessionChannel::establish_over_tcp(
+            tcp,
+            addr.to_string(),
+            "sess-direct-unit",
+            SessionRole::Controller,
+            &ctrl_kp,
+            PeerEndpoint {
+                id: &host_id,
+                ed25519_pub: &host_pk,
+            },
+            &mut ctrl_store,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctrl_ch.path(), ConnectionPath::Direct);
+        ctrl_ch
+            .send_packet(&E2EPacket::Input(InputPacket {
+                seq: 1,
+                event: novadesk_domain::RemoteInputEvent::ReleaseAll,
+            }))
+            .await
+            .unwrap();
+        let reply = ctrl_ch.recv_packet(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(reply, E2EPacket::Video(vec![9, 8, 7]));
+        let (host_sas, recv_input) = host_task.await.unwrap();
+        assert_eq!(ctrl_ch.short_auth_code(), host_sas);
+        assert!(matches!(
+            recv_input,
+            E2EPacket::Input(InputPacket { seq: 1, .. })
+        ));
+
+        // Pre-pinned mismatched host key must reject TCP channel handshake before any traffic
+        let listener2 = DirectListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let live_port2 = listener2.local_addr().port();
+        let wrong_host_kp = DeviceKeypair::from_seed([33u8; 32]);
+        let (tcp2, addr2) = connect_direct_candidates(
+            &[pb::DirectCandidate {
+                ip: "127.0.0.1".to_string(),
+                port: u32::from(live_port2),
+                transport: "tcp".to_string(),
+                kind: pb::CandidateKind::Host as i32,
+                priority: 100,
+            }],
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let err = EncryptedSessionChannel::establish_over_tcp(
+            tcp2,
+            addr2.to_string(),
+            "sess-direct-mismatch",
+            SessionRole::Controller,
+            &ctrl_kp,
+            PeerEndpoint {
+                id: &host_id,
+                ed25519_pub: &wrong_host_kp.public_key_bytes(),
+            },
+            &mut ctrl_store,
+            Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(err, TransportError::PeerIdentityMismatch { .. }));
     }
 }

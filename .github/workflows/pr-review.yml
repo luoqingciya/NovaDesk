@@ -83,6 +83,7 @@ jobs:
           ./scripts/e2e/signaling-e2e.sh
           ./scripts/e2e/relay-e2e.sh
           ./scripts/e2e/control-e2e.sh
+          ./scripts/e2e/direct-e2e.sh
 
   test-linux:
     needs: plan

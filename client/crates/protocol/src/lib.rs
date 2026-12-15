@@ -227,6 +227,49 @@ pub fn validate_envelope(env: &pb::Envelope) -> Result<(), ProtocolError> {
             }
         }
         pb::envelope::Payload::RelayAuthResponse(_) => {}
+        pb::envelope::Payload::CandidateOffer(offer) => {
+            if offer.session_id.trim().is_empty() || offer.sender_device_id.trim().is_empty() {
+                return Err(ProtocolError::InvalidField {
+                    field: "candidate_offer",
+                    reason: "session_id and sender_device_id must not be empty",
+                });
+            }
+            if offer.candidates.len() > 16 {
+                return Err(ProtocolError::InvalidField {
+                    field: "candidate_offer.candidates",
+                    reason: "too many candidates (max 16)",
+                });
+            }
+            for c in &offer.candidates {
+                if c.ip.parse::<std::net::IpAddr>().is_err() {
+                    return Err(ProtocolError::InvalidField {
+                        field: "candidate_offer.candidates.ip",
+                        reason: "must be a valid IP address",
+                    });
+                }
+                if !(1..=65535).contains(&c.port) {
+                    return Err(ProtocolError::InvalidField {
+                        field: "candidate_offer.candidates.port",
+                        reason: "must be in 1..=65535",
+                    });
+                }
+                if c.transport != "tcp" {
+                    return Err(ProtocolError::InvalidField {
+                        field: "candidate_offer.candidates.transport",
+                        reason: "must be tcp",
+                    });
+                }
+                if !matches!(
+                    pb::CandidateKind::try_from(c.kind),
+                    Ok(pb::CandidateKind::Host | pb::CandidateKind::Reflexive)
+                ) {
+                    return Err(ProtocolError::InvalidField {
+                        field: "candidate_offer.candidates.kind",
+                        reason: "must be host or reflexive",
+                    });
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -506,6 +549,26 @@ pub fn canonical_valid_samples() -> Vec<(&'static str, pb::Envelope)> {
                 )),
             },
         ),
+        (
+            "candidate_offer_host",
+            pb::Envelope {
+                protocol_version: PROTOCOL_VERSION_V1,
+                message_id: "msg-cand-1".to_string(),
+                timestamp_ms: 1_765_800_073_000,
+                payload: Some(pb::envelope::Payload::CandidateOffer(pb::CandidateOffer {
+                    session_id: "sess-m4-001".to_string(),
+                    sender_device_id: "linux-host-01".to_string(),
+                    candidates: vec![pb::DirectCandidate {
+                        ip: "192.168.1.42".to_string(),
+                        port: 45123,
+                        transport: "tcp".to_string(),
+                        kind: pb::CandidateKind::Host as i32,
+                        priority: 100,
+                    }],
+                    direct_timeout_ms: 2000,
+                })),
+            },
+        ),
     ]
 }
 
@@ -604,6 +667,24 @@ pub fn canonical_invalid_samples() -> Vec<(&'static str, Vec<u8>)> {
         )),
     });
 
+    let candidate_offer_invalid_port = encode_envelope(&pb::Envelope {
+        protocol_version: PROTOCOL_VERSION_V1,
+        message_id: "msg-bad-cand".to_string(),
+        timestamp_ms: 1_765_800_073_000,
+        payload: Some(pb::envelope::Payload::CandidateOffer(pb::CandidateOffer {
+            session_id: "sess-m4-001".to_string(),
+            sender_device_id: "linux-host-01".to_string(),
+            candidates: vec![pb::DirectCandidate {
+                ip: "192.168.1.42".to_string(),
+                port: 0,
+                transport: "tcp".to_string(),
+                kind: pb::CandidateKind::Host as i32,
+                priority: 100,
+            }],
+            direct_timeout_ms: 2000,
+        })),
+    });
+
     let truncated_wire = vec![0x08, 0x01, 0x12, 0x10, 0x6d, 0x73, 0x67];
 
     vec![
@@ -614,6 +695,7 @@ pub fn canonical_invalid_samples() -> Vec<(&'static str, Vec<u8>)> {
         ("error_notice_empty_code", error_notice_empty_code),
         ("relay_auth_invalid_role", relay_auth_invalid_role),
         ("invalid_grant_escalation", invalid_grant_escalation),
+        ("candidate_offer_invalid_port", candidate_offer_invalid_port),
         ("truncated_wire", truncated_wire),
     ]
 }

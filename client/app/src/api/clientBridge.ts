@@ -1,6 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { ClientSnapshot, EndReason, ScaleMode, SessionScope } from "../types/session";
+import type {
+  ClientSnapshot,
+  ConnectionPath,
+  EndReason,
+  ScaleMode,
+  SessionScope,
+} from "../types/session";
 
 export interface ClientBridge {
   getSnapshot(): Promise<ClientSnapshot>;
@@ -15,6 +21,11 @@ export interface ClientBridge {
   simulateRemoteReject(): Promise<ClientSnapshot>;
   setScaleMode(mode: ScaleMode): Promise<ClientSnapshot>;
   sendMockInput(x: number, y: number): Promise<ClientSnapshot>;
+  switchConnectionPath(
+    path: ConnectionPath,
+    fallbackReason?: string,
+  ): Promise<ClientSnapshot>;
+  simulateTransportFailure(reason?: string): Promise<ClientSnapshot>;
   subscribe(onChange: (snapshot: ClientSnapshot) => void): Promise<UnlistenFn>;
 }
 
@@ -29,6 +40,13 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
     device_fingerprint: "0102-0304-0506-0708",
     online: true,
     scale_mode: "fit",
+    connection: {
+      path: "disconnected",
+      endpoint: null,
+      fallback_reason: null,
+      rtt_ms: null,
+      short_auth_code: null,
+    },
     capabilities: {
       can_control: true,
       can_host: initialCanHost,
@@ -114,6 +132,13 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
         granted_scope: grantedScope,
         input_enabled: grantedScope === "control",
       };
+      state.connection = {
+        path: "direct",
+        endpoint: "192.168.1.42:45123",
+        fallback_reason: null,
+        rtt_ms: 4,
+        short_auth_code: "A1B2-C3D4",
+      };
       return emit(`Accepted ${sessionId} as ${grantedScope}`);
     },
     async rejectCall(sessionId) {
@@ -125,6 +150,13 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
         session_id: sessionId,
         peer_id: state.session.peer_id,
         reason: "revoked",
+      };
+      state.connection = {
+        path: "disconnected",
+        endpoint: null,
+        fallback_reason: null,
+        rtt_ms: null,
+        short_auth_code: null,
       };
       return emit(`Rejected ${sessionId}`);
     },
@@ -154,10 +186,24 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
         peer_id: state.session.peer_id,
         reason,
       };
+      state.connection = {
+        path: "disconnected",
+        endpoint: null,
+        fallback_reason: null,
+        rtt_ms: null,
+        short_auth_code: null,
+      };
       return emit(`Ended ${sid} (${reason})`);
     },
     async resetSession() {
       state.session = { kind: "idle" };
+      state.connection = {
+        path: "disconnected",
+        endpoint: null,
+        fallback_reason: null,
+        rtt_ms: null,
+        short_auth_code: null,
+      };
       return emit("Reset session to idle");
     },
     async simulateRemoteAccept(grantedScope) {
@@ -175,6 +221,13 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
         granted_scope: grantedScope,
         input_enabled: grantedScope === "control",
       };
+      state.connection = {
+        path: "direct",
+        endpoint: "192.168.1.42:45123",
+        fallback_reason: null,
+        rtt_ms: 4,
+        short_auth_code: "A1B2-C3D4",
+      };
       return emit(`Peer accepted ${state.session.session_id} (${grantedScope})`);
     },
     async simulateRemoteReject() {
@@ -188,6 +241,13 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
         peer_id: state.session.peer_id,
         reason: "revoked",
       };
+      state.connection = {
+        path: "disconnected",
+        endpoint: null,
+        fallback_reason: null,
+        rtt_ms: null,
+        short_auth_code: null,
+      };
       return emit(`Peer rejected ${sid}`);
     },
     async setScaleMode(mode) {
@@ -199,6 +259,63 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
         throw new Error("remote input blocked in read-only mode");
       }
       return emit(`Input pointer move (${x}, ${y})`);
+    },
+    async switchConnectionPath(path, fallbackReason) {
+      if (state.session.kind !== "active") {
+        throw new Error("connection path switch requires an active session");
+      }
+      if (path === "direct") {
+        state.connection = {
+          path: "direct",
+          endpoint: "192.168.1.42:45123",
+          fallback_reason: null,
+          rtt_ms: 4,
+          short_auth_code: "A1B2-C3D4",
+        };
+      } else if (path === "relay") {
+        state.connection = {
+          path: "relay",
+          endpoint: "ws://127.0.0.1:18082/ws/relay/v1",
+          fallback_reason: fallbackReason ?? "direct_timeout",
+          rtt_ms: 28,
+          short_auth_code: "A1B2-C3D4",
+        };
+      } else if (path === "disconnected") {
+        throw new Error("use endSession or simulateTransportFailure to disconnect");
+      } else {
+        state.connection = {
+          path,
+          endpoint: null,
+          fallback_reason: fallbackReason ?? "direct_timeout",
+          rtt_ms: null,
+          short_auth_code: null,
+        };
+      }
+      return emit(`Connection path -> ${path}`);
+    },
+    async simulateTransportFailure(reason = "direct_and_relay_failed") {
+      if (
+        state.session.kind !== "calling" &&
+        state.session.kind !== "incoming" &&
+        state.session.kind !== "active"
+      ) {
+        throw new Error("no active or pending session");
+      }
+      const sid = state.session.session_id;
+      state.session = {
+        kind: "ended",
+        session_id: sid,
+        peer_id: state.session.peer_id,
+        reason: "timeout",
+      };
+      state.connection = {
+        path: "disconnected",
+        endpoint: null,
+        fallback_reason: null,
+        rtt_ms: null,
+        short_auth_code: null,
+      };
+      return emit(`Transport failure (${reason}) -> session ${sid} cleaned up`);
     },
     async subscribe(onChange) {
       listeners.add(onChange);
@@ -232,6 +349,15 @@ export function createClientBridge(): ClientBridge {
     simulateRemoteReject: () => invoke<ClientSnapshot>("simulate_remote_reject"),
     setScaleMode: (mode) => invoke<ClientSnapshot>("set_scale_mode", { mode }),
     sendMockInput: (x, y) => invoke<ClientSnapshot>("send_mock_input", { x, y }),
+    switchConnectionPath: (path, fallbackReason) =>
+      invoke<ClientSnapshot>("switch_connection_path", {
+        path,
+        fallbackReason: fallbackReason ?? null,
+      }),
+    simulateTransportFailure: (reason) =>
+      invoke<ClientSnapshot>("simulate_transport_failure", {
+        reason: reason ?? null,
+      }),
     subscribe: (onChange) =>
       listen<ClientSnapshot>("session-state-changed", (event) => {
         onChange(event.payload);

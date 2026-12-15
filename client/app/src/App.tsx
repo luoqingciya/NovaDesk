@@ -91,6 +91,7 @@ export function App({ bridge: providedBridge }: AppProps) {
           <span className="badge">
             {snapshot.online ? "Status: Online" : "Status: Offline"}
           </span>
+          <span className="badge">Path: {snapshot.connection.path}</span>
           <span className="badge">
             {capabilities.can_control ? "Controller: Enabled" : "Controller: Disabled"}
           </span>
@@ -196,6 +197,55 @@ export function App({ bridge: providedBridge }: AppProps) {
                   Input: {session.input_enabled ? "Authorized" : "Blocked"}
                 </span>
                 <span className="badge">Scale: {snapshot.scale_mode}</span>
+                {snapshot.connection.endpoint && (
+                  <span className="badge">
+                    Endpoint: {snapshot.connection.endpoint}
+                  </span>
+                )}
+                {snapshot.connection.short_auth_code && (
+                  <span className="badge">
+                    SAS: {snapshot.connection.short_auth_code}
+                  </span>
+                )}
+                {snapshot.connection.rtt_ms !== null && (
+                  <span className="badge">RTT: {snapshot.connection.rtt_ms}ms</span>
+                )}
+              </div>
+              {snapshot.connection.fallback_reason && (
+                <div className="error-banner" role="status">
+                  Fallback Reason: {snapshot.connection.fallback_reason}
+                </div>
+              )}
+              <div className="actions" aria-label="Connection path">
+                <button
+                  type="button"
+                  className={snapshot.connection.path === "direct" ? "primary" : undefined}
+                  onClick={() => void runAction(() => bridge.switchConnectionPath("direct"))}
+                >
+                  Use Direct (LAN)
+                </button>
+                <button
+                  type="button"
+                  className={snapshot.connection.path === "relay" ? "primary" : undefined}
+                  onClick={() =>
+                    void runAction(() =>
+                      bridge.switchConnectionPath("relay", "direct_timeout"),
+                    )
+                  }
+                >
+                  Simulate Relay Fallback
+                </button>
+                <button
+                  type="button"
+                  className="danger"
+                  onClick={() =>
+                    void runAction(() =>
+                      bridge.simulateTransportFailure("direct_and_relay_failed"),
+                    )
+                  }
+                >
+                  Simulate Transport Failure
+                </button>
               </div>
               <div className="actions" aria-label="Scale mode">
                 <button
