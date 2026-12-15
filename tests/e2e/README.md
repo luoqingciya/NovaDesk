@@ -29,3 +29,15 @@
 ```bash
 ./scripts/e2e/relay-e2e.sh
 ```
+
+## 3. 桌面双向控制与撤权防卡键 E2E（[control_e2e.rs](../../client/crates/host/tests/control_e2e.rs)）
+
+启动真实 Go `signal` 与 `relay`，验证：
+
+1. 控制会话下多屏负坐标偏移与 HiDPI 坐标缩放注入、按住键鼠期间切换只读立即全部释放且阻断后续输入；
+2. 只读会话从建立起即完全拒绝远程输入；
+3. 按住键鼠期间主控端异常断线，被控端立即释放全部按下键鼠、停止采集并清空缓存队列。
+
+```bash
+./scripts/e2e/control-e2e.sh
+```

@@ -75,7 +75,7 @@ jobs:
           cd client
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media -p novadesk-platform-linux -p novadesk-transport
+          cargo test -p novadesk-domain -p novadesk-application -p novadesk-host -p novadesk-protocol -p novadesk-media -p novadesk-platform-linux -p novadesk-transport
 
   rust-fmt:
     needs: plan

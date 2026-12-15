@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { ClientSnapshot, EndReason, SessionScope } from "../types/session";
+import type { ClientSnapshot, EndReason, ScaleMode, SessionScope } from "../types/session";
 
 export interface ClientBridge {
   getSnapshot(): Promise<ClientSnapshot>;
@@ -13,6 +13,8 @@ export interface ClientBridge {
   resetSession(): Promise<ClientSnapshot>;
   simulateRemoteAccept(grantedScope: SessionScope): Promise<ClientSnapshot>;
   simulateRemoteReject(): Promise<ClientSnapshot>;
+  setScaleMode(mode: ScaleMode): Promise<ClientSnapshot>;
+  sendMockInput(x: number, y: number): Promise<ClientSnapshot>;
   subscribe(onChange: (snapshot: ClientSnapshot) => void): Promise<UnlistenFn>;
 }
 
@@ -26,6 +28,7 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
     local_device_id: initialCanHost ? "linux-desk-01" : "android-ctrl-01",
     device_fingerprint: "0102-0304-0506-0708",
     online: true,
+    scale_mode: "fit",
     capabilities: {
       can_control: true,
       can_host: initialCanHost,
@@ -187,6 +190,16 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
       };
       return emit(`Peer rejected ${sid}`);
     },
+    async setScaleMode(mode) {
+      state.scale_mode = mode;
+      return emit(`Scale mode -> ${mode}`);
+    },
+    async sendMockInput(x, y) {
+      if (state.session.kind !== "active" || !state.session.input_enabled) {
+        throw new Error("remote input blocked in read-only mode");
+      }
+      return emit(`Input pointer move (${x}, ${y})`);
+    },
     async subscribe(onChange) {
       listeners.add(onChange);
       return () => {
@@ -217,6 +230,8 @@ export function createClientBridge(): ClientBridge {
     simulateRemoteAccept: (grantedScope) =>
       invoke<ClientSnapshot>("simulate_remote_accept", { grantedScope }),
     simulateRemoteReject: () => invoke<ClientSnapshot>("simulate_remote_reject"),
+    setScaleMode: (mode) => invoke<ClientSnapshot>("set_scale_mode", { mode }),
+    sendMockInput: (x, y) => invoke<ClientSnapshot>("send_mock_input", { x, y }),
     subscribe: (onChange) =>
       listen<ClientSnapshot>("session-state-changed", (event) => {
         onChange(event.payload);

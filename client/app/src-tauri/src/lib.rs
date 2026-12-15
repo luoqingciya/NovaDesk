@@ -2,7 +2,7 @@ use novadesk_application::{
     ClientService, HostMediaPort, InputCommand, SessionEventSink, SignalingPort,
 };
 use novadesk_domain::{
-    CallDecision, DeviceCapabilities, DeviceId, EndReason, SessionScope, SessionState,
+    CallDecision, DeviceCapabilities, DeviceId, EndReason, ScaleMode, SessionScope, SessionState,
 };
 use novadesk_transport::DeviceKeypair;
 use serde::Serialize;
@@ -15,6 +15,7 @@ pub struct ClientSnapshot {
     pub local_device_id: String,
     pub device_fingerprint: String,
     pub online: bool,
+    pub scale_mode: ScaleMode,
     pub capabilities: DeviceCapabilities,
     pub session: SessionState,
     pub activity_log: Vec<String>,
@@ -125,6 +126,7 @@ type AppClientService = ClientService<MockSignalingAdapter, MockHostMediaAdapter
 
 pub struct AppState {
     service: Mutex<AppClientService>,
+    scale_mode: Mutex<ScaleMode>,
     device_fingerprint: String,
     logs: LogSink,
 }
@@ -150,20 +152,40 @@ impl AppState {
         );
         Self {
             service: Mutex::new(service),
+            scale_mode: Mutex::new(ScaleMode::Fit),
             device_fingerprint,
             logs,
         }
     }
 
     fn snapshot_from(&self, svc: &AppClientService) -> ClientSnapshot {
+        let scale_mode = self.scale_mode.lock().map(|g| *g).unwrap_or(ScaleMode::Fit);
         ClientSnapshot {
             local_device_id: svc.local_id().to_string(),
             device_fingerprint: self.device_fingerprint.clone(),
             online: true,
+            scale_mode,
             capabilities: svc.capabilities().clone(),
             session: svc.state().clone(),
             activity_log: self.logs.list(),
         }
+    }
+
+    pub fn set_scale_mode_sync(&self, mode: ScaleMode) -> Result<ClientSnapshot, String> {
+        {
+            let mut guard = self.scale_mode.lock().map_err(|_| "scale lock poisoned")?;
+            *guard = mode;
+        }
+        self.logs.push(format!("Scale mode -> {mode:?}"));
+        self.get_snapshot_sync()
+    }
+
+    pub fn send_mock_input_sync(&self, x: i32, y: i32) -> Result<ClientSnapshot, String> {
+        let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+        svc.handle_remote_input(InputCommand::PointerMove { x, y })
+            .map_err(|e| e.to_string())?;
+        self.logs.push(format!("Injected pointer move ({x}, {y})"));
+        Ok(self.snapshot_from(&svc))
     }
 
     pub fn get_snapshot_sync(&self) -> Result<ClientSnapshot, String> {
@@ -376,6 +398,29 @@ fn simulate_remote_reject(
     Ok(snap)
 }
 
+#[tauri::command]
+fn set_scale_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: ScaleMode,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.set_scale_mode_sync(mode)?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn send_mock_input(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    x: i32,
+    y: i32,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.send_mock_input_sync(x, y)?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -390,7 +435,9 @@ pub fn run() {
             end_session,
             reset_session,
             simulate_remote_accept,
-            simulate_remote_reject
+            simulate_remote_reject,
+            set_scale_mode,
+            send_mock_input
         ])
         .run(tauri::generate_context!())
         .expect("error while running NovaDesk Tauri application");
@@ -472,5 +519,25 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn scale_mode_and_read_only_input_guard() {
+        let state = AppState::new();
+        let snap = state.set_scale_mode_sync(ScaleMode::Actual).unwrap();
+        assert_eq!(snap.scale_mode, ScaleMode::Actual);
+
+        let snap = state
+            .simulate_incoming_call_sync("android-ctrl-02", SessionScope::Control)
+            .unwrap();
+        let sid = match snap.session {
+            SessionState::Incoming { session_id, .. } => session_id,
+            other => panic!("unexpected state: {other:?}"),
+        };
+        state.accept_call_sync(&sid, SessionScope::Control).unwrap();
+        state.send_mock_input_sync(120, 240).unwrap();
+
+        state.revoke_control_sync().unwrap();
+        assert!(state.send_mock_input_sync(120, 240).is_err());
     }
 }

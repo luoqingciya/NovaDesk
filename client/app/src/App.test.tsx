@@ -20,10 +20,18 @@ describe("NovaDesk M0 UI", () => {
       screen.getByRole("button", { name: "Simulate Peer Accept (Control)" }),
     );
     expect(await screen.findByText("Scope: control")).toBeInTheDocument();
+    expect(screen.getByText("Scale: fit")).toBeInTheDocument();
+
+    const testInputBtn = screen.getByRole("button", { name: "Send Test Pointer Input" });
+    expect(testInputBtn).toBeEnabled();
+    await user.click(testInputBtn);
+    await user.click(screen.getByRole("button", { name: "Scale: 100% Actual" }));
+    expect(await screen.findByText("Scale: actual")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Revoke Control" }));
     expect(await screen.findByText("Scope: view_only")).toBeInTheDocument();
     expect(screen.getByText("Input: Blocked")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send Test Pointer Input" })).toBeDisabled();
 
     await user.click(screen.getByRole("button", { name: "End Session" }));
     expect(await screen.findByText(/Fresh approval required/)).toBeInTheDocument();
