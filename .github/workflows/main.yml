@@ -99,7 +99,7 @@ jobs:
           targets: aarch64-linux-android
       - run: |
           cd client
-          cargo check -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media --target aarch64-linux-android
+          cargo check -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media -p novadesk-transport --target aarch64-linux-android
 
   merged-smoke:
     needs:

@@ -1,8 +1,14 @@
+use ed25519_dalek::{Signer, SigningKey};
 use novadesk_domain::{CallDecision, DeviceCapabilities, EndReason, PlatformKind, SessionScope};
 use prost::Message;
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION_V1: u32 = 1;
+pub const REGISTER_TRANSCRIPT_PREFIX: &str = "novadesk-register-v1:";
+
+pub fn register_transcript(device_id: &str, nonce: &str) -> Vec<u8> {
+    format!("{REGISTER_TRANSCRIPT_PREFIX}{device_id}:{nonce}").into_bytes()
+}
 
 pub mod pb {
     include!(concat!(env!("OUT_DIR"), "/novadesk.v1.rs"));
@@ -67,10 +73,16 @@ pub fn validate_envelope(env: &pb::Envelope) -> Result<(), ProtocolError> {
                     reason: "must not be empty",
                 });
             }
-            if req.public_key.is_empty() {
+            if req.public_key.len() != 32 {
                 return Err(ProtocolError::InvalidField {
                     field: "register_request.public_key",
-                    reason: "must not be empty",
+                    reason: "must be a 32-byte Ed25519 public key",
+                });
+            }
+            if !req.proof_signature.is_empty() && req.proof_signature.len() != 64 {
+                return Err(ProtocolError::InvalidField {
+                    field: "register_request.proof_signature",
+                    reason: "must be a 64-byte Ed25519 signature",
                 });
             }
             if req.capabilities.is_none() {
@@ -172,6 +184,14 @@ pub fn validate_envelope(env: &pb::Envelope) -> Result<(), ProtocolError> {
                 });
             }
         }
+        pb::envelope::Payload::ErrorNotice(err) => {
+            if err.code.trim().is_empty() {
+                return Err(ProtocolError::InvalidField {
+                    field: "error_notice.code",
+                    reason: "must not be empty",
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -248,6 +268,14 @@ pub fn from_pb_capabilities(
 }
 
 pub fn canonical_valid_samples() -> Vec<(&'static str, pb::Envelope)> {
+    let sample_seed: [u8; 32] = std::array::from_fn(|i| (i + 1) as u8);
+    let signing_key = SigningKey::from_bytes(&sample_seed);
+    let sample_pubkey = signing_key.verifying_key().to_bytes().to_vec();
+    let sample_sig = signing_key
+        .sign(&register_transcript("linux-host-01", "nonce-abc"))
+        .to_bytes()
+        .to_vec();
+
     vec![
         (
             "hello_v1",
@@ -272,6 +300,7 @@ pub fn canonical_valid_samples() -> Vec<(&'static str, pb::Envelope)> {
                     selected_protocol_version: 1,
                     accepted: true,
                     server_version: "0.1.0-m0".to_string(),
+                    challenge_nonce: "nonce-abc".to_string(),
                 })),
             },
         ),
@@ -284,13 +313,14 @@ pub fn canonical_valid_samples() -> Vec<(&'static str, pb::Envelope)> {
                 payload: Some(pb::envelope::Payload::RegisterRequest(
                     pb::RegisterRequest {
                         device_id: "linux-host-01".to_string(),
-                        public_key: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                        public_key: sample_pubkey.clone(),
                         capabilities: Some(pb::DeviceCapabilities {
                             can_control: true,
                             can_host: true,
                             platform: "linux".to_string(),
                         }),
                         nonce: "nonce-abc".to_string(),
+                        proof_signature: sample_sig,
                     },
                 )),
             },
@@ -349,6 +379,7 @@ pub fn canonical_valid_samples() -> Vec<(&'static str, pb::Envelope)> {
                     callee_device_id: "linux-host-01".to_string(),
                     requested_scope: pb::SessionScope::Control as i32,
                     expires_at_ms: 1_765_800_040_000,
+                    caller_public_key: sample_pubkey,
                 })),
             },
         ),
@@ -376,6 +407,20 @@ pub fn canonical_valid_samples() -> Vec<(&'static str, pb::Envelope)> {
                     session_id: "sess-m0-001".to_string(),
                     reason: pb::EndReason::Revoked as i32,
                     detail: "user revoked session".to_string(),
+                })),
+            },
+        ),
+        (
+            "error_notice_offline",
+            pb::Envelope {
+                protocol_version: PROTOCOL_VERSION_V1,
+                message_id: "msg-err-1".to_string(),
+                timestamp_ms: 1_765_800_060_000,
+                payload: Some(pb::envelope::Payload::ErrorNotice(pb::ErrorNotice {
+                    ref_message_id: "msg-call-2".to_string(),
+                    session_id: "sess-m1-002".to_string(),
+                    code: "device_offline".to_string(),
+                    detail: "target device is offline".to_string(),
                 })),
             },
         ),
@@ -408,6 +453,25 @@ pub fn canonical_invalid_samples() -> Vec<(&'static str, Vec<u8>)> {
         payload: Some(pb::envelope::Payload::RegisterRequest(
             pb::RegisterRequest {
                 device_id: String::new(),
+                public_key: vec![1u8; 32],
+                capabilities: Some(pb::DeviceCapabilities {
+                    can_control: true,
+                    can_host: true,
+                    platform: "linux".to_string(),
+                }),
+                nonce: "n1".to_string(),
+                proof_signature: Vec::new(),
+            },
+        )),
+    });
+
+    let register_bad_pubkey_len = encode_envelope(&pb::Envelope {
+        protocol_version: PROTOCOL_VERSION_V1,
+        message_id: "msg-bad-pk".to_string(),
+        timestamp_ms: 1_765_800_000_000,
+        payload: Some(pb::envelope::Payload::RegisterRequest(
+            pb::RegisterRequest {
+                device_id: "linux-host-01".to_string(),
                 public_key: vec![1, 2, 3],
                 capabilities: Some(pb::DeviceCapabilities {
                     can_control: true,
@@ -415,8 +479,21 @@ pub fn canonical_invalid_samples() -> Vec<(&'static str, Vec<u8>)> {
                     platform: "linux".to_string(),
                 }),
                 nonce: "n1".to_string(),
+                proof_signature: Vec::new(),
             },
         )),
+    });
+
+    let error_notice_empty_code = encode_envelope(&pb::Envelope {
+        protocol_version: PROTOCOL_VERSION_V1,
+        message_id: "msg-bad-err".to_string(),
+        timestamp_ms: 1_765_800_000_000,
+        payload: Some(pb::envelope::Payload::ErrorNotice(pb::ErrorNotice {
+            ref_message_id: "msg-1".to_string(),
+            session_id: "sess-1".to_string(),
+            code: String::new(),
+            detail: "missing error code".to_string(),
+        })),
     });
 
     let invalid_grant_escalation = encode_envelope(&pb::Envelope {
@@ -437,6 +514,8 @@ pub fn canonical_invalid_samples() -> Vec<(&'static str, Vec<u8>)> {
         ("unknown_version_v99", unknown_version),
         ("missing_payload", missing_payload),
         ("empty_device_id", empty_device_id),
+        ("register_bad_pubkey_len", register_bad_pubkey_len),
+        ("error_notice_empty_code", error_notice_empty_code),
         ("invalid_grant_escalation", invalid_grant_escalation),
         ("truncated_wire", truncated_wire),
     ]

@@ -79,9 +79,7 @@ jobs:
         with:
           go-version: "1.24"
           cache-dependency-path: server/go.sum
-      - run: |
-          cd client
-          cargo test -p novadesk-domain -p novadesk-application
+      - run: ./scripts/e2e/signaling-e2e.sh
 
   test-linux:
     needs: plan
@@ -135,7 +133,7 @@ jobs:
       - shell: bash
         run: |
           cd client
-          cargo test -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media -p novadesk-app
+          cargo test -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media -p novadesk-transport -p novadesk-app
 
   test-android:
     needs: plan
@@ -148,7 +146,7 @@ jobs:
           targets: aarch64-linux-android
       - run: |
           cd client
-          cargo check -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media --target aarch64-linux-android
+          cargo check -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media -p novadesk-transport --target aarch64-linux-android
 
   package-linux:
     needs: plan

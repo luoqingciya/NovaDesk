@@ -1,10 +1,13 @@
 package domain
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"regexp"
 	"time"
 )
+
+const RegisterTranscriptPrefix = "novadesk-register-v1:"
 
 var (
 	ErrInvalidDeviceID     = errors.New("invalid device id")
@@ -16,6 +19,11 @@ var (
 	ErrSessionExpired      = errors.New("session expired")
 	ErrScopeEscalation     = errors.New("cannot escalate granted scope beyond requested scope")
 	ErrInvalidDecision     = errors.New("invalid call decision")
+	ErrInvalidSignature    = errors.New("invalid registration proof signature")
+	ErrDeviceKeyMismatch   = errors.New("device id bound to a different public key")
+	ErrDuplicateMessage    = errors.New("duplicate message id")
+	ErrDuplicateSession    = errors.New("duplicate session id")
+	ErrUnauthorized        = errors.New("actor is not authorized for this session")
 	ErrVoucherNotFound     = errors.New("relay voucher not found")
 	ErrVoucherExpired      = errors.New("relay voucher expired")
 	ErrVoucherUsed         = errors.New("relay voucher already redeemed")
@@ -73,6 +81,20 @@ type DeviceLease struct {
 func ValidateDeviceID(id string) error {
 	if !deviceIDPattern.MatchString(id) {
 		return ErrInvalidDeviceID
+	}
+	return nil
+}
+
+func RegisterTranscript(deviceID, nonce string) []byte {
+	return []byte(RegisterTranscriptPrefix + deviceID + ":" + nonce)
+}
+
+func VerifyRegisterProof(pubKey, sig []byte, deviceID, nonce string) error {
+	if len(pubKey) != ed25519.PublicKeySize || len(sig) != ed25519.SignatureSize || nonce == "" {
+		return ErrInvalidSignature
+	}
+	if !ed25519.Verify(ed25519.PublicKey(pubKey), RegisterTranscript(deviceID, nonce), sig) {
+		return ErrInvalidSignature
 	}
 	return nil
 }

@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/luoqingciya/NovaDesk/server/internal/adapters/config"
 	"github.com/luoqingciya/NovaDesk/server/internal/adapters/httpserver"
 	"github.com/luoqingciya/NovaDesk/server/internal/adapters/memory"
+	"github.com/luoqingciya/NovaDesk/server/internal/adapters/wsserver"
 	"github.com/luoqingciya/NovaDesk/server/internal/application"
 )
 
@@ -29,15 +32,20 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	store := memory.NewStore()
 	svc := application.NewSignalService(store, store, cfg.LeaseTTL)
+	hub := wsserver.NewHub(svc, cfg.Version, logger)
 
-	err := httpserver.RunWithSignals(
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	hub.StartSweeper(ctx, cfg.CallSweepInterval)
+
+	srv := httpserver.New(
 		"signal",
 		cfg.ListenAddr,
 		cfg.Version,
-		cfg.ShutdownTimeout,
 		logger,
-		func(ctx context.Context) map[string]any {
-			leases, sessions, statsErr := svc.Stats(ctx)
+		func(reqCtx context.Context) map[string]any {
+			leases, sessions, statsErr := svc.Stats(reqCtx)
 			if statsErr != nil {
 				return map[string]any{"stats_error": statsErr.Error()}
 			}
@@ -47,7 +55,9 @@ func main() {
 			}
 		},
 	)
-	if err != nil {
+	srv.Handle("/ws/v1", hub)
+
+	if err := srv.Run(ctx, cfg.ShutdownTimeout); err != nil {
 		logger.Error("signal server exited with error", "error", err)
 		os.Exit(1)
 	}

@@ -1,0 +1,510 @@
+package wsserver
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/luoqingciya/NovaDesk/server/internal/application"
+	"github.com/luoqingciya/NovaDesk/server/internal/domain"
+	"github.com/luoqingciya/NovaDesk/server/internal/protocol"
+	protocolv1 "github.com/luoqingciya/NovaDesk/server/internal/protocol/v1"
+)
+
+const (
+	writeTimeout   = 5 * time.Second
+	maxMessageSize = 64 * 1024
+)
+
+type clientConn struct {
+	ws      *websocket.Conn
+	writeMu sync.Mutex
+}
+
+func (c *clientConn) sendEnvelope(env *protocolv1.Envelope) error {
+	raw, err := protocol.EncodeEnvelope(env)
+	if err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_ = c.ws.SetWriteDeadline(time.Now().Add(writeTimeout))
+	return c.ws.WriteMessage(websocket.BinaryMessage, raw)
+}
+
+type Hub struct {
+	svc     *application.SignalService
+	version string
+	logger  *slog.Logger
+	msgSeq  atomic.Uint64
+
+	mu    sync.RWMutex
+	conns map[string]*clientConn
+
+	upgrader websocket.Upgrader
+}
+
+func NewHub(svc *application.SignalService, version string, logger *slog.Logger) *Hub {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Hub{
+		svc:     svc,
+		version: version,
+		logger:  logger,
+		conns:   make(map[string]*clientConn),
+		upgrader: websocket.Upgrader{
+			ReadBufferSize:  4096,
+			WriteBufferSize: 4096,
+			CheckOrigin:     func(_ *http.Request) bool { return true },
+		},
+	}
+}
+
+func (h *Hub) StartSweeper(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 500 * time.Millisecond
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				expired, err := h.svc.ExpirePendingSessions(ctx)
+				if err != nil {
+					h.logger.Error("failed sweeping expired sessions", "error", err)
+					continue
+				}
+				for _, rec := range expired {
+					endEnv := h.newEnvelope(&protocolv1.Envelope_SessionEnd{
+						SessionEnd: &protocolv1.SessionEnd{
+							SessionId: rec.SessionID,
+							Reason:    protocolv1.EndReason_END_REASON_TIMEOUT,
+							Detail:    "call request expired",
+						},
+					})
+					h.sendToDevice(rec.CallerID, endEnv)
+					h.sendToDevice(rec.CalleeID, endEnv)
+				}
+			}
+		}
+	}()
+}
+
+func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ws, err := h.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	ws.SetReadLimit(maxMessageSize)
+	conn := &clientConn{ws: ws}
+	h.handleConnection(r.Context(), conn)
+}
+
+func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
+	var (
+		helloDone bool
+		nonce     string
+		deviceID  string
+	)
+
+	defer func() {
+		_ = conn.ws.Close()
+		if deviceID == "" {
+			return
+		}
+		removed := h.removeConnIfMatch(deviceID, conn)
+		if !removed {
+			return
+		}
+		ended, err := h.svc.Unregister(context.Background(), deviceID)
+		if err != nil {
+			h.logger.Warn("unregister on disconnect failed", "device_id", deviceID, "error", err)
+			return
+		}
+		for _, rec := range ended {
+			peerID := rec.CallerID
+			if peerID == deviceID {
+				peerID = rec.CalleeID
+			}
+			endEnv := h.newEnvelope(&protocolv1.Envelope_SessionEnd{
+				SessionEnd: &protocolv1.SessionEnd{
+					SessionId: rec.SessionID,
+					Reason:    protocolv1.EndReason_END_REASON_PEER_OFFLINE,
+					Detail:    "peer disconnected",
+				},
+			})
+			h.sendToDevice(peerID, endEnv)
+		}
+	}()
+
+	for {
+		msgType, raw, err := conn.ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		if msgType != websocket.BinaryMessage {
+			_ = conn.sendEnvelope(h.errorNotice("", "", "unsupported_frame", "binary protobuf frame required"))
+			continue
+		}
+		env, err := protocol.DecodeAndValidateEnvelope(raw)
+		if err != nil {
+			code := "protocol_error"
+			if errors.Is(err, protocol.ErrUnsupportedVersion) {
+				code = "unsupported_version"
+			}
+			_ = conn.sendEnvelope(h.errorNotice("", "", code, err.Error()))
+			continue
+		}
+
+		switch p := env.Payload.(type) {
+		case *protocolv1.Envelope_Hello:
+			accepted := p.Hello.MinProtocolVersion <= protocol.ProtocolVersionV1 &&
+				p.Hello.MaxProtocolVersion >= protocol.ProtocolVersionV1
+			if accepted {
+				nonce = randomNonce()
+				helloDone = true
+			}
+			selected := protocol.ProtocolVersionV1
+			if !accepted {
+				selected = 0
+			}
+			_ = conn.sendEnvelope(h.newEnvelope(&protocolv1.Envelope_HelloAck{
+				HelloAck: &protocolv1.HelloAck{
+					SelectedProtocolVersion: selected,
+					Accepted:                accepted,
+					ServerVersion:           h.version,
+					ChallengeNonce:          nonce,
+				},
+			}))
+
+		case *protocolv1.Envelope_RegisterRequest:
+			if !helloDone {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, "", "handshake_required", "send hello before register"))
+				continue
+			}
+			req := p.RegisterRequest
+			if req.Nonce != nonce {
+				_ = conn.sendEnvelope(h.registerFail("invalid_nonce"))
+				continue
+			}
+			caps, capErr := protocol.CapabilitiesFromPB(req.Capabilities)
+			if capErr != nil {
+				_ = conn.sendEnvelope(h.registerFail("invalid_capabilities"))
+				continue
+			}
+			lease, regErr := h.svc.RegisterWithProof(ctx, req.DeviceId, req.PublicKey, req.ProofSignature, req.Nonce, caps)
+			if regErr != nil {
+				_ = conn.sendEnvelope(h.registerFail(mapDomainErrorCode(regErr)))
+				continue
+			}
+			deviceID = lease.DeviceID
+			h.setConn(deviceID, conn)
+			_ = conn.sendEnvelope(h.newEnvelope(&protocolv1.Envelope_RegisterResponse{
+				RegisterResponse: &protocolv1.RegisterResponse{
+					Accepted:        true,
+					LeaseTtlSeconds: uint32(h.svc.LeaseTTL().Seconds()),
+				},
+			}))
+
+		case *protocolv1.Envelope_HeartbeatRequest:
+			if deviceID == "" || p.HeartbeatRequest.DeviceId != deviceID {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, "", "unauthorized", "device must register first"))
+				continue
+			}
+			if dupErr := h.svc.CheckDuplicateMessage(ctx, deviceID, env.MessageId); dupErr != nil {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, "", "duplicate_message", dupErr.Error()))
+				continue
+			}
+			if _, hbErr := h.svc.Heartbeat(ctx, deviceID); hbErr != nil {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, "", mapDomainErrorCode(hbErr), hbErr.Error()))
+				continue
+			}
+			_ = conn.sendEnvelope(h.newEnvelope(&protocolv1.Envelope_HeartbeatResponse{
+				HeartbeatResponse: &protocolv1.HeartbeatResponse{
+					LeaseTtlSeconds: uint32(h.svc.LeaseTTL().Seconds()),
+					ServerTimeMs:    h.svc.Now().UnixMilli(),
+				},
+			}))
+
+		case *protocolv1.Envelope_CallRequest:
+			if deviceID == "" {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.CallRequest.SessionId, "unauthorized", "device must register first"))
+				continue
+			}
+			if dupErr := h.svc.CheckDuplicateMessage(ctx, deviceID, env.MessageId); dupErr != nil {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.CallRequest.SessionId, "duplicate_message", dupErr.Error()))
+				continue
+			}
+			call := p.CallRequest
+			if call.CallerDeviceId != deviceID {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, call.SessionId, "unauthorized", "caller_device_id does not match connection"))
+				continue
+			}
+			callerLease, ok, leaseErr := h.svc.GetLease(ctx, deviceID)
+			if leaseErr != nil || !ok {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, call.SessionId, "device_offline", "caller lease missing"))
+				continue
+			}
+			scope, scopeErr := scopeFromPB(call.RequestedScope)
+			if scopeErr != nil {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, call.SessionId, "invalid_scope", scopeErr.Error()))
+				continue
+			}
+			ttl := 30 * time.Second
+			if call.ExpiresAtMs > 0 {
+				delta := time.Until(time.UnixMilli(call.ExpiresAtMs))
+				if delta <= 0 {
+					_ = conn.sendEnvelope(h.errorNotice(env.MessageId, call.SessionId, "session_expired", "call expires_at_ms already elapsed"))
+					continue
+				}
+				ttl = delta
+			}
+			rec, callErr := h.svc.ForwardCall(ctx, call.SessionId, call.CallerDeviceId, call.CalleeDeviceId, scope, ttl)
+			if callErr != nil {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, call.SessionId, mapDomainErrorCode(callErr), callErr.Error()))
+				continue
+			}
+			forwarded := h.newEnvelope(&protocolv1.Envelope_CallRequest{
+				CallRequest: &protocolv1.CallRequest{
+					SessionId:       rec.SessionID,
+					CallerDeviceId:  rec.CallerID,
+					CalleeDeviceId:  rec.CalleeID,
+					RequestedScope:  call.RequestedScope,
+					ExpiresAtMs:     rec.ExpiresAt.UnixMilli(),
+					CallerPublicKey: append([]byte(nil), callerLease.PublicKey...),
+				},
+			})
+			if !h.sendToDevice(rec.CalleeID, forwarded) {
+				_, _ = h.svc.EndSession(ctx, rec.SessionID, "")
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, rec.SessionID, "device_offline", "callee connection unavailable"))
+			}
+
+		case *protocolv1.Envelope_CallResponse:
+			if deviceID == "" {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.CallResponse.SessionId, "unauthorized", "device must register first"))
+				continue
+			}
+			if dupErr := h.svc.CheckDuplicateMessage(ctx, deviceID, env.MessageId); dupErr != nil {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.CallResponse.SessionId, "duplicate_message", dupErr.Error()))
+				continue
+			}
+			resp := p.CallResponse
+			decision, granted, decErr := decisionFromPB(resp.Decision, resp.GrantedScope)
+			if decErr != nil {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, resp.SessionId, "invalid_decision", decErr.Error()))
+				continue
+			}
+			rec, respErr := h.svc.RespondCall(ctx, resp.SessionId, deviceID, decision, granted)
+			if respErr != nil {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, resp.SessionId, mapDomainErrorCode(respErr), respErr.Error()))
+				continue
+			}
+			forwarded := h.newEnvelope(&protocolv1.Envelope_CallResponse{
+				CallResponse: &protocolv1.CallResponse{
+					SessionId:    rec.SessionID,
+					Decision:     resp.Decision,
+					GrantedScope: resp.GrantedScope,
+					Reason:       resp.Reason,
+				},
+			})
+			if !h.sendToDevice(rec.CallerID, forwarded) {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, rec.SessionID, "device_offline", "caller disconnected"))
+			}
+
+		case *protocolv1.Envelope_SessionEnd:
+			if deviceID == "" {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.SessionEnd.SessionId, "unauthorized", "device must register first"))
+				continue
+			}
+			if dupErr := h.svc.CheckDuplicateMessage(ctx, deviceID, env.MessageId); dupErr != nil {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.SessionEnd.SessionId, "duplicate_message", dupErr.Error()))
+				continue
+			}
+			end := p.SessionEnd
+			rec, endErr := h.svc.EndSession(ctx, end.SessionId, deviceID)
+			if endErr != nil {
+				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, end.SessionId, mapDomainErrorCode(endErr), endErr.Error()))
+				continue
+			}
+			peerID := rec.CallerID
+			if peerID == deviceID {
+				peerID = rec.CalleeID
+			}
+			h.sendToDevice(peerID, h.newEnvelope(&protocolv1.Envelope_SessionEnd{
+				SessionEnd: &protocolv1.SessionEnd{
+					SessionId: rec.SessionID,
+					Reason:    end.Reason,
+					Detail:    end.Detail,
+				},
+			}))
+
+		default:
+			_ = conn.sendEnvelope(h.errorNotice(env.MessageId, "", "unsupported_message", "unexpected message type for signal server"))
+		}
+	}
+}
+
+func (h *Hub) setConn(deviceID string, conn *clientConn) {
+	h.mu.Lock()
+	prev := h.conns[deviceID]
+	h.conns[deviceID] = conn
+	h.mu.Unlock()
+	if prev != nil && prev != conn {
+		_ = prev.ws.Close()
+	}
+}
+
+func (h *Hub) removeConnIfMatch(deviceID string, conn *clientConn) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cur, ok := h.conns[deviceID]
+	if ok && cur == conn {
+		delete(h.conns, deviceID)
+		return true
+	}
+	return false
+}
+
+func (h *Hub) sendToDevice(deviceID string, env *protocolv1.Envelope) bool {
+	h.mu.RLock()
+	conn, ok := h.conns[deviceID]
+	h.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	return conn.sendEnvelope(env) == nil
+}
+
+func (h *Hub) newEnvelope(payload isEnvelopePayload) *protocolv1.Envelope {
+	seq := h.msgSeq.Add(1)
+	env := &protocolv1.Envelope{
+		ProtocolVersion: protocol.ProtocolVersionV1,
+		MessageId:       fmt.Sprintf("srv-%d", seq),
+		TimestampMs:     time.Now().UnixMilli(),
+	}
+	switch p := payload.(type) {
+	case *protocolv1.Envelope_HelloAck:
+		env.Payload = p
+	case *protocolv1.Envelope_RegisterResponse:
+		env.Payload = p
+	case *protocolv1.Envelope_HeartbeatResponse:
+		env.Payload = p
+	case *protocolv1.Envelope_CallRequest:
+		env.Payload = p
+	case *protocolv1.Envelope_CallResponse:
+		env.Payload = p
+	case *protocolv1.Envelope_SessionEnd:
+		env.Payload = p
+	case *protocolv1.Envelope_ErrorNotice:
+		env.Payload = p
+	}
+	return env
+}
+
+type isEnvelopePayload interface{}
+
+func (h *Hub) registerFail(code string) *protocolv1.Envelope {
+	return h.newEnvelope(&protocolv1.Envelope_RegisterResponse{
+		RegisterResponse: &protocolv1.RegisterResponse{
+			Accepted:  false,
+			ErrorCode: code,
+		},
+	})
+}
+
+func (h *Hub) errorNotice(refMsgID, sessionID, code, detail string) *protocolv1.Envelope {
+	return h.newEnvelope(&protocolv1.Envelope_ErrorNotice{
+		ErrorNotice: &protocolv1.ErrorNotice{
+			RefMessageId: refMsgID,
+			SessionId:    sessionID,
+			Code:         code,
+			Detail:       detail,
+		},
+	})
+}
+
+func randomNonce() string {
+	buf := make([]byte, 16)
+	_, _ = rand.Read(buf)
+	return hex.EncodeToString(buf)
+}
+
+func scopeFromPB(s protocolv1.SessionScope) (domain.SessionScope, error) {
+	switch s {
+	case protocolv1.SessionScope_SESSION_SCOPE_VIEW_ONLY:
+		return domain.ScopeViewOnly, nil
+	case protocolv1.SessionScope_SESSION_SCOPE_CONTROL:
+		return domain.ScopeControl, nil
+	default:
+		return domain.ScopeUnspecified, errors.New("unspecified scope")
+	}
+}
+
+func decisionFromPB(d protocolv1.CallDecision, g protocolv1.SessionScope) (domain.CallDecision, domain.SessionScope, error) {
+	var dec domain.CallDecision
+	switch d {
+	case protocolv1.CallDecision_CALL_DECISION_ACCEPT_VIEW_ONLY:
+		dec = domain.DecisionAcceptViewOnly
+	case protocolv1.CallDecision_CALL_DECISION_ACCEPT_CONTROL:
+		dec = domain.DecisionAcceptControl
+	case protocolv1.CallDecision_CALL_DECISION_REJECT:
+		dec = domain.DecisionReject
+	default:
+		return domain.DecisionUnspecified, domain.ScopeUnspecified, errors.New("unspecified decision")
+	}
+	var granted domain.SessionScope
+	switch g {
+	case protocolv1.SessionScope_SESSION_SCOPE_VIEW_ONLY:
+		granted = domain.ScopeViewOnly
+	case protocolv1.SessionScope_SESSION_SCOPE_CONTROL:
+		granted = domain.ScopeControl
+	case protocolv1.SessionScope_SESSION_SCOPE_UNSPECIFIED:
+		granted = domain.ScopeUnspecified
+	}
+	return dec, granted, nil
+}
+
+func mapDomainErrorCode(err error) string {
+	switch {
+	case errors.Is(err, domain.ErrInvalidDeviceID):
+		return "invalid_device_id"
+	case errors.Is(err, domain.ErrInvalidSessionID):
+		return "invalid_session_id"
+	case errors.Is(err, domain.ErrDeviceOffline):
+		return "device_offline"
+	case errors.Is(err, domain.ErrHostingNotSupported):
+		return "hosting_not_supported"
+	case errors.Is(err, domain.ErrSelfCallNotAllowed):
+		return "self_call_not_allowed"
+	case errors.Is(err, domain.ErrSessionNotFound):
+		return "session_not_found"
+	case errors.Is(err, domain.ErrSessionExpired):
+		return "session_expired"
+	case errors.Is(err, domain.ErrScopeEscalation):
+		return "scope_escalation_forbidden"
+	case errors.Is(err, domain.ErrInvalidSignature):
+		return "invalid_signature"
+	case errors.Is(err, domain.ErrDeviceKeyMismatch):
+		return "device_id_key_mismatch"
+	case errors.Is(err, domain.ErrDuplicateMessage):
+		return "duplicate_message"
+	case errors.Is(err, domain.ErrDuplicateSession):
+		return "duplicate_session"
+	case errors.Is(err, domain.ErrUnauthorized):
+		return "unauthorized"
+	default:
+		return "internal_error"
+	}
+}

@@ -20,6 +20,7 @@ SAMPLES=(
   "call_request_control"
   "call_response_accept_view"
   "session_end_revoked"
+  "error_notice_offline"
 )
 
 for sample in "${SAMPLES[@]}"; do

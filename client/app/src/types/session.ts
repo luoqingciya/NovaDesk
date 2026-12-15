@@ -45,6 +45,7 @@ export type SessionState =
 
 export interface ClientSnapshot {
   local_device_id: string;
+  device_fingerprint: string;
   online: boolean;
   capabilities: DeviceCapabilities;
   session: SessionState;

@@ -6,20 +6,22 @@ import (
 )
 
 type Config struct {
-	ListenAddr      string
-	ShutdownTimeout time.Duration
-	LogLevel        string
-	LeaseTTL        time.Duration
-	Version         string
+	ListenAddr        string
+	ShutdownTimeout   time.Duration
+	LogLevel          string
+	LeaseTTL          time.Duration
+	CallSweepInterval time.Duration
+	Version           string
 }
 
 func LoadFromEnv(defaultAddr string) Config {
 	return Config{
-		ListenAddr:      envOrDefault("NOVADESK_LISTEN_ADDR", defaultAddr),
-		ShutdownTimeout: durationEnvOrDefault("NOVADESK_SHUTDOWN_TIMEOUT", 10*time.Second),
-		LogLevel:        envOrDefault("NOVADESK_LOG_LEVEL", "info"),
-		LeaseTTL:        durationEnvOrDefault("NOVADESK_LEASE_TTL", 60*time.Second),
-		Version:         envOrDefault("NOVADESK_VERSION", "0.1.0-m0"),
+		ListenAddr:        envOrDefault("NOVADESK_LISTEN_ADDR", defaultAddr),
+		ShutdownTimeout:   durationEnvOrDefault("NOVADESK_SHUTDOWN_TIMEOUT", 10*time.Second),
+		LogLevel:          envOrDefault("NOVADESK_LOG_LEVEL", "info"),
+		LeaseTTL:          durationEnvOrDefault("NOVADESK_LEASE_TTL", 60*time.Second),
+		CallSweepInterval: durationEnvOrDefault("NOVADESK_CALL_SWEEP_INTERVAL", 500*time.Millisecond),
+		Version:           envOrDefault("NOVADESK_VERSION", "0.1.0-m1"),
 	}
 }
 

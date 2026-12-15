@@ -14,6 +14,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 novadesk-application = { path = "../../crates/application" }
 novadesk-domain = { path = "../../crates/domain" }
+novadesk-transport = { path = "../../crates/transport" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tauri = { version = "2", features = [] }

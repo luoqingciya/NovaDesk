@@ -4,6 +4,7 @@ use novadesk_application::{
 use novadesk_domain::{
     CallDecision, DeviceCapabilities, DeviceId, EndReason, SessionScope, SessionState,
 };
+use novadesk_transport::DeviceKeypair;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,7 @@ use tauri::{AppHandle, Emitter, State};
 #[derive(Debug, Clone, Serialize)]
 pub struct ClientSnapshot {
     pub local_device_id: String,
+    pub device_fingerprint: String,
     pub online: bool,
     pub capabilities: DeviceCapabilities,
     pub session: SessionState,
@@ -123,6 +125,7 @@ type AppClientService = ClientService<MockSignalingAdapter, MockHostMediaAdapter
 
 pub struct AppState {
     service: Mutex<AppClientService>,
+    device_fingerprint: String,
     logs: LogSink,
 }
 
@@ -134,8 +137,10 @@ impl AppState {
             novadesk_domain::PlatformKind::Windows => "win-desk-01",
             novadesk_domain::PlatformKind::Linux => "linux-desk-01",
         };
+        let keypair = DeviceKeypair::generate();
+        let device_fingerprint = keypair.fingerprint();
         let logs = LogSink::default();
-        logs.push("Tauri M0 mock adapter initialized");
+        logs.push(format!("Device identity ready ({device_fingerprint})"));
         let service = ClientService::new(
             DeviceId::new(default_id).expect("valid default device id"),
             caps,
@@ -145,23 +150,25 @@ impl AppState {
         );
         Self {
             service: Mutex::new(service),
+            device_fingerprint,
             logs,
         }
     }
 
-    fn snapshot_from_locked(svc: &AppClientService, logs: &LogSink) -> ClientSnapshot {
+    fn snapshot_from(&self, svc: &AppClientService) -> ClientSnapshot {
         ClientSnapshot {
             local_device_id: svc.local_id().to_string(),
+            device_fingerprint: self.device_fingerprint.clone(),
             online: true,
             capabilities: svc.capabilities().clone(),
             session: svc.state().clone(),
-            activity_log: logs.list(),
+            activity_log: self.logs.list(),
         }
     }
 
     pub fn get_snapshot_sync(&self) -> Result<ClientSnapshot, String> {
         let svc = self.service.lock().map_err(|_| "state lock poisoned")?;
-        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+        Ok(self.snapshot_from(&svc))
     }
 
     pub fn start_call_sync(
@@ -172,7 +179,7 @@ impl AppState {
         let peer = DeviceId::new(peer_id.trim()).map_err(|e| e.to_string())?;
         let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
         svc.start_call(peer, scope).map_err(|e| e.to_string())?;
-        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+        Ok(self.snapshot_from(&svc))
     }
 
     pub fn simulate_incoming_call_sync(
@@ -192,7 +199,7 @@ impl AppState {
             let sid = format!("in-{}", self.logs.list().len() + 1);
             svc.receive_incoming_call(sid, caller, scope)
                 .map_err(|e| e.to_string())?;
-            Ok(Self::snapshot_from_locked(&svc, &self.logs))
+            Ok(self.snapshot_from(&svc))
         }
     }
 
@@ -204,31 +211,31 @@ impl AppState {
         let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
         svc.accept_call(session_id, granted_scope)
             .map_err(|e| e.to_string())?;
-        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+        Ok(self.snapshot_from(&svc))
     }
 
     pub fn reject_call_sync(&self, session_id: &str) -> Result<ClientSnapshot, String> {
         let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
         svc.reject_call(session_id).map_err(|e| e.to_string())?;
-        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+        Ok(self.snapshot_from(&svc))
     }
 
     pub fn revoke_control_sync(&self) -> Result<ClientSnapshot, String> {
         let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
         svc.revoke_control().map_err(|e| e.to_string())?;
-        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+        Ok(self.snapshot_from(&svc))
     }
 
     pub fn end_session_sync(&self, reason: EndReason) -> Result<ClientSnapshot, String> {
         let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
         svc.end_session(reason).map_err(|e| e.to_string())?;
-        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+        Ok(self.snapshot_from(&svc))
     }
 
     pub fn reset_session_sync(&self) -> Result<ClientSnapshot, String> {
         let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
         svc.reset_to_idle().map_err(|e| e.to_string())?;
-        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+        Ok(self.snapshot_from(&svc))
     }
 
     pub fn simulate_remote_accept_sync(
@@ -246,7 +253,7 @@ impl AppState {
         };
         svc.receive_call_response(&sid, decision, Some(granted_scope))
             .map_err(|e| e.to_string())?;
-        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+        Ok(self.snapshot_from(&svc))
     }
 
     pub fn simulate_remote_reject_sync(&self) -> Result<ClientSnapshot, String> {
@@ -257,7 +264,7 @@ impl AppState {
         };
         svc.receive_call_response(&sid, CallDecision::Reject, None)
             .map_err(|e| e.to_string())?;
-        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+        Ok(self.snapshot_from(&svc))
     }
 }
 

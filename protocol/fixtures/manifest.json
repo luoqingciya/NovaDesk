@@ -9,12 +9,15 @@
     "valid/heartbeat_response.pb",
     "valid/call_request_control.pb",
     "valid/call_response_accept_view.pb",
-    "valid/session_end_revoked.pb"
+    "valid/session_end_revoked.pb",
+    "valid/error_notice_offline.pb"
   ],
   "invalid": [
     "invalid/unknown_version_v99.pb",
     "invalid/missing_payload.pb",
     "invalid/empty_device_id.pb",
+    "invalid/register_bad_pubkey_len.pb",
+    "invalid/error_notice_empty_code.pb",
     "invalid/invalid_grant_escalation.pb",
     "invalid/truncated_wire.pb"
   ]
