@@ -192,6 +192,41 @@ pub fn validate_envelope(env: &pb::Envelope) -> Result<(), ProtocolError> {
                 });
             }
         }
+        pb::envelope::Payload::RelayGrant(grant) => {
+            if grant.session_id.trim().is_empty()
+                || grant.relay_url.trim().is_empty()
+                || grant.voucher.trim().is_empty()
+            {
+                return Err(ProtocolError::InvalidField {
+                    field: "relay_grant",
+                    reason: "session_id, relay_url, and voucher must not be empty",
+                });
+            }
+            if !matches!(grant.role.as_str(), "controller" | "host") {
+                return Err(ProtocolError::InvalidField {
+                    field: "relay_grant.role",
+                    reason: "must be controller or host",
+                });
+            }
+        }
+        pb::envelope::Payload::RelayAuthRequest(req) => {
+            if req.session_id.trim().is_empty()
+                || req.device_id.trim().is_empty()
+                || req.voucher.trim().is_empty()
+            {
+                return Err(ProtocolError::InvalidField {
+                    field: "relay_auth_request",
+                    reason: "session_id, device_id, and voucher must not be empty",
+                });
+            }
+            if !matches!(req.role.as_str(), "controller" | "host") {
+                return Err(ProtocolError::InvalidField {
+                    field: "relay_auth_request.role",
+                    reason: "must be controller or host",
+                });
+            }
+        }
+        pb::envelope::Payload::RelayAuthResponse(_) => {}
     }
     Ok(())
 }
@@ -424,6 +459,53 @@ pub fn canonical_valid_samples() -> Vec<(&'static str, pb::Envelope)> {
                 })),
             },
         ),
+        (
+            "relay_grant_host",
+            pb::Envelope {
+                protocol_version: PROTOCOL_VERSION_V1,
+                message_id: "msg-grant-1".to_string(),
+                timestamp_ms: 1_765_800_070_000,
+                payload: Some(pb::envelope::Payload::RelayGrant(pb::RelayGrant {
+                    session_id: "sess-m2-001".to_string(),
+                    relay_url: "ws://127.0.0.1:18082/ws/relay/v1".to_string(),
+                    voucher: "sample-signed-voucher".to_string(),
+                    expires_at_ms: 1_765_800_100_000,
+                    role: "host".to_string(),
+                })),
+            },
+        ),
+        (
+            "relay_auth_request_host",
+            pb::Envelope {
+                protocol_version: PROTOCOL_VERSION_V1,
+                message_id: "msg-rauth-1".to_string(),
+                timestamp_ms: 1_765_800_071_000,
+                payload: Some(pb::envelope::Payload::RelayAuthRequest(
+                    pb::RelayAuthRequest {
+                        session_id: "sess-m2-001".to_string(),
+                        device_id: "linux-host-01".to_string(),
+                        role: "host".to_string(),
+                        voucher: "sample-signed-voucher".to_string(),
+                    },
+                )),
+            },
+        ),
+        (
+            "relay_auth_response_paired",
+            pb::Envelope {
+                protocol_version: PROTOCOL_VERSION_V1,
+                message_id: "msg-rauth-resp-1".to_string(),
+                timestamp_ms: 1_765_800_072_000,
+                payload: Some(pb::envelope::Payload::RelayAuthResponse(
+                    pb::RelayAuthResponse {
+                        accepted: true,
+                        paired: true,
+                        error_code: String::new(),
+                        detail: "paired".to_string(),
+                    },
+                )),
+            },
+        ),
     ]
 }
 
@@ -508,6 +590,20 @@ pub fn canonical_invalid_samples() -> Vec<(&'static str, Vec<u8>)> {
         })),
     });
 
+    let relay_auth_invalid_role = encode_envelope(&pb::Envelope {
+        protocol_version: PROTOCOL_VERSION_V1,
+        message_id: "msg-bad-rauth".to_string(),
+        timestamp_ms: 1_765_800_000_000,
+        payload: Some(pb::envelope::Payload::RelayAuthRequest(
+            pb::RelayAuthRequest {
+                session_id: "sess-m2-001".to_string(),
+                device_id: "linux-host-01".to_string(),
+                role: "observer".to_string(),
+                voucher: "v1".to_string(),
+            },
+        )),
+    });
+
     let truncated_wire = vec![0x08, 0x01, 0x12, 0x10, 0x6d, 0x73, 0x67];
 
     vec![
@@ -516,6 +612,7 @@ pub fn canonical_invalid_samples() -> Vec<(&'static str, Vec<u8>)> {
         ("empty_device_id", empty_device_id),
         ("register_bad_pubkey_len", register_bad_pubkey_len),
         ("error_notice_empty_code", error_notice_empty_code),
+        ("relay_auth_invalid_role", relay_auth_invalid_role),
         ("invalid_grant_escalation", invalid_grant_escalation),
         ("truncated_wire", truncated_wire),
     ]

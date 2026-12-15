@@ -9,8 +9,7 @@ import (
 
 	"github.com/luoqingciya/NovaDesk/server/internal/adapters/config"
 	"github.com/luoqingciya/NovaDesk/server/internal/adapters/httpserver"
-	"github.com/luoqingciya/NovaDesk/server/internal/adapters/memory"
-	"github.com/luoqingciya/NovaDesk/server/internal/application"
+	"github.com/luoqingciya/NovaDesk/server/internal/adapters/relayws"
 )
 
 func main() {
@@ -27,26 +26,28 @@ func main() {
 	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	store := memory.NewStore()
-	svc := application.NewRelayService(store)
+	verifyKey, err := config.LoadVerifyKey(cfg.VoucherVerifyKeyHex, cfg.VoucherVerifyKeyFile)
+	if err != nil {
+		logger.Warn("relay voucher verify key not configured; /ws/relay/v1 will reject until configured", "error", err)
+	}
+	hub := relayws.NewHub(verifyKey, cfg.PairWaitTimeout, cfg.RelayMaxBytesPerSec, logger)
 
-	err := httpserver.RunWithSignals(
+	srv := httpserver.New(
 		"relay",
 		cfg.ListenAddr,
 		cfg.Version,
-		cfg.ShutdownTimeout,
 		logger,
-		func(ctx context.Context) map[string]any {
-			pending, pendingErr := svc.PendingVouchers(ctx)
-			if pendingErr != nil {
-				return map[string]any{"stats_error": pendingErr.Error()}
-			}
+		func(_ context.Context) map[string]any {
+			active, waiting := hub.Stats()
 			return map[string]any{
-				"pending_vouchers": pending,
+				"active_relays": active,
+				"waiting_peers": waiting,
 			}
 		},
 	)
-	if err != nil {
+	srv.Handle("/ws/relay/v1", hub)
+
+	if err := httpserver.RunWithSignalsServer(srv, cfg.ShutdownTimeout); err != nil {
 		logger.Error("relay server exited with error", "error", err)
 		os.Exit(1)
 	}

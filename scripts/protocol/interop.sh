@@ -21,6 +21,9 @@ SAMPLES=(
   "call_response_accept_view"
   "session_end_revoked"
   "error_notice_offline"
+  "relay_grant_host"
+  "relay_auth_request_host"
+  "relay_auth_response_paired"
 )
 
 for sample in "${SAMPLES[@]}"; do

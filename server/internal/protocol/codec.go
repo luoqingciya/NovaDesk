@@ -134,6 +134,23 @@ func ValidateEnvelope(env *protocolv1.Envelope) error {
 		if strings.TrimSpace(errNotice.Code) == "" {
 			return fmt.Errorf("%w: error_notice.code", ErrInvalidField)
 		}
+	case *protocolv1.Envelope_RelayGrant:
+		grant := p.RelayGrant
+		if strings.TrimSpace(grant.SessionId) == "" || strings.TrimSpace(grant.RelayUrl) == "" || strings.TrimSpace(grant.Voucher) == "" {
+			return fmt.Errorf("%w: relay_grant fields must not be empty", ErrInvalidField)
+		}
+		if grant.Role != "controller" && grant.Role != "host" {
+			return fmt.Errorf("%w: relay_grant.role", ErrInvalidField)
+		}
+	case *protocolv1.Envelope_RelayAuthRequest:
+		req := p.RelayAuthRequest
+		if strings.TrimSpace(req.SessionId) == "" || strings.TrimSpace(req.DeviceId) == "" || strings.TrimSpace(req.Voucher) == "" {
+			return fmt.Errorf("%w: relay_auth_request fields must not be empty", ErrInvalidField)
+		}
+		if req.Role != "controller" && req.Role != "host" {
+			return fmt.Errorf("%w: relay_auth_request.role", ErrInvalidField)
+		}
+	case *protocolv1.Envelope_RelayAuthResponse:
 	default:
 		return ErrMissingPayload
 	}
@@ -295,6 +312,45 @@ func CanonicalValidSamples() map[string]*protocolv1.Envelope {
 					SessionId:    "sess-m1-002",
 					Code:         "device_offline",
 					Detail:       "target device is offline",
+				},
+			},
+		},
+		"relay_grant_host": {
+			ProtocolVersion: ProtocolVersionV1,
+			MessageId:       "msg-grant-1",
+			TimestampMs:     1765800070000,
+			Payload: &protocolv1.Envelope_RelayGrant{
+				RelayGrant: &protocolv1.RelayGrant{
+					SessionId:   "sess-m2-001",
+					RelayUrl:    "ws://127.0.0.1:18082/ws/relay/v1",
+					Voucher:     "sample-signed-voucher",
+					ExpiresAtMs: 1765800100000,
+					Role:        "host",
+				},
+			},
+		},
+		"relay_auth_request_host": {
+			ProtocolVersion: ProtocolVersionV1,
+			MessageId:       "msg-rauth-1",
+			TimestampMs:     1765800071000,
+			Payload: &protocolv1.Envelope_RelayAuthRequest{
+				RelayAuthRequest: &protocolv1.RelayAuthRequest{
+					SessionId: "sess-m2-001",
+					DeviceId:  "linux-host-01",
+					Role:      "host",
+					Voucher:   "sample-signed-voucher",
+				},
+			},
+		},
+		"relay_auth_response_paired": {
+			ProtocolVersion: ProtocolVersionV1,
+			MessageId:       "msg-rauth-resp-1",
+			TimestampMs:     1765800072000,
+			Payload: &protocolv1.Envelope_RelayAuthResponse{
+				RelayAuthResponse: &protocolv1.RelayAuthResponse{
+					Accepted: true,
+					Paired:   true,
+					Detail:   "paired",
 				},
 			},
 		},
