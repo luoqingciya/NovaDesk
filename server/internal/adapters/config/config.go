@@ -3,8 +3,10 @@ package config
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -44,8 +46,41 @@ func LoadFromEnv(defaultAddr string) Config {
 		VoucherVerifyKeyFile:  os.Getenv("NOVADESK_VOUCHER_VERIFY_KEY_FILE"),
 		PairWaitTimeout:       durationEnvOrDefault("NOVADESK_PAIR_WAIT_TIMEOUT", 15*time.Second),
 		RelayMaxBytesPerSec:   int64EnvOrDefault("NOVADESK_RELAY_MAX_BYTES_PER_SEC", 20*1024*1024),
-		Version:               envOrDefault("NOVADESK_VERSION", "0.1.0-m2"),
+		Version:               envOrDefault("NOVADESK_VERSION", "0.1.0-rc.1"),
 	}
+}
+
+// KeyFingerprint returns a compact SHA-256 fingerprint formatted as XXYY-XXYY-XXYY-XXYY.
+func KeyFingerprint(pub ed25519.PublicKey) string {
+	if len(pub) != ed25519.PublicKeySize {
+		return ""
+	}
+	sum := sha256.Sum256(pub)
+	return fmt.Sprintf("%02X%02X-%02X%02X-%02X%02X-%02X%02X",
+		sum[0], sum[1], sum[2], sum[3], sum[4], sum[5], sum[6], sum[7])
+}
+
+// WriteKeypairFiles generates a fresh Ed25519 keypair and saves persistent signing & verify files.
+func WriteKeypairFiles(dir string) (signingPath, verifyPath, fingerprint string, err error) {
+	if strings.TrimSpace(dir) == "" {
+		return "", "", "", errors.New("key directory must not be empty")
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", "", "", err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", "", err
+	}
+	signingPath = filepath.Join(dir, "voucher_signing.key")
+	verifyPath = filepath.Join(dir, "voucher_verify.pub")
+	if err := os.WriteFile(signingPath, []byte(hex.EncodeToString(priv.Seed())+"\n"), 0o600); err != nil {
+		return "", "", "", err
+	}
+	if err := os.WriteFile(verifyPath, []byte(hex.EncodeToString(pub)+"\n"), 0o644); err != nil {
+		return "", "", "", err
+	}
+	return signingPath, verifyPath, KeyFingerprint(pub), nil
 }
 
 // LoadOrCreateSigningKey loads a 32-byte Ed25519 seed (hex) from env or file, or generates a fresh keypair.

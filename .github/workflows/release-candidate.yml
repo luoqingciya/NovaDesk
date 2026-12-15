@@ -1,0 +1,189 @@
+name: Release Candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release candidate version tag (e.g. v0.1.0-rc.1)"
+        required: true
+      commit_sha:
+        description: "40-char commit SHA on main to build candidate from"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: server/go.sum
+      - name: Verify target commit is on main and version format is valid
+        run: |
+          set -euo pipefail
+          echo "${{ inputs.version }}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'
+          echo "${{ inputs.commit_sha }}" | grep -Eq '^[0-9a-f]{40}$'
+          git fetch origin main
+          git merge-base --is-ancestor "${{ inputs.commit_sha }}" origin/main
+      - name: Run CI tests, Android audit, and protocol checks
+        run: |
+          python3 -B -m unittest discover -s scripts/ci
+          python3 scripts/ci/check_docs.py
+          python3 scripts/ci/check_android_manifest.py
+          ./scripts/protocol/check.sh
+
+  package-linux:
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: client/app/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux Tauri and RPM/DEB packaging deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev pkg-config rpm patchelf
+      - name: Build frontend and Linux installer bundles
+        run: |
+          cd client/app
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm dlx @tauri-apps/cli@^2 build --bundles deb,rpm
+      - name: Collect Linux artifacts
+        run: |
+          mkdir -p dist-rc/linux
+          find client/target/release/bundle/deb -type f -name '*.deb' -exec cp {} dist-rc/linux/ \;
+          find client/target/release/bundle/rpm -type f -name '*.rpm' -exec cp {} dist-rc/linux/ \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rc-linux
+          path: dist-rc/linux/
+          if-no-files-found: error
+
+  package-windows:
+    needs: validate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: client/app/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build frontend and Windows installers
+        shell: bash
+        run: |
+          cd client/app
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm dlx @tauri-apps/cli@^2 build --bundles nsis,msi
+      - name: Collect Windows artifacts
+        shell: bash
+        run: |
+          mkdir -p dist-rc/windows
+          find client/target/release/bundle/nsis -type f -name '*.exe' -exec cp {} dist-rc/windows/ \;
+          find client/target/release/bundle/msi -type f -name '*.msi' -exec cp {} dist-rc/windows/ \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rc-windows
+          path: dist-rc/windows/
+          if-no-files-found: error
+
+  verify-android:
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Verify controller-only Android target and manifest audit
+        run: |
+          python3 scripts/ci/check_android_manifest.py
+          cd client
+          cargo check -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media -p novadesk-platform-android -p novadesk-transport --target aarch64-linux-android
+
+  build-images:
+    needs: validate
+    runs-on: ubuntu-latest
+    outputs:
+      signal_digest: ${{ steps.digests.outputs.signal_digest }}
+      relay_digest: ${{ steps.digests.outputs.relay_digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha }}
+      - name: Run Compose smoke & restart stability check
+        run: ./scripts/deploy/compose-smoke.sh
+      - name: Build server images and record local digests
+        id: digests
+        run: |
+          docker build -f server/Dockerfile --target signal -t "novadesk-signal:${{ inputs.version }}" server
+          docker build -f server/Dockerfile --target relay -t "novadesk-relay:${{ inputs.version }}" server
+          SIGNAL_ID=$(docker image inspect "novadesk-signal:${{ inputs.version }}" --format '{{.Id}}')
+          RELAY_ID=$(docker image inspect "novadesk-relay:${{ inputs.version }}" --format '{{.Id}}')
+          echo "signal_digest=${SIGNAL_ID}" >> "$GITHUB_OUTPUT"
+          echo "relay_digest=${RELAY_ID}" >> "$GITHUB_OUTPUT"
+
+  manifest:
+    needs: [package-linux, package-windows, verify-android, build-images]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: rc-artifacts
+          merge-multiple: true
+      - name: Generate and verify RC manifest & SHA256SUMS
+        run: |
+          python3 scripts/release/build_manifest.py \
+            --version "${{ inputs.version }}" \
+            --commit "${{ inputs.commit_sha }}" \
+            --artifacts-dir rc-artifacts \
+            --output-dir rc-manifest \
+            --image "signal=${{ inputs.version }}@${{ needs.build-images.outputs.signal_digest }}" \
+            --image "relay=${{ inputs.version }}@${{ needs.build-images.outputs.relay_digest }}"
+          python3 scripts/release/verify_release.py \
+            --manifest rc-manifest/release-manifest.json \
+            --checksums rc-manifest/SHA256SUMS.txt \
+            --artifacts-dir rc-artifacts \
+            --expected-version "${{ inputs.version }}" \
+            --expected-commit "${{ inputs.commit_sha }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-candidate-${{ inputs.version }}
+          path: |
+            rc-artifacts/
+            rc-manifest/SHA256SUMS.txt
+            rc-manifest/release-manifest.json
+          if-no-files-found: error

@@ -1,0 +1,81 @@
+import json
+import pathlib
+import sys
+import tempfile
+import unittest
+
+RELEASE_DIR = pathlib.Path(__file__).resolve().parents[1] / "release"
+if str(RELEASE_DIR) not in sys.path:
+    sys.path.insert(0, str(RELEASE_DIR))
+
+from build_manifest import generate_manifest, parse_image_spec  # noqa: E402
+from verify_release import verify_release  # noqa: E402
+
+
+class ReleaseManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        self.artifacts = self.root / "artifacts"
+        self.out = self.root / "out"
+        self.artifacts.mkdir()
+        (self.artifacts / "novadesk_0.1.0_amd64.deb").write_bytes(b"deb-payload-bytes")
+        (self.artifacts / "novadesk_0.1.0_x64-setup.exe").write_bytes(b"win-payload-bytes")
+        self.commit = "a" * 40
+        self.images = [
+            parse_image_spec(
+                f"signal=v0.1.0-rc.1@sha256:{'b' * 64}"
+            ),
+            parse_image_spec(
+                f"relay=v0.1.0-rc.1@sha256:{'c' * 64}"
+            ),
+        ]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_valid_manifest_and_checksums_pass(self):
+        manifest_path, checksums_path = generate_manifest(
+            "v0.1.0-rc.1", self.commit, self.artifacts, self.out, self.images
+        )
+        errors = verify_release(
+            manifest_path, checksums_path, self.artifacts, "v0.1.0-rc.1", self.commit
+        )
+        self.assertEqual(errors, [])
+
+    def test_detects_tampered_or_missing_artifact(self):
+        manifest_path, checksums_path = generate_manifest(
+            "v0.1.0", self.commit, self.artifacts, self.out, self.images
+        )
+        (self.artifacts / "novadesk_0.1.0_amd64.deb").write_bytes(b"deb-payload-tampered")
+        errors = verify_release(
+            manifest_path, checksums_path, self.artifacts, "v0.1.0", self.commit
+        )
+        self.assertTrue(any("mismatch" in e for e in errors))
+
+        (self.artifacts / "novadesk_0.1.0_amd64.deb").unlink()
+        errors = verify_release(manifest_path, checksums_path, self.artifacts)
+        self.assertTrue(any("missing artifact" in e for e in errors))
+
+    def test_rejects_version_commit_and_digest_mismatch(self):
+        manifest_path, checksums_path = generate_manifest(
+            "v0.1.0-rc.1", self.commit, self.artifacts, self.out, self.images
+        )
+        self.assertTrue(
+            verify_release(manifest_path, checksums_path, self.artifacts, "v0.1.0", self.commit)
+        )
+        self.assertTrue(
+            verify_release(manifest_path, checksums_path, self.artifacts, "v0.1.0-rc.1", "d" * 40)
+        )
+
+        with self.assertRaises(ValueError):
+            parse_image_spec("signal=v0.1.0@sha256:short")
+
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        data["images"][0]["digest"] = "sha256:bad"
+        manifest_path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertTrue(verify_release(manifest_path, checksums_path, self.artifacts))
+
+
+if __name__ == "__main__":
+    unittest.main()

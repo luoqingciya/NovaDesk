@@ -66,3 +66,15 @@
 ```bash
 ./scripts/e2e/android-e2e.sh
 ```
+
+## 6. 持久密钥重启与客户端重新上线 E2E（[restart_e2e.rs](../../client/crates/transport/tests/restart_e2e.rs)）
+
+使用 `signal -gen-keys` 生成持久化 Ed25519 凭证密钥并启动 Go `signal` 与 `relay`：
+
+1. 首轮启动核对双端 `/info` 的 `voucher_key_fingerprint` 一致后运行端到端加密会话；
+2. 向双端发送 `SIGTERM` 优雅关闭并基于同一组持久化密钥文件重启；
+3. 重启后核对 `voucher_key_fingerprint` 无漂移，客户端重新注册并完成新一轮加密会话，结束后 `/info` 活跃租约、会话与等待对端均为 0。
+
+```bash
+./scripts/e2e/restart-e2e.sh
+```

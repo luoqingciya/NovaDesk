@@ -85,6 +85,7 @@ jobs:
           ./scripts/e2e/control-e2e.sh
           ./scripts/e2e/direct-e2e.sh
           ./scripts/e2e/android-e2e.sh
+          ./scripts/e2e/restart-e2e.sh
 
   test-linux:
     needs: plan

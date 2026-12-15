@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify release tag format and main ancestry
+        run: |
+          set -euo pipefail
+          echo "${{ github.ref_name }}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'
+          git fetch origin main
+          git merge-base --is-ancestor "${{ github.sha }}" origin/main
+      - name: Verify CI scripts and Android manifest audit
+        run: |
+          python3 -B -m unittest discover -s scripts/ci
+          python3 scripts/ci/check_docs.py
+          python3 scripts/ci/check_android_manifest.py
+
+  package-linux:
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: client/app/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux Tauri and RPM/DEB packaging deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev pkg-config rpm patchelf
+      - name: Build frontend and Linux packages
+        run: |
+          cd client/app
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm dlx @tauri-apps/cli@^2 build --bundles deb,rpm
+      - name: Collect Linux packages
+        run: |
+          mkdir -p dist-release
+          find client/target/release/bundle/deb -type f -name '*.deb' -exec cp {} dist-release/ \;
+          find client/target/release/bundle/rpm -type f -name '*.rpm' -exec cp {} dist-release/ \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist-release/
+          if-no-files-found: error
+
+  package-windows:
+    needs: verify-tag
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: client/app/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build frontend and Windows installers
+        shell: bash
+        run: |
+          cd client/app
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm dlx @tauri-apps/cli@^2 build --bundles nsis,msi
+      - name: Collect Windows installers
+        shell: bash
+        run: |
+          mkdir -p dist-release
+          find client/target/release/bundle/nsis -type f -name '*.exe' -exec cp {} dist-release/ \;
+          find client/target/release/bundle/msi -type f -name '*.msi' -exec cp {} dist-release/ \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist-release/
+          if-no-files-found: error
+
+  build-images:
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    outputs:
+      signal_digest: ${{ steps.digests.outputs.signal_digest }}
+      relay_digest: ${{ steps.digests.outputs.relay_digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/deploy/compose-smoke.sh
+      - name: Build release server images and record digests
+        id: digests
+        run: |
+          docker build -f server/Dockerfile --target signal -t "novadesk-signal:${{ github.ref_name }}" server
+          docker build -f server/Dockerfile --target relay -t "novadesk-relay:${{ github.ref_name }}" server
+          SIGNAL_ID=$(docker image inspect "novadesk-signal:${{ github.ref_name }}" --format '{{.Id}}')
+          RELAY_ID=$(docker image inspect "novadesk-relay:${{ github.ref_name }}" --format '{{.Id}}')
+          echo "signal_digest=${SIGNAL_ID}" >> "$GITHUB_OUTPUT"
+          echo "relay_digest=${RELAY_ID}" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: [package-linux, package-windows, build-images]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate and verify release manifest & SHA256SUMS
+        run: |
+          python3 scripts/release/build_manifest.py \
+            --version "${{ github.ref_name }}" \
+            --commit "${{ github.sha }}" \
+            --artifacts-dir release-artifacts \
+            --output-dir release-meta \
+            --image "signal=${{ github.ref_name }}@${{ needs.build-images.outputs.signal_digest }}" \
+            --image "relay=${{ github.ref_name }}@${{ needs.build-images.outputs.relay_digest }}"
+          python3 scripts/release/verify_release.py \
+            --manifest release-meta/release-manifest.json \
+            --checksums release-meta/SHA256SUMS.txt \
+            --artifacts-dir release-artifacts \
+            --expected-version "${{ github.ref_name }}" \
+            --expected-commit "${{ github.sha }}"
+      - name: Create GitHub Release with verified checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --verify-tag \
+            --title "NovaDesk ${{ github.ref_name }}" \
+            --notes "NovaDesk ${{ github.ref_name }} (commit ${{ github.sha }}). Verify downloads against SHA256SUMS.txt and release-manifest.json." \
+            release-artifacts/* \
+            release-meta/SHA256SUMS.txt \
+            release-meta/release-manifest.json
