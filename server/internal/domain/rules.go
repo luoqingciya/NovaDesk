@@ -1,0 +1,155 @@
+package domain
+
+import (
+	"errors"
+	"regexp"
+	"time"
+)
+
+var (
+	ErrInvalidDeviceID     = errors.New("invalid device id")
+	ErrInvalidSessionID    = errors.New("invalid session id")
+	ErrDeviceOffline       = errors.New("target device is offline")
+	ErrHostingNotSupported = errors.New("target device does not support hosting")
+	ErrSelfCallNotAllowed  = errors.New("cannot call self")
+	ErrSessionNotFound     = errors.New("session not found")
+	ErrSessionExpired      = errors.New("session expired")
+	ErrScopeEscalation     = errors.New("cannot escalate granted scope beyond requested scope")
+	ErrInvalidDecision     = errors.New("invalid call decision")
+	ErrVoucherNotFound     = errors.New("relay voucher not found")
+	ErrVoucherExpired      = errors.New("relay voucher expired")
+	ErrVoucherUsed         = errors.New("relay voucher already redeemed")
+	ErrVoucherMismatch     = errors.New("relay voucher does not match endpoint or role")
+)
+
+var deviceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{4,64}$`)
+
+type SessionScope int
+
+const (
+	ScopeUnspecified SessionScope = iota
+	ScopeViewOnly
+	ScopeControl
+)
+
+type CallDecision int
+
+const (
+	DecisionUnspecified CallDecision = iota
+	DecisionAcceptViewOnly
+	DecisionAcceptControl
+	DecisionReject
+)
+
+type SessionStatus string
+
+const (
+	StatusPending SessionStatus = "pending"
+	StatusActive  SessionStatus = "active"
+	StatusEnded   SessionStatus = "ended"
+)
+
+type RelayRole string
+
+const (
+	RoleController RelayRole = "controller"
+	RoleHost       RelayRole = "host"
+)
+
+type DeviceCapabilities struct {
+	CanControl bool
+	CanHost    bool
+	Platform   string
+}
+
+type DeviceLease struct {
+	DeviceID     string
+	PublicKey    []byte
+	Capabilities DeviceCapabilities
+	RegisteredAt time.Time
+	ExpiresAt    time.Time
+}
+
+func ValidateDeviceID(id string) error {
+	if !deviceIDPattern.MatchString(id) {
+		return ErrInvalidDeviceID
+	}
+	return nil
+}
+
+func (l DeviceLease) IsActive(now time.Time) bool {
+	return now.Before(l.ExpiresAt)
+}
+
+func (l DeviceLease) CanHost() bool {
+	return l.Capabilities.CanHost && l.Capabilities.Platform != "android"
+}
+
+type SessionRecord struct {
+	SessionID      string
+	CallerID       string
+	CalleeID       string
+	RequestedScope SessionScope
+	GrantedScope   SessionScope
+	Status         SessionStatus
+	CreatedAt      time.Time
+	ExpiresAt      time.Time
+}
+
+func (s *SessionRecord) ApplyDecision(decision CallDecision, granted SessionScope, now time.Time) error {
+	if now.After(s.ExpiresAt) {
+		s.Status = StatusEnded
+		return ErrSessionExpired
+	}
+	switch decision {
+	case DecisionReject:
+		if granted != ScopeUnspecified {
+			return ErrInvalidDecision
+		}
+		s.Status = StatusEnded
+		s.GrantedScope = ScopeUnspecified
+		return nil
+	case DecisionAcceptViewOnly:
+		if granted == ScopeControl {
+			return ErrScopeEscalation
+		}
+		s.Status = StatusActive
+		s.GrantedScope = ScopeViewOnly
+		return nil
+	case DecisionAcceptControl:
+		if s.RequestedScope == ScopeViewOnly && granted == ScopeControl {
+			return ErrScopeEscalation
+		}
+		if granted == ScopeUnspecified {
+			granted = s.RequestedScope
+		}
+		s.Status = StatusActive
+		s.GrantedScope = granted
+		return nil
+	default:
+		return ErrInvalidDecision
+	}
+}
+
+type RelayVoucher struct {
+	Token     string
+	SessionID string
+	DeviceID  string
+	Role      RelayRole
+	ExpiresAt time.Time
+	Redeemed  bool
+}
+
+func (v *RelayVoucher) Redeem(sessionID, deviceID string, role RelayRole, now time.Time) error {
+	if v.Redeemed {
+		return ErrVoucherUsed
+	}
+	if now.After(v.ExpiresAt) {
+		return ErrVoucherExpired
+	}
+	if v.SessionID != sessionID || v.DeviceID != deviceID || v.Role != role {
+		return ErrVoucherMismatch
+	}
+	v.Redeemed = true
+	return nil
+}

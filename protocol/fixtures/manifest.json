@@ -1,0 +1,21 @@
+{
+  "protocol_version": 1,
+  "valid": [
+    "valid/hello_v1.pb",
+    "valid/hello_ack_v1.pb",
+    "valid/register_request_linux.pb",
+    "valid/register_response_ok.pb",
+    "valid/heartbeat_request.pb",
+    "valid/heartbeat_response.pb",
+    "valid/call_request_control.pb",
+    "valid/call_response_accept_view.pb",
+    "valid/session_end_revoked.pb"
+  ],
+  "invalid": [
+    "invalid/unknown_version_v99.pb",
+    "invalid/missing_payload.pb",
+    "invalid/empty_device_id.pb",
+    "invalid/invalid_grant_escalation.pb",
+    "invalid/truncated_wire.pb"
+  ]
+}

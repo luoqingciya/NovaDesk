@@ -1,0 +1,469 @@
+use novadesk_application::{
+    ClientService, HostMediaPort, InputCommand, SessionEventSink, SignalingPort,
+};
+use novadesk_domain::{
+    CallDecision, DeviceCapabilities, DeviceId, EndReason, SessionScope, SessionState,
+};
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, State};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClientSnapshot {
+    pub local_device_id: String,
+    pub online: bool,
+    pub capabilities: DeviceCapabilities,
+    pub session: SessionState,
+    pub activity_log: Vec<String>,
+}
+
+#[derive(Default)]
+struct MockSignalingAdapter {
+    sent_log: Vec<String>,
+}
+
+impl SignalingPort for MockSignalingAdapter {
+    fn send_call_request(
+        &mut self,
+        session_id: &str,
+        callee: &DeviceId,
+        scope: SessionScope,
+    ) -> Result<(), String> {
+        self.sent_log
+            .push(format!("call:{session_id}:{callee}:{scope:?}"));
+        Ok(())
+    }
+
+    fn send_call_response(
+        &mut self,
+        session_id: &str,
+        decision: CallDecision,
+        granted_scope: Option<SessionScope>,
+    ) -> Result<(), String> {
+        self.sent_log
+            .push(format!("resp:{session_id}:{decision:?}:{granted_scope:?}"));
+        Ok(())
+    }
+
+    fn send_session_end(&mut self, session_id: &str, reason: EndReason) -> Result<(), String> {
+        self.sent_log.push(format!("end:{session_id}:{reason:?}"));
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct MockHostMediaAdapter {
+    active_capture: Option<String>,
+    released_count: usize,
+}
+
+impl HostMediaPort for MockHostMediaAdapter {
+    fn start_capture(&mut self, session_id: &str, _scope: SessionScope) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = session_id;
+            return Err("android cannot host capture".to_string());
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.active_capture = Some(session_id.to_string());
+            Ok(())
+        }
+    }
+
+    fn stop_capture(&mut self, _session_id: &str) {
+        self.active_capture = None;
+    }
+
+    fn apply_input(&mut self, _cmd: InputCommand) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        {
+            return Err("android cannot accept remote input".to_string());
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Ok(())
+        }
+    }
+
+    fn release_all_inputs(&mut self) {
+        self.released_count += 1;
+    }
+}
+
+#[derive(Clone, Default)]
+struct LogSink {
+    entries: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl LogSink {
+    fn push(&self, message: impl Into<String>) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.push_front(message.into());
+            guard.truncate(12);
+        }
+    }
+
+    fn list(&self) -> Vec<String> {
+        self.entries
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+impl SessionEventSink for LogSink {
+    fn on_state_changed(&mut self, state: &SessionState) {
+        self.push(format!("State -> {state:?}"));
+    }
+}
+
+type AppClientService = ClientService<MockSignalingAdapter, MockHostMediaAdapter, LogSink>;
+
+pub struct AppState {
+    service: Mutex<AppClientService>,
+    logs: LogSink,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        let caps = DeviceCapabilities::for_current_target();
+        let default_id = match caps.platform {
+            novadesk_domain::PlatformKind::Android => "android-ctrl-01",
+            novadesk_domain::PlatformKind::Windows => "win-desk-01",
+            novadesk_domain::PlatformKind::Linux => "linux-desk-01",
+        };
+        let logs = LogSink::default();
+        logs.push("Tauri M0 mock adapter initialized");
+        let service = ClientService::new(
+            DeviceId::new(default_id).expect("valid default device id"),
+            caps,
+            MockSignalingAdapter::default(),
+            MockHostMediaAdapter::default(),
+            logs.clone(),
+        );
+        Self {
+            service: Mutex::new(service),
+            logs,
+        }
+    }
+
+    fn snapshot_from_locked(svc: &AppClientService, logs: &LogSink) -> ClientSnapshot {
+        ClientSnapshot {
+            local_device_id: svc.local_id().to_string(),
+            online: true,
+            capabilities: svc.capabilities().clone(),
+            session: svc.state().clone(),
+            activity_log: logs.list(),
+        }
+    }
+
+    pub fn get_snapshot_sync(&self) -> Result<ClientSnapshot, String> {
+        let svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+    }
+
+    pub fn start_call_sync(
+        &self,
+        peer_id: &str,
+        scope: SessionScope,
+    ) -> Result<ClientSnapshot, String> {
+        let peer = DeviceId::new(peer_id.trim()).map_err(|e| e.to_string())?;
+        let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+        svc.start_call(peer, scope).map_err(|e| e.to_string())?;
+        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+    }
+
+    pub fn simulate_incoming_call_sync(
+        &self,
+        caller_id: &str,
+        scope: SessionScope,
+    ) -> Result<ClientSnapshot, String> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = (caller_id, scope);
+            return Err("android cannot act as host".to_string());
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let caller = DeviceId::new(caller_id.trim()).map_err(|e| e.to_string())?;
+            let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+            let sid = format!("in-{}", self.logs.list().len() + 1);
+            svc.receive_incoming_call(sid, caller, scope)
+                .map_err(|e| e.to_string())?;
+            Ok(Self::snapshot_from_locked(&svc, &self.logs))
+        }
+    }
+
+    pub fn accept_call_sync(
+        &self,
+        session_id: &str,
+        granted_scope: SessionScope,
+    ) -> Result<ClientSnapshot, String> {
+        let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+        svc.accept_call(session_id, granted_scope)
+            .map_err(|e| e.to_string())?;
+        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+    }
+
+    pub fn reject_call_sync(&self, session_id: &str) -> Result<ClientSnapshot, String> {
+        let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+        svc.reject_call(session_id).map_err(|e| e.to_string())?;
+        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+    }
+
+    pub fn revoke_control_sync(&self) -> Result<ClientSnapshot, String> {
+        let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+        svc.revoke_control().map_err(|e| e.to_string())?;
+        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+    }
+
+    pub fn end_session_sync(&self, reason: EndReason) -> Result<ClientSnapshot, String> {
+        let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+        svc.end_session(reason).map_err(|e| e.to_string())?;
+        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+    }
+
+    pub fn reset_session_sync(&self) -> Result<ClientSnapshot, String> {
+        let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+        svc.reset_to_idle().map_err(|e| e.to_string())?;
+        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+    }
+
+    pub fn simulate_remote_accept_sync(
+        &self,
+        granted_scope: SessionScope,
+    ) -> Result<ClientSnapshot, String> {
+        let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+        let sid = match svc.state() {
+            SessionState::Calling { session_id, .. } => session_id.clone(),
+            _ => return Err("no outgoing call in progress".to_string()),
+        };
+        let decision = match granted_scope {
+            SessionScope::ViewOnly => CallDecision::AcceptViewOnly,
+            SessionScope::Control => CallDecision::AcceptControl,
+        };
+        svc.receive_call_response(&sid, decision, Some(granted_scope))
+            .map_err(|e| e.to_string())?;
+        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+    }
+
+    pub fn simulate_remote_reject_sync(&self) -> Result<ClientSnapshot, String> {
+        let mut svc = self.service.lock().map_err(|_| "state lock poisoned")?;
+        let sid = match svc.state() {
+            SessionState::Calling { session_id, .. } => session_id.clone(),
+            _ => return Err("no outgoing call in progress".to_string()),
+        };
+        svc.receive_call_response(&sid, CallDecision::Reject, None)
+            .map_err(|e| e.to_string())?;
+        Ok(Self::snapshot_from_locked(&svc, &self.logs))
+    }
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn emit_snapshot(app: &AppHandle, snapshot: &ClientSnapshot) {
+    let _ = app.emit("session-state-changed", snapshot);
+}
+
+#[tauri::command]
+fn get_snapshot(state: State<'_, AppState>) -> Result<ClientSnapshot, String> {
+    state.get_snapshot_sync()
+}
+
+#[tauri::command]
+fn start_call(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer_id: String,
+    scope: SessionScope,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.start_call_sync(&peer_id, scope)?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn simulate_incoming_call(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    caller_id: String,
+    scope: SessionScope,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.simulate_incoming_call_sync(&caller_id, scope)?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn accept_call(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    granted_scope: SessionScope,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.accept_call_sync(&session_id, granted_scope)?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn reject_call(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.reject_call_sync(&session_id)?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn revoke_control(app: AppHandle, state: State<'_, AppState>) -> Result<ClientSnapshot, String> {
+    let snap = state.revoke_control_sync()?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn end_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    reason: Option<EndReason>,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.end_session_sync(reason.unwrap_or(EndReason::UserEnded))?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn reset_session(app: AppHandle, state: State<'_, AppState>) -> Result<ClientSnapshot, String> {
+    let snap = state.reset_session_sync()?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn simulate_remote_accept(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    granted_scope: SessionScope,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.simulate_remote_accept_sync(granted_scope)?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn simulate_remote_reject(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ClientSnapshot, String> {
+    let snap = state.simulate_remote_reject_sync()?;
+    emit_snapshot(&app, &snap);
+    Ok(snap)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .manage(AppState::new())
+        .invoke_handler(tauri::generate_handler![
+            get_snapshot,
+            start_call,
+            simulate_incoming_call,
+            accept_call,
+            reject_call,
+            revoke_control,
+            end_session,
+            reset_session,
+            simulate_remote_accept,
+            simulate_remote_reject
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running NovaDesk Tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_state_round_trip() {
+        let state = AppState::new();
+        let snap = state
+            .start_call_sync("win-host-01", SessionScope::Control)
+            .unwrap();
+        assert!(matches!(snap.session, SessionState::Calling { .. }));
+
+        let snap = state
+            .simulate_remote_accept_sync(SessionScope::ViewOnly)
+            .unwrap();
+        assert!(matches!(
+            snap.session,
+            SessionState::Active {
+                granted_scope: SessionScope::ViewOnly,
+                input_enabled: false,
+                ..
+            }
+        ));
+
+        let snap = state.end_session_sync(EndReason::UserEnded).unwrap();
+        assert!(matches!(snap.session, SessionState::Ended { .. }));
+
+        let snap = state.reset_session_sync().unwrap();
+        assert!(matches!(snap.session, SessionState::Idle));
+    }
+
+    #[test]
+    fn incoming_accept_revoke_and_reject_flow() {
+        let state = AppState::new();
+        let snap = state
+            .simulate_incoming_call_sync("android-ctrl-02", SessionScope::Control)
+            .unwrap();
+        let sid = match snap.session {
+            SessionState::Incoming { session_id, .. } => session_id,
+            other => panic!("unexpected state: {other:?}"),
+        };
+        let snap = state.accept_call_sync(&sid, SessionScope::Control).unwrap();
+        assert!(matches!(
+            snap.session,
+            SessionState::Active {
+                input_enabled: true,
+                ..
+            }
+        ));
+        let snap = state.revoke_control_sync().unwrap();
+        assert!(matches!(
+            snap.session,
+            SessionState::Active {
+                granted_scope: SessionScope::ViewOnly,
+                input_enabled: false,
+                ..
+            }
+        ));
+        state.end_session_sync(EndReason::Revoked).unwrap();
+        state.reset_session_sync().unwrap();
+
+        let snap = state
+            .simulate_incoming_call_sync("android-ctrl-02", SessionScope::ViewOnly)
+            .unwrap();
+        let sid2 = match snap.session {
+            SessionState::Incoming { session_id, .. } => session_id,
+            other => panic!("unexpected state: {other:?}"),
+        };
+        let snap = state.reject_call_sync(&sid2).unwrap();
+        assert!(matches!(
+            snap.session,
+            SessionState::Ended {
+                reason: EndReason::Revoked,
+                ..
+            }
+        ));
+    }
+}
