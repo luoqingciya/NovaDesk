@@ -35,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/luoqingciya/NovaDesk/v0.1.0-Alpha.1
 ```
 
 说明：
-- 默认拉取 GHCR 预构建镜像（`ghcr.io/luoqingciya/novadesk-signal` 与 `ghcr.io/luoqingciya/novadesk-relay`）；若在本地源码仓库内构建，可追加 `--build-local`。
+- 默认拉取 GHCR 预构建镜像（`ghcr.io/luoqingciya/novadesk/signal` 与 `ghcr.io/luoqingciya/novadesk/relay`）；若在本地源码仓库内构建，可追加 `--build-local`。
 - 脚本会自动生成独立 Ed25519 密钥对（`0600` 私钥仅挂载至 `signal`，`0644` 公钥仅挂载至 `relay`），并运行 `novadesk-ctl doctor` 验证健康状态与双端指纹一致性。
 
 ### 2. Systemd 原生在线部署（无 Docker）

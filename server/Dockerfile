@@ -14,6 +14,8 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/signal 
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/relay ./cmd/relay
 
 FROM alpine:3.21 AS signal
+LABEL org.opencontainers.image.source="https://github.com/luoqingciya/NovaDesk"
+LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
 RUN adduser -D -H -u 10001 novadesk
 USER novadesk
 WORKDIR /app
@@ -22,6 +24,8 @@ EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/signal"]
 
 FROM alpine:3.21 AS relay
+LABEL org.opencontainers.image.source="https://github.com/luoqingciya/NovaDesk"
+LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
 RUN adduser -D -H -u 10001 novadesk
 USER novadesk
 WORKDIR /app

@@ -1,6 +1,6 @@
 services:
   signal:
-    image: "${NOVADESK_SIGNAL_IMAGE:-ghcr.io/luoqingciya/novadesk-signal}:${NOVADESK_IMAGE_TAG:-v0.1.0-Alpha.1}"
+    image: "${NOVADESK_SIGNAL_IMAGE:-ghcr.io/luoqingciya/novadesk/signal}:${NOVADESK_IMAGE_TAG:-v0.1.0-Alpha.1}"
     environment:
       NOVADESK_LISTEN_ADDR: ":8080"
       NOVADESK_VERSION: "${NOVADESK_VERSION:-0.1.0-Alpha.1}"
@@ -28,7 +28,7 @@ services:
       start_period: 2s
 
   relay:
-    image: "${NOVADESK_RELAY_IMAGE:-ghcr.io/luoqingciya/novadesk-relay}:${NOVADESK_IMAGE_TAG:-v0.1.0-Alpha.1}"
+    image: "${NOVADESK_RELAY_IMAGE:-ghcr.io/luoqingciya/novadesk/relay}:${NOVADESK_IMAGE_TAG:-v0.1.0-Alpha.1}"
     environment:
       NOVADESK_LISTEN_ADDR: ":8080"
       NOVADESK_VERSION: "${NOVADESK_VERSION:-0.1.0-Alpha.1}"
