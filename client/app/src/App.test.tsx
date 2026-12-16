@@ -97,7 +97,7 @@ describe("NovaDesk UI", () => {
     expect(screen.getByLabelText("Remote Device ID")).toHaveValue("555666777");
 
     await user.click(screen.getByRole("button", { name: "Server & Settings" }));
-    const urlInput = screen.getByLabelText("Signaling Server URL (ws:// or wss://)");
+    const urlInput = screen.getByLabelText("Signaling Server URL / Domain");
     await user.clear(urlInput);
     await user.type(urlInput, "wss://signal.example.com/ws/v1");
     await user.click(screen.getByRole("button", { name: "Save & Reconnect" }));
@@ -106,6 +106,38 @@ describe("NovaDesk UI", () => {
     expect(
       await screen.findByText(/Server config updated -> wss:\/\/signal\.example\.com\/ws\/v1/),
     ).toBeInTheDocument();
+  });
+
+  it("auto-normalizes bare domains and shows P2P UDP / IPv6 path badges", async () => {
+    const user = userEvent.setup();
+    const harness = createTestBridge(true);
+    render(<App bridge={harness.bridge} initialLocale="en-US" />);
+
+    expect(await screen.findByText(/Device ID: 482910374/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Server & Settings" }));
+    const urlInput = screen.getByLabelText("Signaling Server URL / Domain");
+    await user.clear(urlInput);
+    await user.type(urlInput, "desk.example.com");
+    await user.click(screen.getByRole("button", { name: "Save & Reconnect" }));
+    expect(urlInput).toHaveValue("wss://desk.example.com/ws/v1");
+
+    await user.click(screen.getByRole("button", { name: "My Devices" }));
+    await user.type(screen.getByLabelText("Remote Device ID"), "918273645");
+    await user.click(screen.getByRole("button", { name: "Request Control" }));
+    act(() => {
+      harness.pushRemoteAccept("control", "direct", "p2p-udp://203.0.113.10:51234");
+    });
+    expect(await screen.findByText("Path: P2P Hole Punch (UDP)")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "End Session" }));
+    await user.click(screen.getByRole("button", { name: "Return to Idle" }));
+    await user.click(screen.getByRole("button", { name: "My Devices" }));
+    await user.click(screen.getByRole("button", { name: "Request Control" }));
+    act(() => {
+      harness.pushRemoteAccept("control", "direct", "[2001:db8::1]:45123");
+    });
+    expect(await screen.findByText("Path: IPv6 P2P Direct")).toBeInTheDocument();
   });
 
   it("enforces controller-only Android UI, soft keyboard redaction, and pure zh-CN/en-US switching", async () => {

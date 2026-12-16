@@ -1,0 +1,16 @@
+services:
+  signal:
+    environment:
+      NOVADESK_TLS_CERT_FILE: "/run/certs/server.crt"
+      NOVADESK_TLS_KEY_FILE: "/run/certs/server.key"
+    volumes:
+      - "${NOVADESK_TLS_CERT_PATH:-./certs/server.crt}:/run/certs/server.crt:ro"
+      - "${NOVADESK_TLS_KEY_PATH:-./certs/server.key}:/run/certs/server.key:ro"
+
+  relay:
+    environment:
+      NOVADESK_TLS_CERT_FILE: "/run/certs/server.crt"
+      NOVADESK_TLS_KEY_FILE: "/run/certs/server.key"
+    volumes:
+      - "${NOVADESK_TLS_CERT_PATH:-./certs/server.crt}:/run/certs/server.crt:ro"
+      - "${NOVADESK_TLS_KEY_PATH:-./certs/server.key}:/run/certs/server.key:ro"

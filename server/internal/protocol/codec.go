@@ -167,7 +167,7 @@ func ValidateEnvelope(env *protocolv1.Envelope) error {
 			if c.Port < 1 || c.Port > 65535 {
 				return fmt.Errorf("%w: candidate_offer.candidates.port", ErrInvalidField)
 			}
-			if c.Transport != "tcp" {
+			if c.Transport != "tcp" && c.Transport != "udp" {
 				return fmt.Errorf("%w: candidate_offer.candidates.transport", ErrInvalidField)
 			}
 			if c.Kind != protocolv1.CandidateKind_CANDIDATE_KIND_HOST && c.Kind != protocolv1.CandidateKind_CANDIDATE_KIND_REFLEXIVE {

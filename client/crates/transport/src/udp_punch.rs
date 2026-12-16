@@ -1,0 +1,643 @@
+use crate::TransportError;
+use novadesk_domain::SessionRole;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+const PUNCH_MAGIC: &[u8; 4] = b"NDHP";
+const PUNCH_PKT_LEN: usize = 14;
+const DATA_MAGIC: &[u8; 4] = b"NDUD";
+const DATA_HEADER_LEN: usize = 22;
+const MAX_CHUNK_PAYLOAD: usize = 1180;
+const MAX_UDP_FRAME_LEN: usize = 16 * 1024 * 1024;
+const SEND_WINDOW_CHUNKS: usize = 64;
+const REORDER_WINDOW_CHUNKS: usize = 128;
+
+const PKT_DATA: u8 = 1;
+const PKT_ACK: u8 = 2;
+const PKT_PING: u8 = 3;
+const PKT_CLOSE: u8 = 4;
+
+fn session_punch_tag(session_id: &str) -> [u8; 8] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"novadesk-punch-v1:");
+    hasher.update(session_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut tag = [0u8; 8];
+    tag.copy_from_slice(&digest[..8]);
+    tag
+}
+
+fn role_byte(role: SessionRole) -> u8 {
+    match role {
+        SessionRole::Controller => 1,
+        SessionRole::Host => 2,
+    }
+}
+
+fn build_punch_packet(tag: &[u8; 8], role: SessionRole, ack: bool) -> [u8; PUNCH_PKT_LEN] {
+    let mut pkt = [0u8; PUNCH_PKT_LEN];
+    pkt[0..4].copy_from_slice(PUNCH_MAGIC);
+    pkt[4..12].copy_from_slice(tag);
+    pkt[12] = role_byte(role);
+    pkt[13] = u8::from(ack);
+    pkt
+}
+
+/// Performs symmetric UDP NAT hole punching on an already-bound `UdpSocket`.
+/// Works across Full Cone, Restricted Cone, and Port-Restricted Cone NATs,
+/// learning the true source address of the peer if the NAT remaps ports.
+pub async fn punch_udp_socket(
+    socket: Arc<UdpSocket>,
+    session_id: &str,
+    role: SessionRole,
+    peer_candidates: &[SocketAddr],
+    timeout: Duration,
+) -> Result<SocketAddr, TransportError> {
+    let local_is_v6 = socket
+        .local_addr()
+        .map_err(|e| TransportError::DirectFailed(format!("udp local_addr failed: {e}")))?
+        .is_ipv6();
+    let targets: Vec<SocketAddr> = peer_candidates
+        .iter()
+        .copied()
+        .filter(|addr| addr.is_ipv6() == local_is_v6)
+        .collect();
+    if targets.is_empty() {
+        return Err(TransportError::DirectFailed(
+            "no_matching_udp_candidates".to_string(),
+        ));
+    }
+
+    let tag = session_punch_tag(session_id);
+    let expected_peer_role = match role {
+        SessionRole::Controller => 2u8,
+        SessionRole::Host => 1u8,
+    };
+
+    let deadline = Instant::now() + timeout;
+    let mut probe_interval = tokio::time::interval(Duration::from_millis(40));
+    probe_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut learned_peer: Option<SocketAddr> = None;
+    let mut recv_buf = [0u8; 2048];
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(TransportError::DirectFailed(
+                "udp_hole_punch_timeout".to_string(),
+            ));
+        }
+
+        tokio::select! {
+            _ = probe_interval.tick() => {
+                let pkt = build_punch_packet(&tag, role, learned_peer.is_some());
+                if let Some(peer) = learned_peer {
+                    let _ = socket.send_to(&pkt, peer).await;
+                }
+                for target in &targets {
+                    let _ = socket.send_to(&pkt, *target).await;
+                }
+            }
+            recv_res = tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf)) => {
+                match recv_res {
+                    Ok(Ok((n, from_addr))) => {
+                        if n >= PUNCH_PKT_LEN
+                            && &recv_buf[..4] == PUNCH_MAGIC
+                            && recv_buf[4..12] == tag
+                            && recv_buf[12] == expected_peer_role
+                        {
+                            learned_peer = Some(from_addr);
+                            let ack_pkt = build_punch_packet(&tag, role, true);
+                            let _ = socket.send_to(&ack_pkt, from_addr).await;
+                            if recv_buf[13] == 1 {
+                                let _ = socket.send_to(&ack_pkt, from_addr).await;
+                                let _ = socket.send_to(&ack_pkt, from_addr).await;
+                                return Ok(from_addr);
+                            }
+                        } else if n >= DATA_HEADER_LEN && &recv_buf[..4] == DATA_MAGIC {
+                            // Peer already completed punching and sent its first DATA/PING packet.
+                            if learned_peer == Some(from_addr) || targets.contains(&from_addr) {
+                                return Ok(from_addr);
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        return Err(TransportError::DirectFailed(format!("udp punch recv failed: {e}")));
+                    }
+                    Err(_) => {
+                        return Err(TransportError::DirectFailed("udp_hole_punch_timeout".to_string()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct InFlightChunk {
+    bytes: Vec<u8>,
+    last_sent: Instant,
+}
+
+fn encode_chunk_packet(
+    pkt_type: u8,
+    seq: u32,
+    ack: u32,
+    sack_bits: u64,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(DATA_HEADER_LEN + payload.len());
+    pkt.extend_from_slice(DATA_MAGIC);
+    pkt.push(pkt_type);
+    pkt.push(0);
+    pkt.extend_from_slice(&seq.to_be_bytes());
+    pkt.extend_from_slice(&ack.to_be_bytes());
+    pkt.extend_from_slice(&sack_bits.to_be_bytes());
+    pkt.extend_from_slice(payload);
+    pkt
+}
+
+/// Reliable ordered frame transport over a hole-punched `UdpSocket`.
+/// Implements selective-ACK ARQ so E2E AEAD frames arrive intact and in exact sequence order.
+pub struct UdpFrameChannel {
+    tx_app: mpsc::Sender<Vec<u8>>,
+    rx_app: mpsc::Receiver<Vec<u8>>,
+    prefetched: Option<Vec<u8>>,
+    pump_task: Arc<JoinHandle<()>>,
+}
+
+pub struct UdpFrameWriter {
+    tx_app: mpsc::Sender<Vec<u8>>,
+    pump_task: Arc<JoinHandle<()>>,
+}
+
+pub struct UdpFrameReader {
+    rx_app: mpsc::Receiver<Vec<u8>>,
+    prefetched: Option<Vec<u8>>,
+    _pump_task: Arc<JoinHandle<()>>,
+}
+
+impl UdpFrameChannel {
+    pub fn new(
+        socket: Arc<UdpSocket>,
+        peer_addr: SocketAddr,
+        session_id: &str,
+        role: SessionRole,
+    ) -> Self {
+        let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(32);
+        let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>(32);
+        let tag = session_punch_tag(session_id);
+        let pump_task = Arc::new(tokio::spawn(run_udp_arq_pump(
+            socket, peer_addr, tag, role, rx_in, tx_out,
+        )));
+        Self {
+            tx_app: tx_in,
+            rx_app: rx_out,
+            prefetched: None,
+            pump_task,
+        }
+    }
+
+    /// Waits until the first complete frame is buffered locally without consuming it.
+    pub async fn peek_ready(&mut self) -> Result<(), TransportError> {
+        if self.prefetched.is_some() {
+            return Ok(());
+        }
+        let frame = self.rx_app.recv().await.ok_or(TransportError::Closed)?;
+        self.prefetched = Some(frame);
+        Ok(())
+    }
+
+    pub async fn send_binary(&mut self, data: Vec<u8>) -> Result<(), TransportError> {
+        if data.is_empty() || data.len() > MAX_UDP_FRAME_LEN {
+            return Err(TransportError::DirectFailed(format!(
+                "invalid udp frame length: {}",
+                data.len()
+            )));
+        }
+        self.tx_app
+            .send(data)
+            .await
+            .map_err(|_| TransportError::Closed)
+    }
+
+    pub async fn recv_binary(&mut self) -> Result<Vec<u8>, TransportError> {
+        if let Some(frame) = self.prefetched.take() {
+            return Ok(frame);
+        }
+        self.rx_app.recv().await.ok_or(TransportError::Closed)
+    }
+
+    pub async fn close(self) -> Result<(), TransportError> {
+        drop(self.tx_app);
+        // Allow pump a tiny grace period to emit PKT_CLOSE cleanly
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.pump_task.abort();
+        Ok(())
+    }
+
+    pub fn split(self) -> (UdpFrameWriter, UdpFrameReader) {
+        (
+            UdpFrameWriter {
+                tx_app: self.tx_app,
+                pump_task: Arc::clone(&self.pump_task),
+            },
+            UdpFrameReader {
+                rx_app: self.rx_app,
+                prefetched: self.prefetched,
+                _pump_task: self.pump_task,
+            },
+        )
+    }
+}
+
+impl UdpFrameWriter {
+    pub async fn send_binary(&mut self, data: Vec<u8>) -> Result<(), TransportError> {
+        if data.is_empty() || data.len() > MAX_UDP_FRAME_LEN {
+            return Err(TransportError::DirectFailed(format!(
+                "invalid udp frame length: {}",
+                data.len()
+            )));
+        }
+        self.tx_app
+            .send(data)
+            .await
+            .map_err(|_| TransportError::Closed)
+    }
+
+    pub async fn close(self) -> Result<(), TransportError> {
+        drop(self.tx_app);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.pump_task.abort();
+        Ok(())
+    }
+}
+
+impl UdpFrameReader {
+    pub async fn recv_binary(&mut self) -> Result<Vec<u8>, TransportError> {
+        if let Some(frame) = self.prefetched.take() {
+            return Ok(frame);
+        }
+        self.rx_app.recv().await.ok_or(TransportError::Closed)
+    }
+}
+
+async fn run_udp_arq_pump(
+    socket: Arc<UdpSocket>,
+    peer_addr: SocketAddr,
+    punch_tag: [u8; 8],
+    role: SessionRole,
+    mut rx_in: mpsc::Receiver<Vec<u8>>,
+    tx_out: mpsc::Sender<Vec<u8>>,
+) {
+    let mut tx_queue: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut tx_inflight: BTreeMap<u32, InFlightChunk> = BTreeMap::new();
+    let mut next_tx_seq: u32 = 1;
+
+    let mut rx_acked: u32 = 0;
+    let mut rx_ooo: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let mut rx_stream_buf: Vec<u8> = Vec::new();
+    let mut rx_unacked_count: u32 = 0;
+
+    let mut app_tx_closed = false;
+    let mut last_peer_activity = Instant::now();
+    let mut last_ping_sent = Instant::now();
+    let mut last_ack_sent = Instant::now();
+    let mut recv_buf = [0u8; 2048];
+    let expected_peer_role = match role {
+        SessionRole::Controller => 2u8,
+        SessionRole::Host => 1u8,
+    };
+
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        // Flush queued chunks up to SEND_WINDOW_CHUNKS
+        while tx_inflight.len() < SEND_WINDOW_CHUNKS {
+            let Some(payload) = tx_queue.pop_front() else {
+                break;
+            };
+            let seq = next_tx_seq;
+            next_tx_seq = next_tx_seq.wrapping_add(1).max(1);
+            let sack = build_sack_bits(rx_acked, &rx_ooo);
+            let pkt = encode_chunk_packet(PKT_DATA, seq, rx_acked, sack, &payload);
+            let _ = socket.send_to(&pkt, peer_addr).await;
+            tx_inflight.insert(
+                seq,
+                InFlightChunk {
+                    bytes: pkt,
+                    last_sent: Instant::now(),
+                },
+            );
+            last_ack_sent = Instant::now();
+            rx_unacked_count = 0;
+        }
+
+        if app_tx_closed && tx_queue.is_empty() && tx_inflight.is_empty() {
+            let close_pkt = encode_chunk_packet(
+                PKT_CLOSE,
+                0,
+                rx_acked,
+                build_sack_bits(rx_acked, &rx_ooo),
+                &[],
+            );
+            let _ = socket.send_to(&close_pkt, peer_addr).await;
+            let _ = socket.send_to(&close_pkt, peer_addr).await;
+            break;
+        }
+
+        tokio::select! {
+            _ = tick.tick() => {
+                let now = Instant::now();
+                if now.duration_since(last_peer_activity) >= Duration::from_secs(15) {
+                    break;
+                }
+                for chunk in tx_inflight.values_mut() {
+                    if now.duration_since(chunk.last_sent) >= Duration::from_millis(85) {
+                        let _ = socket.send_to(&chunk.bytes, peer_addr).await;
+                        chunk.last_sent = now;
+                    }
+                }
+                if rx_unacked_count > 0 && now.duration_since(last_ack_sent) >= Duration::from_millis(15) {
+                    let sack = build_sack_bits(rx_acked, &rx_ooo);
+                    let ack_pkt = encode_chunk_packet(PKT_ACK, 0, rx_acked, sack, &[]);
+                    let _ = socket.send_to(&ack_pkt, peer_addr).await;
+                    last_ack_sent = now;
+                    rx_unacked_count = 0;
+                }
+                if now.duration_since(last_ping_sent) >= Duration::from_secs(4) {
+                    let sack = build_sack_bits(rx_acked, &rx_ooo);
+                    let ping_pkt = encode_chunk_packet(PKT_PING, 0, rx_acked, sack, &[]);
+                    let _ = socket.send_to(&ping_pkt, peer_addr).await;
+                    last_ping_sent = now;
+                }
+            }
+            maybe_frame = rx_in.recv(), if !app_tx_closed && tx_queue.len() < 1024 => {
+                match maybe_frame {
+                    Some(frame) => {
+                        let frame_len = u32::try_from(frame.len()).unwrap_or(0);
+                        let mut encoded = Vec::with_capacity(4 + frame.len());
+                        encoded.extend_from_slice(&frame_len.to_be_bytes());
+                        encoded.extend_from_slice(&frame);
+                        for piece in encoded.chunks(MAX_CHUNK_PAYLOAD) {
+                            tx_queue.push_back(piece.to_vec());
+                        }
+                    }
+                    None => {
+                        app_tx_closed = true;
+                    }
+                }
+            }
+            recv_res = socket.recv_from(&mut recv_buf) => {
+                let Ok((n, from)) = recv_res else {
+                    break;
+                };
+                if from != peer_addr {
+                    continue;
+                }
+                if n >= PUNCH_PKT_LEN
+                    && &recv_buf[..4] == PUNCH_MAGIC
+                    && recv_buf[4..12] == punch_tag
+                    && recv_buf[12] == expected_peer_role
+                {
+                    if recv_buf[13] == 0 {
+                        let ack_pkt = build_punch_packet(&punch_tag, role, true);
+                        let _ = socket.send_to(&ack_pkt, peer_addr).await;
+                    }
+                    last_peer_activity = Instant::now();
+                    continue;
+                }
+                if n < DATA_HEADER_LEN || &recv_buf[..4] != DATA_MAGIC {
+                    continue;
+                }
+                last_peer_activity = Instant::now();
+                let pkt_type = recv_buf[4];
+                let seq = u32::from_be_bytes(recv_buf[6..10].try_into().unwrap());
+                let peer_ack = u32::from_be_bytes(recv_buf[10..14].try_into().unwrap());
+                let peer_sack = u64::from_be_bytes(recv_buf[14..22].try_into().unwrap());
+
+                apply_ack(&mut tx_inflight, peer_ack, peer_sack, &socket, peer_addr).await;
+
+                match pkt_type {
+                    PKT_CLOSE => {
+                        break;
+                    }
+                    PKT_ACK | PKT_PING => {}
+                    PKT_DATA => {
+                        let payload = &recv_buf[DATA_HEADER_LEN..n];
+                        let gap_detected = seq > rx_acked + 1;
+                        if seq > rx_acked
+                            && usize::try_from(seq - rx_acked).unwrap_or(usize::MAX) <= REORDER_WINDOW_CHUNKS
+                        {
+                            rx_ooo.entry(seq).or_insert_with(|| payload.to_vec());
+                            while let Some(chunk) = rx_ooo.remove(&(rx_acked + 1)) {
+                                rx_acked += 1;
+                                rx_stream_buf.extend_from_slice(&chunk);
+                            }
+                            if !drain_complete_frames(&mut rx_stream_buf, &tx_out).await {
+                                return;
+                            }
+                        }
+                        rx_unacked_count += 1;
+                        if gap_detected || rx_unacked_count >= 4 {
+                            let sack = build_sack_bits(rx_acked, &rx_ooo);
+                            let ack_pkt = encode_chunk_packet(PKT_ACK, 0, rx_acked, sack, &[]);
+                            let _ = socket.send_to(&ack_pkt, peer_addr).await;
+                            last_ack_sent = Instant::now();
+                            rx_unacked_count = 0;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn build_sack_bits(rx_acked: u32, rx_ooo: &BTreeMap<u32, Vec<u8>>) -> u64 {
+    let mut bits = 0u64;
+    for &seq in rx_ooo.keys() {
+        if let Some(diff) = seq.checked_sub(rx_acked) {
+            if (1..=64).contains(&diff) {
+                bits |= 1u64 << (diff - 1);
+            }
+        }
+    }
+    bits
+}
+
+async fn apply_ack(
+    inflight: &mut BTreeMap<u32, InFlightChunk>,
+    peer_ack: u32,
+    peer_sack: u64,
+    socket: &UdpSocket,
+    peer_addr: SocketAddr,
+) {
+    inflight.retain(|&seq, _| {
+        if seq <= peer_ack {
+            return false;
+        }
+        let diff = seq - peer_ack;
+        !((1..=64).contains(&diff) && (peer_sack & (1u64 << (diff - 1))) != 0)
+    });
+
+    // Fast retransmit missing hole if at least 2 higher chunks were SACKed
+    if peer_sack.count_ones() >= 2 {
+        let now = Instant::now();
+        if let Some((&lowest_seq, chunk)) = inflight.iter_mut().next() {
+            if lowest_seq == peer_ack + 1
+                && now.duration_since(chunk.last_sent) >= Duration::from_millis(30)
+            {
+                let _ = socket.send_to(&chunk.bytes, peer_addr).await;
+                chunk.last_sent = now;
+            }
+        }
+    }
+}
+
+async fn drain_complete_frames(stream_buf: &mut Vec<u8>, tx_out: &mpsc::Sender<Vec<u8>>) -> bool {
+    loop {
+        if stream_buf.len() < 4 {
+            return true;
+        }
+        let len = u32::from_be_bytes(stream_buf[..4].try_into().unwrap()) as usize;
+        if len == 0 || len > MAX_UDP_FRAME_LEN {
+            return false;
+        }
+        if stream_buf.len() < 4 + len {
+            return true;
+        }
+        let frame = stream_buf[4..4 + len].to_vec();
+        stream_buf.drain(..4 + len);
+        if tx_out.send(frame).await.is_err() {
+            return false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn punch_and_fragmented_large_frame_round_trip() {
+        let s_ctrl = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let s_host = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let a_ctrl = s_ctrl.local_addr().unwrap();
+        let a_host = s_host.local_addr().unwrap();
+        let host_targets = [a_host];
+        let ctrl_targets = [a_ctrl];
+
+        let (ctrl_res, host_res) = tokio::join!(
+            punch_udp_socket(
+                Arc::clone(&s_ctrl),
+                "sess-punch-1",
+                SessionRole::Controller,
+                &host_targets,
+                Duration::from_secs(2),
+            ),
+            punch_udp_socket(
+                Arc::clone(&s_host),
+                "sess-punch-1",
+                SessionRole::Host,
+                &ctrl_targets,
+                Duration::from_secs(2),
+            ),
+        );
+        let peer_for_ctrl = ctrl_res.unwrap();
+        let peer_for_host = host_res.unwrap();
+        assert_eq!(peer_for_ctrl, a_host);
+        assert_eq!(peer_for_host, a_ctrl);
+
+        let mut ch_ctrl = UdpFrameChannel::new(
+            s_ctrl,
+            peer_for_ctrl,
+            "sess-punch-1",
+            SessionRole::Controller,
+        );
+        let mut ch_host =
+            UdpFrameChannel::new(s_host, peer_for_host, "sess-punch-1", SessionRole::Host);
+
+        let large_payload: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+        let large_clone = large_payload.clone();
+
+        let send_task = tokio::spawn(async move {
+            ch_ctrl.send_binary(vec![1, 2, 3, 4]).await.unwrap();
+            ch_ctrl.send_binary(large_clone).await.unwrap();
+            ch_ctrl
+        });
+
+        ch_host.peek_ready().await.unwrap();
+        assert_eq!(ch_host.recv_binary().await.unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(ch_host.recv_binary().await.unwrap(), large_payload);
+        let ch_ctrl = send_task.await.unwrap();
+        let _ = ch_ctrl.close().await;
+        let _ = ch_host.close().await;
+    }
+
+    #[tokio::test]
+    async fn arq_recovers_from_packet_loss() {
+        // Proxy dropping every 6th DATA packet in both directions to verify SACK recovery
+        let a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let p_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let p_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+
+        let addr_a = a.local_addr().unwrap();
+        let addr_pa = p_a.local_addr().unwrap();
+        let addr_pb = p_b.local_addr().unwrap();
+        let addr_b = b.local_addr().unwrap();
+
+        let pa_clone = Arc::clone(&p_a);
+        let pb_clone = Arc::clone(&p_b);
+        let fwd_ab = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut count = 0u32;
+            while let Ok((n, _)) = pa_clone.recv_from(&mut buf).await {
+                count += 1;
+                if count.is_multiple_of(6) {
+                    continue;
+                }
+                let _ = pb_clone.send_to(&buf[..n], addr_b).await;
+            }
+        });
+        let fwd_ba = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut count = 0u32;
+            while let Ok((n, _)) = p_b.recv_from(&mut buf).await {
+                count += 1;
+                if count.is_multiple_of(7) {
+                    continue;
+                }
+                let _ = p_a.send_to(&buf[..n], addr_a).await;
+            }
+        });
+
+        let mut ch_a = UdpFrameChannel::new(a, addr_pa, "sess-loss", SessionRole::Controller);
+        let mut ch_b = UdpFrameChannel::new(b, addr_pb, "sess-loss", SessionRole::Host);
+
+        let frames: Vec<Vec<u8>> = (0..12).map(|i| vec![i as u8; 4000]).collect();
+        for f in &frames {
+            ch_a.send_binary(f.clone()).await.unwrap();
+        }
+        for expected in frames {
+            let got = tokio::time::timeout(Duration::from_secs(4), ch_b.recv_binary())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, expected);
+        }
+
+        fwd_ab.abort();
+        fwd_ba.abort();
+        let _ = ch_a.close().await;
+        let _ = ch_b.close().await;
+    }
+}

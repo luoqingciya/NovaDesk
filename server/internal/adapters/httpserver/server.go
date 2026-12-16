@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -18,13 +19,15 @@ import (
 type InfoProvider func(ctx context.Context) map[string]any
 
 type Server struct {
-	role      string
-	version   string
-	startedAt time.Time
-	ready     atomic.Bool
-	logger    *slog.Logger
-	mux       *http.ServeMux
-	httpSrv   *http.Server
+	role        string
+	version     string
+	startedAt   time.Time
+	ready       atomic.Bool
+	logger      *slog.Logger
+	mux         *http.ServeMux
+	httpSrv     *http.Server
+	tlsCertFile string
+	tlsKeyFile  string
 }
 
 func New(role, addr, version string, logger *slog.Logger, infoProvider InfoProvider) *Server {
@@ -76,6 +79,13 @@ func (s *Server) HandleFunc(pattern string, handler http.HandlerFunc) {
 	s.mux.HandleFunc(pattern, handler)
 }
 
+// WithTLS configures optional native HTTPS/WSS termination using a local PEM cert & key.
+func (s *Server) WithTLS(certFile, keyFile string) *Server {
+	s.tlsCertFile = strings.TrimSpace(certFile)
+	s.tlsKeyFile = strings.TrimSpace(keyFile)
+	return s
+}
+
 func (s *Server) SetReady(ready bool) {
 	s.ready.Store(ready)
 }
@@ -85,11 +95,18 @@ func (s *Server) Run(ctx context.Context, shutdownTimeout time.Duration) error {
 	if err != nil {
 		return err
 	}
-	s.logger.Info("service listening", "role", s.role, "addr", ln.Addr().String(), "version", s.version)
+	useTLS := s.tlsCertFile != "" && s.tlsKeyFile != ""
+	s.logger.Info("service listening", "role", s.role, "addr", ln.Addr().String(), "version", s.version, "tls", useTLS)
 
 	errCh := make(chan error, 1)
 	go func() {
-		if serveErr := s.httpSrv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		var serveErr error
+		if useTLS {
+			serveErr = s.httpSrv.ServeTLS(ln, s.tlsCertFile, s.tlsKeyFile)
+		} else {
+			serveErr = s.httpSrv.Serve(ln)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr
 		}
 		close(errCh)
@@ -121,16 +138,27 @@ func RunWithSignalsServer(srv *Server, shutdownTimeout time.Duration) error {
 	return srv.Run(ctx, shutdownTimeout)
 }
 
-// Healthcheck performs an HTTP GET against the local /healthz endpoint and returns an error on failure.
+// Healthcheck performs an HTTP/HTTPS GET against the local /healthz endpoint and returns an error on failure.
 func Healthcheck(addr string) error {
 	target := addr
 	if strings.HasPrefix(target, ":") {
 		target = "127.0.0.1" + target
 	} else if strings.HasPrefix(target, "0.0.0.0:") {
 		target = "127.0.0.1:" + strings.TrimPrefix(target, "0.0.0.0:")
+	} else if strings.HasPrefix(target, "[::]:") {
+		target = "[::1]:" + strings.TrimPrefix(target, "[::]:")
 	}
+	useTLS := strings.TrimSpace(os.Getenv("NOVADESK_TLS_CERT_FILE")) != "" &&
+		strings.TrimSpace(os.Getenv("NOVADESK_TLS_KEY_FILE")) != ""
+	scheme := "http"
 	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get("http://" + target + "/healthz")
+	if useTLS {
+		scheme = "https"
+		client.Transport = &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		}
+	}
+	resp, err := client.Get(scheme + "://" + target + "/healthz")
 	if err != nil {
 		return err
 	}

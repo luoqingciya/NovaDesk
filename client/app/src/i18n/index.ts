@@ -78,14 +78,17 @@ export interface Messages {
   statusStripAria: string;
   platformBadge: (p: PlatformKind) => string;
   signalStatusBadge: (s: SignalConnectionState) => string;
-  pathBadge: (path: ConnectionPath) => string;
+  pathBadge: (path: ConnectionPath, endpoint?: string | null) => string;
+  thisDeviceHeading: string;
   connectHeading: string;
   remoteIdLabel: string;
   remoteIdPlaceholder: string;
+  remoteIdHint: string;
   requestControlBtn: string;
   requestViewOnlyBtn: string;
   offlineHintBanner: string;
   savedDevicesHeading: string;
+  addDeviceHeading: string;
   addDeviceIdLabel: string;
   addDeviceIdPlaceholder: string;
   addDeviceAliasLabel: string;
@@ -148,11 +151,16 @@ export interface Messages {
   serverHeading: string;
   serverUrlLabel: string;
   serverUrlPlaceholder: string;
+  serverUrlHint: string;
   localIdEditLabel: string;
   saveReconnectBtn: string;
   reconnectBtn: string;
   serverGuideText: string;
+  networkOverviewHeading: string;
+  currentEndpointLabel: string;
+  p2pCapabilitiesText: string;
   logsHeading: string;
+  emptyLogsText: string;
   activityLogAria: string;
   incomingDialogTitle: string;
   incomingDialogBody: (
@@ -198,6 +206,22 @@ const CONNECTION_PATH_NAMES: Record<Locale, Record<ConnectionPath, string>> = {
     relay: "Encrypted Relay",
   },
 };
+
+export function formatConnectionPathLabel(
+  locale: Locale,
+  path: ConnectionPath,
+  endpoint?: string | null,
+): string {
+  if (path === "direct" && endpoint) {
+    if (endpoint.startsWith("p2p-udp://")) {
+      return locale === "zh-CN" ? "P2P 打洞直连" : "P2P Hole Punch (UDP)";
+    }
+    if (endpoint.includes("[")) {
+      return locale === "zh-CN" ? "IPv6 P2P 直连" : "IPv6 P2P Direct";
+    }
+  }
+  return CONNECTION_PATH_NAMES[locale][path];
+}
 
 const SCOPE_NAMES: Record<Locale, Record<SessionScope, string>> = {
   "zh-CN": {
@@ -344,15 +368,19 @@ export const MESSAGES: Record<Locale, Messages> = {
     statusStripAria: "设备状态",
     platformBadge: (p) => `平台：${PLATFORM_NAMES["zh-CN"][p]}`,
     signalStatusBadge: (s) => `信令：${formatSignalState("zh-CN", s)}`,
-    pathBadge: (path) => `链路：${CONNECTION_PATH_NAMES["zh-CN"][path]}`,
+    pathBadge: (path, endpoint) =>
+      `链路：${formatConnectionPathLabel("zh-CN", path, endpoint)}`,
+    thisDeviceHeading: "本机设备身份",
     connectHeading: "连接远程设备",
     remoteIdLabel: "输入对端设备识别码",
-    remoteIdPlaceholder: "例如 482910374",
+    remoteIdPlaceholder: "例如 482 910 374",
+    remoteIdHint: "输入对端 4-64 位识别码发起连接；被控端确认授权后立即建立端到端通道。",
     requestControlBtn: "请求远程控制",
     requestViewOnlyBtn: "仅观看模式",
     offlineHintBanner:
-      "当前尚未连接到信令服务器，请先在「服务器与设置」中填写并连接可用的信令地址（ws:// 或 wss://）。",
-    savedDevicesHeading: "设备列表",
+      "当前尚未连接到信令服务器，请先在「服务器与设置」中填写可用的域名或 ws:// / wss:// 地址。",
+    savedDevicesHeading: "我的设备列表",
+    addDeviceHeading: "添加常用设备",
     addDeviceIdLabel: "设备识别码",
     addDeviceIdPlaceholder: "输入 4-64 位设备码",
     addDeviceAliasLabel: "设备备注名",
@@ -419,15 +447,22 @@ export const MESSAGES: Record<Locale, Messages> = {
     endedStageText: (sid, reason) =>
       `会话 ${sid} 已结束（${END_REASON_NAMES["zh-CN"][reason]}）。所有媒体采集与输入通道已安全释放。`,
     returnIdleBtn: "返回空闲",
-    serverHeading: "信令服务器与本机标识",
-    serverUrlLabel: "信令服务器地址（ws:// 或 wss://）",
-    serverUrlPlaceholder: "例如 wss://your-server.example.com/ws/v1",
+    serverHeading: "信令服务器与域名连接",
+    serverUrlLabel: "信令服务器地址 / 域名",
+    serverUrlPlaceholder: "例如 desk.example.com 或 wss://desk.example.com/ws/v1",
+    serverUrlHint:
+      "支持直接输入域名（如 desk.example.com 自动使用 wss://）、ws://、wss://、IPv4 与 IPv6 地址。",
     localIdEditLabel: "本机设备识别码（4-64 位字母数字/下划线/短横线）",
     saveReconnectBtn: "保存并重新连接",
     reconnectBtn: "立即重连",
     serverGuideText:
-      "两端设备需连接到同一台 NovaDesk Signal 服务器。本机启动后会自动使用同一对 Ed25519 密钥对与服务端绑定并校验对端指纹。",
+      "两端设备需连接到同一台 NovaDesk Signal 服务器。本机使用持久化 Ed25519 密钥对完成注册并校验对端公钥指纹。",
+    networkOverviewHeading: "身份指纹与 P2P 穿透能力",
+    currentEndpointLabel: "当前信令地址",
+    p2pCapabilitiesText:
+      "系统默认优先协商 IPv6 P2P 直连与局域网直连，同时结合 Signal 内置 STUN（UDP 3478）与公共 STUN 并发执行 UDP NAT 打洞，严格防火墙或对称 NAT 下自动无感回落至端到端加密中继。",
     logsHeading: "运行与安全审计日志",
+    emptyLogsText: "暂无运行日志记录。",
     activityLogAria: "运行日志列表",
     incomingDialogTitle: "收到远程桌面连接请求",
     incomingDialogBody: (scope) => ({
@@ -471,15 +506,19 @@ export const MESSAGES: Record<Locale, Messages> = {
     statusStripAria: "Device status",
     platformBadge: (p) => `Platform: ${PLATFORM_NAMES["en-US"][p]}`,
     signalStatusBadge: (s) => `Signaling: ${formatSignalState("en-US", s)}`,
-    pathBadge: (path) => `Path: ${CONNECTION_PATH_NAMES["en-US"][path]}`,
+    pathBadge: (path, endpoint) =>
+      `Path: ${formatConnectionPathLabel("en-US", path, endpoint)}`,
+    thisDeviceHeading: "This Device",
     connectHeading: "Connect to Remote Device",
     remoteIdLabel: "Remote Device ID",
-    remoteIdPlaceholder: "e.g. 482910374",
+    remoteIdPlaceholder: "e.g. 482 910 374",
+    remoteIdHint: "Enter a 4–64 character peer Device ID; peer approval is required before streaming.",
     requestControlBtn: "Request Control",
     requestViewOnlyBtn: "View-Only",
     offlineHintBanner:
-      "Not connected to signaling server. Configure and connect your signal URL (ws:// or wss://) under Server & Settings.",
+      "Not connected to signaling server. Configure your domain or ws:// / wss:// endpoint under Server & Settings.",
     savedDevicesHeading: "Saved Devices",
+    addDeviceHeading: "Add Device",
     addDeviceIdLabel: "Device ID",
     addDeviceIdPlaceholder: "4-64 char ID",
     addDeviceAliasLabel: "Alias",
@@ -548,15 +587,22 @@ export const MESSAGES: Record<Locale, Messages> = {
     endedStageText: (sid, reason) =>
       `Session ${sid} ended (${END_REASON_NAMES["en-US"][reason]}). Capture and input channels released.`,
     returnIdleBtn: "Return to Idle",
-    serverHeading: "Signaling Server & Local Identity",
-    serverUrlLabel: "Signaling Server URL (ws:// or wss://)",
-    serverUrlPlaceholder: "e.g. wss://your-server.example.com/ws/v1",
+    serverHeading: "Signaling Server & Domain Setup",
+    serverUrlLabel: "Signaling Server URL / Domain",
+    serverUrlPlaceholder: "e.g. desk.example.com or wss://desk.example.com/ws/v1",
+    serverUrlHint:
+      "Supports bare domains (e.g. desk.example.com auto-uses wss://), ws://, wss://, IPv4, and IPv6 endpoints.",
     localIdEditLabel: "Local Device ID (4-64 chars: A-Za-z0-9_-)",
     saveReconnectBtn: "Save & Reconnect",
     reconnectBtn: "Reconnect",
     serverGuideText:
-      "Both devices must connect to the same NovaDesk Signal server. Identity keys persist automatically on disk and pin peers with TOFU verification.",
+      "Both devices must connect to the same NovaDesk Signal server. Identity keys persist on disk and pin peers via TOFU verification.",
+    networkOverviewHeading: "Identity & P2P NAT Traversal",
+    currentEndpointLabel: "Active Signal Endpoint",
+    p2pCapabilitiesText:
+      "Prioritizes IPv6 P2P and LAN direct links concurrently with UDP NAT hole punching (using Signal's built-in UDP STUN responder plus public STUN), seamlessly falling back to E2E encrypted relay on symmetric NATs.",
     logsHeading: "Runtime & Security Audit Log",
+    emptyLogsText: "No activity log entries yet.",
     activityLogAria: "Activity log",
     incomingDialogTitle: "Incoming Remote Session Request",
     incomingDialogBody: (scope) => ({

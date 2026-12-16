@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **IPv6 P2P & UDP NAT Hole Punching**:
+  - Built-in dual-stack RFC 5389 STUN responder on `signal` (`UDP :3478`, [stunserver/server.go](server/internal/adapters/stunserver/server.go)) plus pure-Rust STUN client ([stun.rs](client/crates/transport/src/stun.rs)).
+  - Symmetric UDP hole punching & SACK-based reliable ordered `UdpFrameChannel` ([udp_punch.rs](client/crates/transport/src/udp_punch.rs)), dual-stack IPv6 Global Unicast / ULA + IPv4 discovery ([direct.rs](client/crates/transport/src/direct.rs)), and zero-split-brain bilateral candidate racing in [connector.rs](client/crates/transport/src/connector.rs).
+- **Offline/Online Deployment Parity & Custom SSL**:
+  - Native PEM TLS support (`NOVADESK_TLS_CERT_FILE` / `NOVADESK_TLS_KEY_FILE`) in [httpserver/server.go](server/internal/adapters/httpserver/server.go) and [compose.tls-custom.yaml](deploy/docker/compose.tls-custom.yaml), plus `--domain`, `--tls custom`, `--relay-public-url`, `--stun-port`, and IPv6 bracket handling across both [install.sh](deploy/online/install.sh) and [install-offline.sh](deploy/offline/install-offline.sh).
+- **Domain Connection Auto-Normalization**:
+  - Added `normalize_signal_url`, `derive_stun_servers`, and `wss://` reverse-proxy handling to [engine.rs](client/app/src-tauri/src/engine.rs) so bare domains (e.g. `desk.example.com`) resolve automatically to `wss://desk.example.com/ws/v1` and `wss://desk.example.com/ws/relay/v1`.
+- **Real End-to-End Remote Desktop (from Alpha.4)**:
+  - Replaced desktop simulators with live Windows GDI/`SendInput` & Linux X11/Wayland Portal capture & input injection, live `SignalingClient` actor, full-duplex ChaCha20-Poly1305 AEAD streams, and `wss://` WebSocket client TLS via `rustls` (`ring` + `webpki-roots`).
+
+### Changed
+- Polished UI layout, visual hierarchy, P2P path badges (`IPv6 P2P Direct`, `P2P Hole Punch (UDP)`), grouped 9-digit local ID card, CSS subgrid saved-device cards, and touch targets in [App.tsx](client/app/src/App.tsx) and [app.css](client/app/src/styles/app.css).
+- Expanded [deploy/README.md](deploy/README.md), [deploy/docker/README.md](deploy/docker/README.md), and [docs/operations.md](docs/operations.md) with step-by-step domain/SSL/Nginx/1Panel/offline deployment tutorials.
+
+### Fixed
+- Ran `gofmt` on `server/internal/adapters/stunserver/server.go` to pass CI `go` format check.
+- Fixed [Caddyfile.template](deploy/docker/Caddyfile.template) missing direct `/ws/v1` proxy routing to `signal:8080`.
+
 ## [v0.1.0-Alpha.3] - 2026-12-16
 
 ### Changed

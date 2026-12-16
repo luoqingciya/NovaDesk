@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="0.1.0-Alpha.2"
+VERSION="0.1.0-Alpha.4"
 HOST_ARCH="$(uname -m)"
 case "${HOST_ARCH}" in
   x86_64|amd64) ARCH="amd64" ;;
@@ -40,6 +40,9 @@ echo "Building static Go binaries (${CLEAN_VERSION}, linux/${ARCH})..."
 cp "${ROOT_DIR}/deploy/scripts/novadesk-ctl.sh" "${STAGE_DIR}/bin/novadesk-ctl"
 chmod +x "${STAGE_DIR}/bin/novadesk-ctl"
 cp "${ROOT_DIR}/deploy/docker/compose.offline.yaml" "${STAGE_DIR}/docker/compose.offline.yaml"
+cp "${ROOT_DIR}/deploy/docker/compose.tls.yaml" "${STAGE_DIR}/docker/compose.tls.yaml"
+cp "${ROOT_DIR}/deploy/docker/compose.tls-custom.yaml" "${STAGE_DIR}/docker/compose.tls-custom.yaml"
+cp "${ROOT_DIR}/deploy/docker/Caddyfile.template" "${STAGE_DIR}/docker/Caddyfile.template"
 cp "${ROOT_DIR}/deploy/systemd/novadesk-signal.service" "${STAGE_DIR}/systemd/novadesk-signal.service"
 cp "${ROOT_DIR}/deploy/systemd/novadesk-relay.service" "${STAGE_DIR}/systemd/novadesk-relay.service"
 cp "${ROOT_DIR}/deploy/systemd/server.env.example" "${STAGE_DIR}/systemd/server.env.example"

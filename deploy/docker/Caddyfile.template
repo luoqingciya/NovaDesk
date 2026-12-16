@@ -1,4 +1,8 @@
 ${NOVADESK_DOMAIN} {
+    handle /ws/v1 {
+        reverse_proxy signal:8080
+    }
+
     @signal path /ws/signal/* /signal/*
     handle @signal {
         uri strip_prefix /signal

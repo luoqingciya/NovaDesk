@@ -7,7 +7,7 @@ use novadesk_transport::{
     ConnectPolicy, DeviceKeypair, E2EPacket, InputPacket, PeerEndpoint, PeerIdentityStore,
     SessionConnector, SignalingClient, TransportError,
 };
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 use tokio::net::TcpListener;
 
@@ -289,6 +289,7 @@ async fn e2e_restricted_network_falls_back_to_relay_preserving_scope() {
             direct_timeout: Duration::from_millis(400),
             relay_timeout: Duration::from_secs(5),
             handshake_timeout: Duration::from_secs(5),
+            ..ConnectPolicy::default()
         };
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
@@ -398,6 +399,7 @@ async fn e2e_restricted_network_falls_back_to_relay_preserving_scope() {
             direct_timeout: Duration::from_millis(250),
             relay_timeout: Duration::from_secs(5),
             handshake_timeout: Duration::from_secs(5),
+            ..ConnectPolicy::default()
         };
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
@@ -573,6 +575,7 @@ async fn e2e_both_direct_and_relay_fail_leaves_no_active_session() {
         direct_timeout: Duration::from_millis(300),
         relay_timeout: Duration::from_millis(300),
         handshake_timeout: Duration::from_millis(300),
+        ..ConnectPolicy::default()
     };
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
@@ -612,6 +615,227 @@ async fn e2e_both_direct_and_relay_fail_leaves_no_active_session() {
         Some(TransportError::ConnectionFailed { .. } | TransportError::Closed)
     ));
 
+    let _ = ctrl_sig.close().await;
+    let _ = host_sig.close().await;
+}
+
+#[tokio::test]
+async fn e2e_ipv6_direct_p2p_connection_succeeds() {
+    let Some((sig_url, _rel_url)) = env_urls() else {
+        return;
+    };
+    if TcpListener::bind("[::1]:0").await.is_err() {
+        eprintln!("Skipping IPv6 P2P E2E test: [::1] unavailable in environment");
+        return;
+    }
+
+    let ctrl_id = DeviceId::new("dir-t5v6-ctrl").unwrap();
+    let host_id = DeviceId::new("dir-t5v6-host").unwrap();
+    let ctrl_kp = DeviceKeypair::from_seed([151u8; 32]);
+    let host_kp = DeviceKeypair::from_seed([152u8; 32]);
+    let host_pk = host_kp.public_key_bytes();
+
+    let (mut ctrl_sig, mut host_sig, ctrl_grant, host_grant, caller_pk, granted_scope) =
+        establish_grants(
+            &sig_url,
+            "sess-dir-t5v6",
+            &ctrl_id,
+            &host_id,
+            &ctrl_kp,
+            &host_kp,
+            SessionScope::Control,
+        )
+        .await;
+    assert_eq!(granted_scope, SessionScope::Control);
+
+    let mut ctrl_store = PeerIdentityStore::new();
+    let mut host_store = PeerIdentityStore::new();
+    let policy = ConnectPolicy::default();
+    let bind_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+
+    let (ctrl_res, host_res) = tokio::join!(
+        SessionConnector::connect_as_controller(
+            &mut ctrl_sig,
+            &ctrl_grant,
+            &ctrl_kp,
+            PeerEndpoint {
+                id: &host_id,
+                ed25519_pub: &host_pk,
+            },
+            &mut ctrl_store,
+            &policy,
+        ),
+        SessionConnector::connect_as_host(
+            &mut host_sig,
+            &host_grant,
+            bind_addr,
+            None,
+            &host_kp,
+            PeerEndpoint {
+                id: &ctrl_id,
+                ed25519_pub: &caller_pk,
+            },
+            &mut host_store,
+            &policy,
+        ),
+    );
+
+    let mut ctrl_sess = ctrl_res.expect("controller IPv6 P2P connect");
+    let mut host_sess = host_res.expect("host IPv6 P2P connect");
+    assert_eq!(ctrl_sess.status.path, ConnectionPath::Direct);
+    assert_eq!(host_sess.status.path, ConnectionPath::Direct);
+    assert!(
+        ctrl_sess
+            .status
+            .endpoint
+            .as_deref()
+            .is_some_and(|ep| ep.contains("[::1]")),
+        "expected IPv6 endpoint, got {:?}",
+        ctrl_sess.status.endpoint
+    );
+
+    host_sess
+        .channel
+        .send_packet(&E2EPacket::Video(vec![0x11, 0x22, 0x33]))
+        .await
+        .unwrap();
+    assert_eq!(
+        ctrl_sess
+            .channel
+            .recv_packet(Duration::from_secs(2))
+            .await
+            .unwrap(),
+        E2EPacket::Video(vec![0x11, 0x22, 0x33])
+    );
+
+    ctrl_sig
+        .send_session_end("sess-dir-t5v6", EndReason::UserEnded, "ipv6 direct done")
+        .await
+        .unwrap();
+    let _ = ctrl_sess.channel.close().await;
+    let _ = host_sess.channel.close().await;
+    let _ = ctrl_sig.close().await;
+    let _ = host_sig.close().await;
+}
+
+#[tokio::test]
+async fn e2e_udp_hole_punching_succeeds_when_tcp_blocked() {
+    let Some((sig_url, _rel_url)) = env_urls() else {
+        return;
+    };
+
+    let ctrl_id = DeviceId::new("dir-t6udp-ctrl").unwrap();
+    let host_id = DeviceId::new("dir-t6udp-host").unwrap();
+    let ctrl_kp = DeviceKeypair::from_seed([161u8; 32]);
+    let host_kp = DeviceKeypair::from_seed([162u8; 32]);
+    let host_pk = host_kp.public_key_bytes();
+
+    let (mut ctrl_sig, mut host_sig, ctrl_grant, host_grant, caller_pk, granted_scope) =
+        establish_grants(
+            &sig_url,
+            "sess-dir-t6udp",
+            &ctrl_id,
+            &host_id,
+            &ctrl_kp,
+            &host_kp,
+            SessionScope::Control,
+        )
+        .await;
+    assert_eq!(granted_scope, SessionScope::Control);
+
+    let mut ctrl_store = PeerIdentityStore::new();
+    let mut host_store = PeerIdentityStore::new();
+    let policy = ConnectPolicy {
+        direct_enabled: true,
+        tcp_direct_enabled: false,
+        hole_punch_enabled: true,
+        direct_timeout: Duration::from_secs(2),
+        ..ConnectPolicy::default()
+    };
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    let (ctrl_res, host_res) = tokio::join!(
+        SessionConnector::connect_as_controller(
+            &mut ctrl_sig,
+            &ctrl_grant,
+            &ctrl_kp,
+            PeerEndpoint {
+                id: &host_id,
+                ed25519_pub: &host_pk,
+            },
+            &mut ctrl_store,
+            &policy,
+        ),
+        SessionConnector::connect_as_host(
+            &mut host_sig,
+            &host_grant,
+            bind_addr,
+            None,
+            &host_kp,
+            PeerEndpoint {
+                id: &ctrl_id,
+                ed25519_pub: &caller_pk,
+            },
+            &mut host_store,
+            &policy,
+        ),
+    );
+
+    let mut ctrl_sess = ctrl_res.expect("controller UDP hole punch connect");
+    let mut host_sess = host_res.expect("host UDP hole punch connect");
+    assert_eq!(ctrl_sess.status.path, ConnectionPath::Direct);
+    assert_eq!(host_sess.status.path, ConnectionPath::Direct);
+    assert!(
+        ctrl_sess
+            .status
+            .endpoint
+            .as_deref()
+            .is_some_and(|ep| ep.starts_with("p2p-udp://")),
+        "expected p2p-udp:// endpoint, got {:?}",
+        ctrl_sess.status.endpoint
+    );
+
+    let large_frame: Vec<u8> = (0..32_768).map(|i| (i % 251) as u8).collect();
+    host_sess
+        .channel
+        .send_packet(&E2EPacket::Video(large_frame.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        ctrl_sess
+            .channel
+            .recv_packet(Duration::from_secs(3))
+            .await
+            .unwrap(),
+        E2EPacket::Video(large_frame)
+    );
+
+    ctrl_sess
+        .channel
+        .send_packet(&E2EPacket::Input(InputPacket {
+            seq: 1,
+            event: RemoteInputEvent::PointerButton {
+                button: PointerButton::Left,
+                pressed: true,
+            },
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        host_sess
+            .channel
+            .recv_packet(Duration::from_secs(2))
+            .await
+            .unwrap(),
+        E2EPacket::Input(InputPacket { seq: 1, .. })
+    ));
+
+    ctrl_sig
+        .send_session_end("sess-dir-t6udp", EndReason::UserEnded, "udp punch done")
+        .await
+        .unwrap();
+    let _ = ctrl_sess.channel.close().await;
+    let _ = host_sess.channel.close().await;
     let _ = ctrl_sig.close().await;
     let _ = host_sig.close().await;
 }

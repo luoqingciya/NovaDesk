@@ -1,6 +1,7 @@
 use crate::direct::{read_framed, write_framed};
 use crate::identity::DeviceKeypair;
 use crate::signaling::WsStream;
+use crate::udp_punch::{UdpFrameChannel, UdpFrameReader, UdpFrameWriter};
 use crate::TransportError;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -370,6 +371,7 @@ pub struct PeerEndpoint<'a> {
 enum ChannelStream {
     WebSocket(Box<WsStream>),
     DirectTcp(TcpStream),
+    DirectUdp(UdpFrameChannel),
 }
 
 impl ChannelStream {
@@ -380,6 +382,7 @@ impl ChannelStream {
                 .await
                 .map_err(|e| TransportError::WebSocket(e.to_string())),
             Self::DirectTcp(tcp) => write_framed(tcp, &data).await,
+            Self::DirectUdp(udp) => udp.send_binary(data).await,
         }
     }
 
@@ -398,6 +401,7 @@ impl ChannelStream {
                 Err(TransportError::Closed)
             }
             Self::DirectTcp(tcp) => read_framed(tcp).await,
+            Self::DirectUdp(udp) => udp.recv_binary().await,
         }
     }
 
@@ -410,6 +414,7 @@ impl ChannelStream {
                 let _ = tcp.shutdown().await;
                 Ok(())
             }
+            Self::DirectUdp(udp) => udp.close().await,
         }
     }
 }
@@ -460,6 +465,31 @@ impl EncryptedSessionChannel {
     ) -> Result<Self, TransportError> {
         Self::establish_stream(
             ChannelStream::DirectTcp(tcp),
+            ConnectionPath::Direct,
+            endpoint.into(),
+            session_id,
+            role,
+            local_keypair,
+            peer,
+            identity_store,
+            timeout,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn establish_over_udp(
+        udp: UdpFrameChannel,
+        endpoint: impl Into<String>,
+        session_id: &str,
+        role: SessionRole,
+        local_keypair: &DeviceKeypair,
+        peer: PeerEndpoint<'_>,
+        identity_store: &mut PeerIdentityStore,
+        timeout: Duration,
+    ) -> Result<Self, TransportError> {
+        Self::establish_stream(
+            ChannelStream::DirectUdp(udp),
             ConnectionPath::Direct,
             endpoint.into(),
             session_id,
@@ -592,6 +622,13 @@ impl EncryptedSessionChannel {
                     ChannelReader::DirectTcp(read_half),
                 )
             }
+            ChannelStream::DirectUdp(udp) => {
+                let (writer, reader) = udp.split();
+                (
+                    ChannelWriter::DirectUdp(writer),
+                    ChannelReader::DirectUdp(reader),
+                )
+            }
         };
         (
             EncryptedSessionSender {
@@ -611,11 +648,13 @@ impl EncryptedSessionChannel {
 enum ChannelWriter {
     WebSocket(Box<SplitSink<WsStream, Message>>),
     DirectTcp(OwnedWriteHalf),
+    DirectUdp(UdpFrameWriter),
 }
 
 enum ChannelReader {
     WebSocket(Box<SplitStream<WsStream>>),
     DirectTcp(OwnedReadHalf),
+    DirectUdp(UdpFrameReader),
 }
 
 pub struct EncryptedSessionSender {
@@ -646,6 +685,7 @@ impl EncryptedSessionSender {
                 .await
                 .map_err(|e| TransportError::WebSocket(e.to_string())),
             ChannelWriter::DirectTcp(tcp) => write_framed(tcp, &frame).await,
+            ChannelWriter::DirectUdp(udp) => udp.send_binary(frame).await,
         }
     }
 
@@ -664,6 +704,7 @@ impl EncryptedSessionSender {
                 let _ = tcp.shutdown().await;
                 Ok(())
             }
+            ChannelWriter::DirectUdp(udp) => udp.close().await,
         }
     }
 }
@@ -693,6 +734,7 @@ impl EncryptedSessionReceiver {
                 got.ok_or(TransportError::Closed)?
             }
             ChannelReader::DirectTcp(tcp) => read_framed(tcp).await?,
+            ChannelReader::DirectUdp(udp) => udp.recv_binary().await?,
         };
         self.cipher.decrypt_frame(&raw)
     }

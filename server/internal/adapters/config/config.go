@@ -16,6 +16,9 @@ import (
 
 type Config struct {
 	ListenAddr            string
+	StunListenAddr        string
+	TLSCertFile           string
+	TLSKeyFile            string
 	ShutdownTimeout       time.Duration
 	LogLevel              string
 	LeaseTTL              time.Duration
@@ -34,6 +37,9 @@ type Config struct {
 func LoadFromEnv(defaultAddr string) Config {
 	return Config{
 		ListenAddr:            envOrDefault("NOVADESK_LISTEN_ADDR", defaultAddr),
+		StunListenAddr:        strings.TrimSpace(os.Getenv("NOVADESK_STUN_LISTEN_ADDR")),
+		TLSCertFile:           strings.TrimSpace(os.Getenv("NOVADESK_TLS_CERT_FILE")),
+		TLSKeyFile:            strings.TrimSpace(os.Getenv("NOVADESK_TLS_KEY_FILE")),
 		ShutdownTimeout:       durationEnvOrDefault("NOVADESK_SHUTDOWN_TIMEOUT", 10*time.Second),
 		LogLevel:              envOrDefault("NOVADESK_LOG_LEVEL", "info"),
 		LeaseTTL:              durationEnvOrDefault("NOVADESK_LEASE_TTL", 60*time.Second),
@@ -46,7 +52,7 @@ func LoadFromEnv(defaultAddr string) Config {
 		VoucherVerifyKeyFile:  os.Getenv("NOVADESK_VOUCHER_VERIFY_KEY_FILE"),
 		PairWaitTimeout:       durationEnvOrDefault("NOVADESK_PAIR_WAIT_TIMEOUT", 15*time.Second),
 		RelayMaxBytesPerSec:   int64EnvOrDefault("NOVADESK_RELAY_MAX_BYTES_PER_SEC", 20*1024*1024),
-		Version:               envOrDefault("NOVADESK_VERSION", "0.1.0-Alpha.2"),
+		Version:               envOrDefault("NOVADESK_VERSION", "0.1.0-Alpha.4"),
 	}
 }
 

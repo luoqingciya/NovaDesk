@@ -400,10 +400,7 @@ impl AppState {
         signal_url: &str,
         local_device_id: Option<&str>,
     ) -> Result<ClientSnapshot, String> {
-        let trimmed_url = signal_url.trim();
-        if !(trimmed_url.starts_with("ws://") || trimmed_url.starts_with("wss://")) {
-            return Err("Signaling URL must start with ws:// or wss://".to_string());
-        }
+        let normalized_url = normalize_signal_url(signal_url)?;
         let next_id = match local_device_id {
             Some(raw) if !raw.trim().is_empty() => {
                 let norm = normalize_device_id_input(raw);
@@ -420,7 +417,7 @@ impl AppState {
             ) {
                 return Err("End active session before changing server configuration".to_string());
             }
-            guard.config.signal_url = trimmed_url.to_string();
+            guard.config.signal_url = normalized_url.clone();
             if !next_id.is_empty() {
                 guard.config.device_id = next_id;
             }
@@ -428,7 +425,7 @@ impl AppState {
             guard.snapshot(&self.logs)
         };
         self.logs
-            .push(format!("Server config updated -> {trimmed_url}"));
+            .push(format!("Server config updated -> {normalized_url}"));
         let _ = self.reconnect_signal_sync();
         self.emit_snapshot();
         Ok(snap)
@@ -992,7 +989,7 @@ impl AppState {
                                 grant.relay_url = rewrite_relay_url_host_if_loopback(&grant.relay_url, signal_url);
                                 if let Some(host_p) = pending_host.take() {
                                     if host_p.session_id == grant.session_id {
-                                        match self.establish_host_data_plane(sig, &grant, host_p).await {
+                                        match self.establish_host_data_plane(sig, signal_url, &grant, host_p).await {
                                             Ok(handles) => {
                                                 active = Some(handles);
                                             }
@@ -1015,7 +1012,7 @@ impl AppState {
                                 }
                                 if let Some(ctrl_p) = pending_ctrl.take() {
                                     if ctrl_p.session_id == grant.session_id {
-                                        match self.establish_controller_data_plane(sig, &grant, ctrl_p).await {
+                                        match self.establish_controller_data_plane(sig, signal_url, &grant, ctrl_p).await {
                                             Ok(handles) => {
                                                 active = Some(handles);
                                             }
@@ -1399,6 +1396,7 @@ impl AppState {
     async fn establish_host_data_plane(
         self: &Arc<Self>,
         sig: &mut SignalingClient,
+        signal_url: &str,
         grant: &pb::RelayGrant,
         mut pending: PendingHostGrant,
     ) -> Result<ActiveSessionHandles, String> {
@@ -1406,7 +1404,10 @@ impl AppState {
             let guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
             (guard.config.keypair(), guard.config.identity_store())
         };
-        let policy = ConnectPolicy::default();
+        let policy = ConnectPolicy {
+            stun_servers: derive_stun_servers(signal_url),
+            ..ConnectPolicy::default()
+        };
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let established = match SessionConnector::connect_as_host(
             sig,
@@ -1624,6 +1625,7 @@ impl AppState {
     async fn establish_controller_data_plane(
         self: &Arc<Self>,
         sig: &mut SignalingClient,
+        signal_url: &str,
         grant: &pb::RelayGrant,
         pending: PendingControllerGrant,
     ) -> Result<ActiveSessionHandles, String> {
@@ -1636,7 +1638,10 @@ impl AppState {
             let guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
             (guard.config.keypair(), guard.config.identity_store())
         };
-        let policy = ConnectPolicy::default();
+        let policy = ConnectPolicy {
+            stun_servers: derive_stun_servers(signal_url),
+            ..ConnectPolicy::default()
+        };
         let established = SessionConnector::connect_as_controller(
             sig,
             grant,
@@ -1896,28 +1901,123 @@ fn pb_end_reason_to_domain(r: i32) -> EndReason {
     }
 }
 
+/// Normalizes user-entered signaling endpoints, allowing bare domains
+/// (`desk.example.com`), `https://`/`http://`, IPv4, bracketed/raw IPv6, and full `ws://`/`wss://` URLs.
+pub fn normalize_signal_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Signaling URL must not be empty".to_string());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("Signaling URL must not contain whitespace".to_string());
+    }
+
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("wss://") {
+        ("wss", r)
+    } else if let Some(r) = trimmed.strip_prefix("ws://") {
+        ("ws", r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        ("wss", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("ws", r)
+    } else if let Some((other, _)) = trimmed.split_once("://") {
+        return Err(format!("Unsupported URL scheme: {other}"));
+    } else {
+        // Bare host/domain or IPv6 literal without scheme
+        if trimmed.parse::<IpAddr>().is_ok() && trimmed.contains(':') {
+            return Ok(format!("ws://[{trimmed}]:18081/ws/v1"));
+        }
+        let (auth, _) = match trimmed.find('/') {
+            Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+            None => (trimmed, ""),
+        };
+        let (host, port) =
+            split_host_port(auth).ok_or_else(|| "Invalid signaling server address".to_string())?;
+        let is_ip_or_local =
+            host == "localhost" || host.starts_with('[') || host.parse::<IpAddr>().is_ok();
+        let inferred_scheme = if is_ip_or_local || port == Some("18081") {
+            "ws"
+        } else {
+            "wss"
+        };
+        let default_rest = if is_ip_or_local && port.is_none() {
+            if trimmed.contains('/') {
+                let (a, p) = trimmed.split_once('/').unwrap();
+                return Ok(format!("{inferred_scheme}://{a}:18081/{p}"));
+            }
+            return Ok(format!("{inferred_scheme}://{trimmed}:18081/ws/v1"));
+        } else {
+            trimmed
+        };
+        (inferred_scheme, default_rest)
+    };
+
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let (host, _port) = split_host_port(authority)
+        .ok_or_else(|| "Signaling server host must not be empty".to_string())?;
+    if host.is_empty() {
+        return Err("Signaling server host must not be empty".to_string());
+    }
+    let normalized_path = if path.is_empty() || path == "/" {
+        "/ws/v1"
+    } else {
+        path
+    };
+    Ok(format!("{scheme}://{authority}{normalized_path}"))
+}
+
+/// Derives STUN server endpoints for NAT hole punching: prefers the NovaDesk Signal host's
+/// built-in UDP STUN responder (`:3478`), plus public fallback STUN servers when non-loopback.
+pub fn derive_stun_servers(signal_url: &str) -> Vec<String> {
+    let Some(host) = extract_url_host(signal_url) else {
+        return Vec::new();
+    };
+    let mut servers = vec![format!("{host}:3478")];
+    if !is_loopback_host(&host) {
+        servers.push("stun.cloudflare.com:3478".to_string());
+        servers.push("stun.miwifi.com:3478".to_string());
+    }
+    servers
+}
+
 /// Rewrites `ws(s)://127.0.0.1:<port>/...` or `localhost` in `relay_url` to the host
-/// used in `signal_url` when `signal_url` points to a non-loopback address.
+/// used in `signal_url` when `signal_url` points to a non-loopback address (including domains & IPv6).
 pub fn rewrite_relay_url_host_if_loopback(relay_url: &str, signal_url: &str) -> String {
-    let Some(sig_host) = extract_url_host(signal_url) else {
+    let Some((sig_auth, _)) = split_scheme_authority_path(signal_url) else {
         return relay_url.to_string();
     };
-    if is_loopback_host(&sig_host) {
+    let (sig_scheme, sig_authority) = sig_auth;
+    let Some((sig_host, sig_port)) = split_host_port(sig_authority) else {
+        return relay_url.to_string();
+    };
+    if is_loopback_host(sig_host) {
         return relay_url.to_string();
     }
     let Some((scheme_rest, path)) = split_scheme_authority_path(relay_url) else {
         return relay_url.to_string();
     };
-    let (scheme, authority) = scheme_rest;
+    let (relay_scheme, authority) = scheme_rest;
     let Some((relay_host, relay_port)) = split_host_port(authority) else {
         return relay_url.to_string();
     };
     if !is_loopback_host(relay_host) {
         return relay_url.to_string();
     }
+    let out_scheme = if sig_scheme.eq_ignore_ascii_case("wss") {
+        "wss"
+    } else {
+        relay_scheme
+    };
+    // When Caddy/Nginx terminates wss:// on default port 443, relay runs behind the same domain /ws/relay/v1.
+    if out_scheme == "wss" && sig_port.is_none() {
+        return format!("wss://{sig_host}{path}");
+    }
     match relay_port {
-        Some(port) => format!("{scheme}://{sig_host}:{port}{path}"),
-        None => format!("{scheme}://{sig_host}{path}"),
+        Some(port) => format!("{out_scheme}://{sig_host}:{port}{path}"),
+        None => format!("{out_scheme}://{sig_host}{path}"),
     }
 }
 
@@ -1945,7 +2045,8 @@ fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
     }
     match authority.rsplit_once(':') {
         Some((h, p)) if !h.is_empty() && !p.is_empty() => Some((h, Some(p))),
-        _ => Some((authority, None)),
+        _ if !authority.is_empty() => Some((authority, None)),
+        _ => None,
     }
 }
 
@@ -1961,6 +2062,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normalizes_domain_https_ipv4_and_ipv6_signal_urls() {
+        assert_eq!(
+            normalize_signal_url("desk.example.com").unwrap(),
+            "wss://desk.example.com/ws/v1"
+        );
+        assert_eq!(
+            normalize_signal_url("https://desk.example.com").unwrap(),
+            "wss://desk.example.com/ws/v1"
+        );
+        assert_eq!(
+            normalize_signal_url("http://192.168.1.50:18081").unwrap(),
+            "ws://192.168.1.50:18081/ws/v1"
+        );
+        assert_eq!(
+            normalize_signal_url("192.168.1.50").unwrap(),
+            "ws://192.168.1.50:18081/ws/v1"
+        );
+        assert_eq!(
+            normalize_signal_url("2001:db8::1").unwrap(),
+            "ws://[2001:db8::1]:18081/ws/v1"
+        );
+        assert_eq!(
+            normalize_signal_url("wss://desk.example.com:8443/custom/ws").unwrap(),
+            "wss://desk.example.com:8443/custom/ws"
+        );
+        assert!(normalize_signal_url("   ").is_err());
+        assert!(normalize_signal_url("wss://bad host/ws/v1").is_err());
+    }
+
+    #[test]
     fn rewrites_loopback_relay_host_to_remote_signal_host() {
         assert_eq!(
             rewrite_relay_url_host_if_loopback(
@@ -1971,10 +2102,46 @@ mod tests {
         );
         assert_eq!(
             rewrite_relay_url_host_if_loopback(
+                "ws://127.0.0.1:18082/ws/relay/v1",
+                "wss://desk.example.com/ws/v1"
+            ),
+            "wss://desk.example.com/ws/relay/v1"
+        );
+        assert_eq!(
+            rewrite_relay_url_host_if_loopback(
+                "ws://127.0.0.1:18082/ws/relay/v1",
+                "wss://desk.example.com:18081/ws/v1"
+            ),
+            "wss://desk.example.com:18082/ws/relay/v1"
+        );
+        assert_eq!(
+            rewrite_relay_url_host_if_loopback(
+                "ws://127.0.0.1:18082/ws/relay/v1",
+                "ws://[2001:db8::1]:18081/ws/v1"
+            ),
+            "ws://[2001:db8::1]:18082/ws/relay/v1"
+        );
+        assert_eq!(
+            rewrite_relay_url_host_if_loopback(
                 "wss://relay.example.com/ws/relay/v1",
                 "wss://signal.example.com/ws/v1"
             ),
             "wss://relay.example.com/ws/relay/v1"
+        );
+    }
+
+    #[test]
+    fn derives_stun_servers_from_signal_url() {
+        assert_eq!(
+            derive_stun_servers("ws://127.0.0.1:18081/ws/v1"),
+            vec!["127.0.0.1:3478".to_string()]
+        );
+        let domain_stuns = derive_stun_servers("wss://desk.example.com/ws/v1");
+        assert_eq!(domain_stuns[0], "desk.example.com:3478");
+        assert!(domain_stuns.iter().any(|s| s == "stun.cloudflare.com:3478"));
+        assert_eq!(
+            derive_stun_servers("ws://[2001:db8::1]:18081/ws/v1")[0],
+            "[2001:db8::1]:3478"
         );
     }
 }

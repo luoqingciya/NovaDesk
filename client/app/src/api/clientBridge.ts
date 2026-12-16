@@ -73,11 +73,64 @@ export interface TestBridgeHandle {
   bridge: ClientBridge;
   sentInputs: RemoteInputEvent[];
   pushIncomingCall(callerId: string, scope: SessionScope): void;
-  pushRemoteAccept(grantedScope: SessionScope, path?: "direct" | "relay"): void;
+  pushRemoteAccept(
+    grantedScope: SessionScope,
+    path?: "direct" | "relay",
+    customEndpoint?: string,
+  ): void;
   pushRemoteReject(): void;
   pushPeerRevokeControl(): void;
   pushVideoFrame(frame: VideoFrameMessage): void;
   pushOnlineState(online: boolean): void;
+}
+
+export function normalizeTestSignalUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) {
+    throw new Error("Signaling URL must not be empty or contain whitespace");
+  }
+  let scheme: "ws" | "wss";
+  let rest: string;
+  if (trimmed.startsWith("wss://")) {
+    scheme = "wss";
+    rest = trimmed.slice(6);
+  } else if (trimmed.startsWith("ws://")) {
+    scheme = "ws";
+    rest = trimmed.slice(5);
+  } else if (trimmed.startsWith("https://")) {
+    scheme = "wss";
+    rest = trimmed.slice(8);
+  } else if (trimmed.startsWith("http://")) {
+    scheme = "ws";
+    rest = trimmed.slice(7);
+  } else if (trimmed.includes("://")) {
+    throw new Error("Unsupported URL scheme");
+  } else {
+    const slashIdx = trimmed.indexOf("/");
+    const auth = slashIdx >= 0 ? trimmed.slice(0, slashIdx) : trimmed;
+    const isIpOrLocal =
+      auth === "localhost" ||
+      auth.startsWith("localhost:") ||
+      auth.startsWith("[") ||
+      /^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(auth) ||
+      (auth.includes(":") && !/\.\w+:\d+$/.test(auth));
+    scheme = isIpOrLocal || auth.endsWith(":18081") ? "ws" : "wss";
+    if (isIpOrLocal && !auth.includes(":") && !auth.startsWith("[")) {
+      rest = `${auth}:18081${slashIdx >= 0 ? trimmed.slice(slashIdx) : "/ws/v1"}`;
+    } else if (auth.includes(":") && !auth.startsWith("[") && /^\d/.test(auth) && auth.split(":").length > 2) {
+      rest = `[${trimmed}]:18081/ws/v1`;
+    } else {
+      rest = trimmed;
+    }
+  }
+  const slashIdx = rest.indexOf("/");
+  const authority = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+  const path = slashIdx >= 0 ? rest.slice(slashIdx) : "";
+  if (!authority) {
+    throw new Error("Signaling server host must not be empty");
+  }
+  const normalizedPath = !path || path === "/" ? "/ws/v1" : path;
+  return `${scheme}://${authority}${normalizedPath}`;
 }
 
 /**
@@ -144,11 +197,8 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
       return structuredClone(state);
     },
     async updateServerConfig(signalUrl, localDeviceId) {
-      const trimmed = signalUrl.trim();
-      if (!(trimmed.startsWith("ws://") || trimmed.startsWith("wss://"))) {
-        throw new Error("Signaling URL must start with ws:// or wss://");
-      }
-      state.signal_url = trimmed;
+      const normalized = normalizeTestSignalUrl(signalUrl);
+      state.signal_url = normalized;
       if (localDeviceId && localDeviceId.trim()) {
         const cleanId = localDeviceId.replace(/\s+/g, "");
         if (!validPeer(cleanId)) {
@@ -156,7 +206,7 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
         }
         state.local_device_id = cleanId;
       }
-      return emit(`Server config updated -> ${trimmed}`);
+      return emit(`Server config updated -> ${normalized}`);
     },
     async reconnectSignal() {
       state.signal_state = { kind: "connected" };
@@ -401,7 +451,7 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
       };
       emit(`Incoming call from ${callerId}`);
     },
-    pushRemoteAccept(grantedScope, path = "direct") {
+    pushRemoteAccept(grantedScope, path = "direct", customEndpoint) {
       if (state.session.kind !== "calling") {
         throw new Error("not calling");
       }
@@ -417,14 +467,14 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
         path === "direct"
           ? {
               path: "direct",
-              endpoint: "192.168.1.42:45123",
+              endpoint: customEndpoint ?? "192.168.1.42:45123",
               fallback_reason: null,
               rtt_ms: 4,
               short_auth_code: "A1B2-C3D4",
             }
           : {
               path: "relay",
-              endpoint: "ws://127.0.0.1:18082/ws/relay/v1",
+              endpoint: customEndpoint ?? "ws://127.0.0.1:18082/ws/relay/v1",
               fallback_reason: "direct_timeout",
               rtt_ms: 28,
               short_auth_code: "A1B2-C3D4",

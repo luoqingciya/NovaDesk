@@ -1,8 +1,9 @@
 use crate::TransportError;
 use novadesk_protocol::pb;
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -59,15 +60,28 @@ fn map_tcp_io_err(err: std::io::Error) -> TransportError {
     }
 }
 
-/// Discovers the primary outbound LAN IP without transmitting any packets by querying
-/// a UDP socket's route selection.
+/// Returns true if an IPv6 address is in the Global Unicast `2000::/3` range.
+pub fn is_global_unicast_v6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xe000) == 0x2000
+}
+
+/// Returns true if an IPv6 address is a Unique Local Address (`fc00::/7`).
+pub fn is_ula_v6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn is_link_local_v6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// Discovers the primary outbound IPv4 LAN IP without transmitting packets.
 pub fn discover_local_lan_ip() -> Option<IpAddr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     for target in ["192.0.2.1:80", "8.8.8.8:80"] {
         if sock.connect(target).is_ok() {
             if let Ok(addr) = sock.local_addr() {
                 let ip = addr.ip();
-                if !ip.is_unspecified() {
+                if !ip.is_unspecified() && !ip.is_loopback() {
                     return Some(ip);
                 }
             }
@@ -76,9 +90,59 @@ pub fn discover_local_lan_ip() -> Option<IpAddr> {
     None
 }
 
+/// Discovers routable local IPv6 addresses (Global Unicast `2000::/3` and ULA `fc00::/7`)
+/// without transmitting packets by querying kernel route selection.
+pub fn discover_local_ipv6_ips(extra_probe: Option<SocketAddr>) -> Vec<IpAddr> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let Ok(sock) = UdpSocket::bind("[::]:0") else {
+        return found;
+    };
+
+    let mut targets: Vec<SocketAddr> = vec![
+        "[2001:4860:4860::8888]:80".parse().unwrap(),
+        "[2606:4700:4700::1111]:80".parse().unwrap(),
+        "[fd00::1]:80".parse().unwrap(),
+    ];
+    if let Some(extra) = extra_probe {
+        if extra.is_ipv6() {
+            targets.insert(0, extra);
+        }
+    }
+
+    for target in targets {
+        if sock.connect(target).is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                if let IpAddr::V6(v6) = local.ip() {
+                    if !v6.is_unspecified()
+                        && !v6.is_loopback()
+                        && !v6.is_multicast()
+                        && !is_link_local_v6(v6)
+                        && v6.to_ipv4_mapped().is_none()
+                    {
+                        let ip = IpAddr::V6(v6);
+                        if seen.insert(ip) {
+                            found.push(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Prefer 2000::/3 Global Unicast over ULA
+    found.sort_by_key(|ip| match ip {
+        IpAddr::V6(v6) if is_global_unicast_v6(*v6) => 0u8,
+        IpAddr::V6(v6) if is_ula_v6(*v6) => 1u8,
+        _ => 2u8,
+    });
+    found
+}
+
 pub struct DirectListener {
     listener: TcpListener,
     local_addr: SocketAddr,
+    secondary_v6: Option<(TcpListener, SocketAddr)>,
 }
 
 impl DirectListener {
@@ -89,9 +153,23 @@ impl DirectListener {
         let local_addr = listener
             .local_addr()
             .map_err(|e| TransportError::DirectFailed(format!("local_addr failed: {e}")))?;
+
+        let secondary_v6 = if addr.ip().is_unspecified() && addr.is_ipv4() {
+            match TcpListener::bind("[::]:0").await {
+                Ok(v6_ln) => match v6_ln.local_addr() {
+                    Ok(v6_addr) => Some((v6_ln, v6_addr)),
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             listener,
             local_addr,
+            secondary_v6,
         })
     }
 
@@ -99,30 +177,86 @@ impl DirectListener {
         self.local_addr
     }
 
+    pub fn v6_local_addr(&self) -> Option<SocketAddr> {
+        self.secondary_v6.as_ref().map(|(_, addr)| *addr)
+    }
+
     pub fn candidates(&self) -> Vec<pb::DirectCandidate> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        // IPv6 candidates on secondary dual-stack listener
+        if let Some((_, v6_addr)) = &self.secondary_v6 {
+            let v6_port = u32::from(v6_addr.port());
+            for ip in discover_local_ipv6_ips(None) {
+                let prio = match ip {
+                    IpAddr::V6(v6) if is_global_unicast_v6(v6) => 140,
+                    _ => 110,
+                };
+                if seen.insert((ip.to_string(), v6_port)) {
+                    out.push(pb::DirectCandidate {
+                        ip: ip.to_string(),
+                        port: v6_port,
+                        transport: "tcp".to_string(),
+                        kind: pb::CandidateKind::Host as i32,
+                        priority: prio,
+                    });
+                }
+            }
+        }
+
+        // Primary socket candidate (IPv4 LAN or explicit bind address such as [::1] / 127.0.0.1)
         let port = u32::from(self.local_addr.port());
-        let ip = if self.local_addr.ip().is_unspecified() {
-            discover_local_lan_ip()
-                .filter(|candidate| !candidate.is_loopback())
-                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        let primary_ip = if self.local_addr.ip().is_unspecified() {
+            if self.local_addr.is_ipv6() {
+                discover_local_ipv6_ips(None)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(IpAddr::V6(Ipv6Addr::LOCALHOST))
+            } else {
+                discover_local_lan_ip().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            }
         } else {
             self.local_addr.ip()
         };
-        vec![pb::DirectCandidate {
-            ip: ip.to_string(),
-            port,
-            transport: "tcp".to_string(),
-            kind: pb::CandidateKind::Host as i32,
-            priority: 100,
-        }]
+        let primary_prio = match primary_ip {
+            IpAddr::V6(v6) if is_global_unicast_v6(v6) => 140,
+            IpAddr::V6(_) => 135,
+            IpAddr::V4(_) => 120,
+        };
+        if seen.insert((primary_ip.to_string(), port)) {
+            out.push(pb::DirectCandidate {
+                ip: primary_ip.to_string(),
+                port,
+                transport: "tcp".to_string(),
+                kind: pb::CandidateKind::Host as i32,
+                priority: primary_prio,
+            });
+        }
+
+        out.sort_by_key(|c| Reverse(c.priority));
+        out.truncate(16);
+        out
     }
 
     pub async fn accept(&self) -> Result<(TcpStream, SocketAddr), TransportError> {
-        let (stream, addr) = self
-            .listener
-            .accept()
-            .await
-            .map_err(|e| TransportError::DirectFailed(format!("accept failed: {e}")))?;
+        let (stream, addr) = match &self.secondary_v6 {
+            Some((v6_ln, _)) => {
+                tokio::select! {
+                    res = self.listener.accept() => {
+                        res.map_err(|e| TransportError::DirectFailed(format!("accept failed: {e}")))?
+                    }
+                    res = v6_ln.accept() => {
+                        res.map_err(|e| TransportError::DirectFailed(format!("accept v6 failed: {e}")))?
+                    }
+                }
+            }
+            None => self
+                .listener
+                .accept()
+                .await
+                .map_err(|e| TransportError::DirectFailed(format!("accept failed: {e}")))?,
+        };
         let _ = stream.set_nodelay(true);
         Ok((stream, addr))
     }

@@ -4,7 +4,7 @@
 
 > **快速导航**：[核心特性](#核心特性与安全边界) · [平台矩阵与包名](#平台支持与包名规范) · [发行产物命名](#发行产物命名规范与镜像地址) · [服务端部署（在线/离线）](#1-部署自托管-signal-与-relay-服务端在线--离线) · [客户端体验](#2-本地源码运行或下载体验客户端) · [更新日志](CHANGELOG.md)
 
-**当前基线：`v0.1.0-Alpha.2`**：已完成 M0–M6 核心能力、中英文双语完整本地化、桌面系统托盘驻留、全新品牌图标、Android 已签名 APK 构建流水线以及**在线 / 离线双模式**服务端生产部署套件。
+**当前主线**：已完成真实端到端远程桌面画面采集与键鼠控制、**IPv6 P2P 直连 + UDP NAT 打洞（内置 STUN）**、**域名 / 自定义 SSL 证书 `wss://` 连接**、中英文双语完整本地化、桌面系统托盘驻留、Android 已签名 APK 构建以及**功能对等的在线 / 离线双模式**服务端生产部署套件。
 
 ## 核心特性与安全边界
 
@@ -21,8 +21,12 @@
   - Windows 与 Linux 桌面端默认在系统托盘创建常驻图标，提供“显示主窗口 / 隐藏到托盘 / 退出”右键菜单（随界面语言实时更新），并支持“关闭窗口时驻留托盘”开关。
 - **Android 严格仅主控端与已签名 APK 构建**：
   - Android 端编译期与服务端双重禁止作为被控端或共享屏幕；`AndroidManifest.xml` 仅申请 `INTERNET` 与 `ACCESS_NETWORK_STATE`，并通过 [build_android_apk.sh](scripts/release/build_android_apk.sh) 在发布流水线中输出已签名的 `arm64` APK。
-- **在线 + 离线双模式生产级服务端部署**：
-  - 支持在线部署（GHCR 预构建镜像 + 可选 Caddy 自动 HTTPS/WSS 或 Systemd 原生服务）与空气隔离离线部署（自带静态二进制 + Docker 离线镜像包 + `SHA256SUMS` 校验 + 无 Root 便携进程模式），配套 `novadesk-ctl` 运维工具。
+- **IPv6 P2P 直连、UDP NAT 打洞与无感中继回落**：
+  - 支持双栈 IPv6 Global Unicast / LAN TCP 直连竞速，并内置基于 RFC 5389（`signal` UDP `:3478`）+ 公共 STUN 的对称 UDP NAT 打洞与 SACK 可靠有序分片传输；仅在对称型 NAT 或严格防火墙阻断时无缝切换至加密中继。
+- **支持域名、反代与自有 SSL 证书（`ws://` / `wss://`）**：
+  - 客户端设置页直接输入裸域名（如 `desk.example.com`）即可自动规范化为 `wss://desk.example.com/ws/v1`，服务端同时支持 Caddy 自动免费证书、Nginx/1Panel 前置反代与 `--tls custom` 原生挂载自有 PEM 证书。
+- **在线 + 离线全功能对等服务端部署**：
+  - 支持在线部署（GHCR 预构建镜像 + 可选 Caddy 自动 HTTPS/WSS 或 Systemd 原生服务）与空气隔离离线部署（自带静态二进制 + Docker 离线镜像包 + `SHA256SUMS` 校验 + 无 Root 便携进程模式），两者共享相同的域名、自定义 SSL、STUN 与 `novadesk-ctl` 运维能力。
 
 ## 平台支持与包名规范
 
@@ -55,13 +59,13 @@
 flowchart LR
     Controller["主控端（Windows / Linux / Android）"]
     Host["被控端（Windows / Linux）"]
-    Signal["Go 信令服务 signal (/ws/v1)"]
+    Signal["Go 信令 + STUN 服务 signal (/ws/v1, UDP :3478)"]
     Relay["Go 中继服务 relay (/ws/relay/v1)"]
 
-    Controller <-->|"1. Ed25519 认证注册 / Call / CandidateOffer / RelayGrant"| Signal
-    Host <-->|"1. Ed25519 认证注册 / CallResponse / CandidateOffer / RelayGrant"| Signal
-    Controller <-->|"2a. LAN 优先直连 TCP + NDK1 握手 + ChaCha20 密文"| Host
-    Controller <-->|"2b. 受限网络回退: 签名凭证 + 仅密文转发"| Relay
+    Controller <-->|"1. Ed25519 注册 / 呼叫 / 双向 CandidateOffer / STUN"| Signal
+    Host <-->|"1. Ed25519 注册 / 应答 / 双向 CandidateOffer / STUN"| Signal
+    Controller <-->|"2a. IPv6 P2P / LAN TCP / UDP NAT 打洞直连 + ChaCha20 密文"| Host
+    Controller <-->|"2b. 对称 NAT 回落: 签名凭证 + 仅密文转发"| Relay
     Relay <-->|"2b. 密文双向转发"| Host
 ```
 
@@ -97,36 +101,46 @@ NovaDesk/
 
 ### 1. 部署自托管 `signal` 与 `relay` 服务端（在线 / 离线）
 
-- **在线部署（推荐：Docker + 可选自动 HTTPS/WSS，或 Systemd）**：
+- **在线部署（支持 Caddy 自动免费 SSL / 自有证书 `--tls custom` / Systemd）**：
 
 ```bash
-# 带 Caddy 自动申请 Let's Encrypt HTTPS/WSS 证书（暴露 :80/:443）：
+# 方式 A：绑定公网域名 + Caddy 自动申请 HTTPS/WSS 证书（暴露 :80/:443 与 :3478/udp）：
 ./deploy/online/install.sh \
   --runtime docker \
   --domain desk.example.com \
   --tls auto \
-  --version v0.1.0-Alpha.2 \
+  --version v0.1.0-Alpha.4 \
   --non-interactive
 
-# 本地源码 Compose 快速验证（开发/测试）：
+# 方式 B：直接传入自己的 SSL 证书（阿里云/腾讯云/Let's Encrypt fullchain.pem + privkey.pem）：
+./deploy/online/install.sh \
+  --runtime docker \
+  --domain desk.example.com \
+  --tls custom \
+  --tls-cert /path/to/fullchain.pem \
+  --tls-key /path/to/privkey.pem \
+  --version v0.1.0-Alpha.4 \
+  --non-interactive
+
+# 方式 C：本地源码 Compose 快速验证（开发/测试）：
 ./scripts/deploy/gen-keys.sh ./deploy/docker/keys
 cp deploy/docker/.env.example deploy/docker/.env
 docker compose -f deploy/docker/compose.yaml --env-file deploy/docker/.env up -d --build
 ```
 
-- **离线部署（内网 / 断网环境）**：
+- **离线部署（内网 / 断网环境，与在线功能完全对等）**：
 
 ```bash
-# 联网机打包完整离线包（或直接从 GitHub Release 下载 NovaDesk-server-offline-<version>-linux-amd64.tar.gz）：
-./scripts/deploy/build-offline-bundle.sh --version v0.1.0-Alpha.2 --with-docker-images
+# 联网机打包完整离线包（或从 GitHub Release 下载 NovaDesk-server-offline-<version>-linux-amd64.tar.gz）：
+./scripts/deploy/build-offline-bundle.sh --version v0.1.0-Alpha.4 --with-docker-images
 
-# 离线服务器解压并一键安装（支持 --runtime docker | systemd | binary）：
-tar -xzf NovaDesk-server-offline-0.1.0-Alpha.2-linux-amd64.tar.gz
-cd NovaDesk-server-offline-0.1.0-Alpha.2-linux-amd64
-sudo ./install-offline.sh --runtime docker --public-host <内网IP>
+# 离线服务器解压并一键安装（支持 --runtime docker | systemd | binary，支持 --domain 与 --tls custom）：
+tar -xzf NovaDesk-server-offline-0.1.0-Alpha.4-linux-amd64.tar.gz
+cd NovaDesk-server-offline-0.1.0-Alpha.4-linux-amd64
+sudo ./install-offline.sh --runtime docker --public-host <内网IP或域名>
 ```
 
-详细配置对比、端口要求与 `novadesk-ctl` 日常管理命令请参见 [服务端部署指南（在线 + 离线）](deploy/README.md)、[Docker Compose 说明](deploy/docker/README.md) 与 [运维手册](docs/operations.md)。
+包含**防火墙放行、Nginx/1Panel 反代配置、自有 SSL 证书挂载、IPv6/STUN 验证与客户端连接速查表**的完整教程请见 [服务端部署完整指南（在线 + 离线）](deploy/README.md)、[Docker Compose 说明](deploy/docker/README.md) 与 [运维手册](docs/operations.md)。
 
 ### 2. 本地源码运行或下载体验客户端
 
@@ -222,9 +236,10 @@ cd client && cargo fmt --all -- --check && cargo clippy --workspace --all-target
 
 ## 当前已知范围与限制
 
-1. 首版采用单节点内存态维护在线租约与等待配对记录，服务端重启后客户端需重新发起注册。
-2. 暂不包含 macOS 构建、文件传输、远程音频、剪贴板同步与无人值守访问。
-3. 局域网直连基于 TCP 候选协商，暂不包含跨 NAT UDP/STUN/TURN 打洞穿透；无法直连时自动回退签名凭证中继。
-4. 真机长时间多网络切换与各厂商桌面 Wayland Portal 兼容性仍在随 Alpha 版本持续验证中。
+1. 首版采用单节点内存态维护在线租约与等待配对记录，服务端重启后客户端会自动重新注册；断网前保存的 TOFU 对端身份不会丢失。
+2. 暂不包含 macOS 构建、文件传输、远程音频、剪贴板同步与无人值守（无确认弹窗）访问。
+3. 严苛对称型 NAT（Symmetric NAT）或完全阻断 UDP 的企业防火墙环境会按安全策略自动切换至签名凭证加密中继。
+4. 客户端 `wss://` 默认校验证书链与公共根证书库（`webpki-roots`），请勿使用自签名叶子证书直接暴露 `wss://`（公信 CA 签发的 `fullchain.pem` 均可正常连接）。
+5. 真机长时间多网络切换与各厂商桌面 Wayland Portal 兼容性仍在随 Alpha 版本持续验证中。
 
 许可证见 [AGPLv3](LICENSE)。

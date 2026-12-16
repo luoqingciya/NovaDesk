@@ -40,3 +40,10 @@ func TestHealthzReadyzAndInfo(t *testing.T) {
 		t.Fatalf("expected service=signal, got %v", body["service"])
 	}
 }
+
+func TestWithTLSStoresCertPaths(t *testing.T) {
+	srv := New("relay", ":0", "0.1.0-Alpha.4", nil, nil).WithTLS("/tmp/server.crt", "/tmp/server.key")
+	if srv.tlsCertFile != "/tmp/server.crt" || srv.tlsKeyFile != "/tmp/server.key" {
+		t.Fatalf("unexpected tls config: cert=%q key=%q", srv.tlsCertFile, srv.tlsKeyFile)
+	}
+}
