@@ -170,12 +170,19 @@ python3 scripts/release/verify_release.py \
   --expected-version v0.1.0-Alpha.2
 ```
 
-仓库维护者在 PR 合并进 `main` 后，可通过推送受保护标签触发 [Release 工作流](.github/workflows/release.yml)（自动从 [CHANGELOG.md](CHANGELOG.md) 提取更新说明并发布全平台产物与 `SHA256SUMS.txt`）：
+仓库维护者可通过以下**任意一种方式**触发 [Release 工作流](.github/workflows/release.yml)（自动校验产物、从 [CHANGELOG.md](CHANGELOG.md) 提取更新说明并发布全平台安装器、`SHA256SUMS.txt` 与 GHCR 镜像）：
+
+1. **方式一：合并发版 PR 自动发版（推荐）**
+   - 创建专门的发版 PR（更新 `CHANGELOG.md` 新增 `## [v<version>] - YYYY-MM-DD` 章节并将 `[Unreleased]` 内容归档其中）；
+   - 将该 PR 分支命名为 `release/v<version>`（例如 `release/v0.1.0-Alpha.5`），**或**为 PR 打上 `release` 标签；
+   - PR 合并前会自动运行 `validate-release-pr` 校验分支版本号与 `CHANGELOG.md` 一致且不重复；合入 `main` 后由 [release-on-pr.yml](.github/workflows/release-on-pr.yml) 自动创建并推送 Tag，随即触发全平台构建与 GitHub Release 发布。
+
+2. **方式二：手动推送受保护版本标签（兜底方式）**
 
 ```bash
 git checkout main && git pull --ff-only git@github.com:luoqingciya/NovaDesk.git main
-git tag -a v0.1.0-Alpha.3 -m "NovaDesk v0.1.0-Alpha.3"
-git push git@github.com:luoqingciya/NovaDesk.git refs/tags/v0.1.0-Alpha.3
+git tag -a v0.1.0-Alpha.5 -m "NovaDesk v0.1.0-Alpha.5"
+git push git@github.com:luoqingciya/NovaDesk.git refs/tags/v0.1.0-Alpha.5
 ```
 
 ## 文档与验收报告索引

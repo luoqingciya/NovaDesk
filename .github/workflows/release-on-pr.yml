@@ -1,0 +1,76 @@
+name: Release on PR Merge
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, closed]
+
+permissions:
+  contents: read
+
+jobs:
+  validate-release-pr:
+    if: >-
+      github.event.action != 'closed' &&
+      (startsWith(github.head_ref, 'release/') || contains(github.event.pull_request.labels.*.name, 'release'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate release PR version & CHANGELOG.md
+        run: |
+          set -euo pipefail
+          git fetch --tags origin
+          HAS_LABEL="${{ contains(github.event.pull_request.labels.*.name, 'release') }}"
+          TAG="$(python3 scripts/release/resolve_pr_release.py \
+            --changelog CHANGELOG.md \
+            --branch "${{ github.head_ref }}" \
+            --has-release-label "${HAS_LABEL}")"
+          echo "Validated pending release PR for tag: ${TAG}"
+
+  prepare-release:
+    if: >-
+      github.event.action == 'closed' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (startsWith(github.head_ref, 'release/') || contains(github.event.pull_request.labels.*.name, 'release'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      commit_sha: ${{ steps.tag.outputs.commit_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - name: Resolve version and push annotated release tag
+        id: tag
+        run: |
+          set -euo pipefail
+          git fetch --tags origin
+          HAS_LABEL="${{ contains(github.event.pull_request.labels.*.name, 'release') }}"
+          MERGE_SHA="${{ github.event.pull_request.merge_commit_sha }}"
+          TAG="$(python3 scripts/release/resolve_pr_release.py \
+            --changelog CHANGELOG.md \
+            --branch "${{ github.head_ref }}" \
+            --has-release-label "${HAS_LABEL}")"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TAG}" "${MERGE_SHA}" -m "NovaDesk ${TAG}"
+          git push origin "refs/tags/${TAG}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=${MERGE_SHA}" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: prepare-release
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.prepare-release.outputs.tag }}
+      commit_sha: ${{ needs.prepare-release.outputs.commit_sha }}
+    secrets: inherit
