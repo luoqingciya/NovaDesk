@@ -10,13 +10,13 @@ import (
 )
 
 const (
-	stunHeaderSize         = 20
-	stunMagicCookie uint32 = 0x2112A442
-	stunMsgBindingReq      = 0x0001
-	stunMsgBindingResp     = 0x0101
-	stunAttrXorMappedAddr  = 0x0020
-	stunFamilyIPv4         = 0x01
-	stunFamilyIPv6         = 0x02
+	stunHeaderSize               = 20
+	stunMagicCookie       uint32 = 0x2112A442
+	stunMsgBindingReq            = 0x0001
+	stunMsgBindingResp           = 0x0101
+	stunAttrXorMappedAddr        = 0x0020
+	stunFamilyIPv4               = 0x01
+	stunFamilyIPv6               = 0x02
 )
 
 // Server implements a lightweight RFC 5389 STUN Binding responder over dual-stack UDP

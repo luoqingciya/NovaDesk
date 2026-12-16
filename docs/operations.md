@@ -1,6 +1,6 @@
 # NovaDesk 运维、升级、回滚与故障排查手册
 
-本手册面向自托管部署与跨平台客户端的日常运维（支持 `v0.1.0-Alpha.2` 及后续发布版本）。关于在线与离线安装入口的详细说明，请参阅 [服务端部署指南](../deploy/README.md)。
+本手册面向自托管部署与跨平台客户端的日常运维（支持 `v0.1.0-Alpha.2` 及后续发布版本）。关于分场景详细安装教程，请参阅 [服务端部署完整指南](../deploy/README.md)。
 
 ## 1. 服务端密钥持久化与重启稳定性
 
@@ -13,14 +13,22 @@
    ```
 3. 重启或轮换后通过 `novadesk-ctl doctor`（或请求 `/info`）核验：
    - `signal` 与 `relay` 的 `voucher_key_fingerprint` 必须完全一致且重启后不发生意外漂移；
-   - `active_sessions` / `active_leases` / `active_relays` 均为健康基线状态。
-4. 客户端重新上线：由于首版服务端租约与等待配对记录保存在进程内存中，服务端重启后已断开的客户端需重新执行 `Hello` + `RegisterRequest`（携带本地 Ed25519 密钥证明）即可恢复寻址能力，原有 TOFU 对端身份无需重新配对。
+   - `active_sessions` / `active_leases` / `active_relays` 均为健康基线状态；若开启 STUN，可检查 `stun_listen_addr`（默认 `:3478`）。
+4. 客户端重新上线：由于首版服务端租约与等待配对记录保存在进程内存中，服务端重启后已断开的客户端会自动重连并重新执行 `Hello` + `RegisterRequest`（携带本地 Ed25519 密钥证明）恢复寻址能力，原有 TOFU 对端身份无需重新配对。
 
-## 2. 服务端部署、升级与回滚
+## 2. TLS 证书更新与续期
+
+1. **`--tls auto`（Caddy）模式**：Caddy 自动完成 Let's Encrypt 证书续期与热加载，无需人工重启。
+2. **`--tls custom` 自有证书模式**：
+   - 将新证书（`fullchain.pem`）和私钥（`privkey.pem`）覆盖至安装目录下的 `certs/server.crt` 与 `certs/server.key`（Docker/Binary 默认为 `/opt/novadesk/certs/`；Systemd 为 `/etc/novadesk/certs/` 并保持 `chown novadesk:novadesk` 与私钥 `0600`）。
+   - 执行 `sudo novadesk-ctl restart` 使新证书生效，并自动通过 `doctor` 检查服务可用性。
+3. **前置 Nginx / 1Panel 反代模式**：在 Nginx / 面板侧更新站点证书并 `nginx -s reload` 即可，NovaDesk 服务端无需重启。
+
+## 3. 服务端部署、升级与回滚
 
 1. **生产环境部署**：
-   - 在线环境建议使用 `deploy/online/install.sh`（基于 `deploy/docker/compose.prod.yaml` 拉取 `ghcr.io/luoqingciya/novadesk/{signal,relay}`，可选叠加 `compose.tls.yaml` 启用自动 HTTPS/WSS）。
-   - 内网断网环境建议使用 `NovaDesk-server-offline-<version>-linux-<arch>.tar.gz` 离线交付包及 `install-offline.sh`（支持 `docker` / `systemd` / 无 Root `binary`）。
+   - 在线环境建议使用 `deploy/online/install.sh`（支持 `--runtime docker` / `systemd`，以及 `--tls auto` / `--tls custom` / 前置反代 `--relay-public-url`）。
+   - 内网断网环境建议使用 `NovaDesk-server-offline-<version>-linux-<arch>.tar.gz` 离线交付包及 `install-offline.sh`（同样支持 `--domain`、`--tls custom`、`--relay-public-url` 及 `docker` / `systemd` / 无 Root `binary`）。
    - 开发验证环境可参考 [Docker Compose 说明](../deploy/docker/README.md)。
 2. **版本升级**：
    - 升级前先记录当前 `/info` 中的 `version` 与 `voucher_key_fingerprint`。
@@ -28,7 +36,7 @@
 3. **版本回滚**：
    - 若升级后出现协议不兼容或连接异常，保持当前密钥文件与环境变量不变，将镜像标签或二进制回退至上一已验收版本并重启，复核 `novadesk-ctl doctor` 与客户端重连日志。
 
-## 3. 客户端安装、校验与卸载
+## 4. 客户端安装、校验与卸载
 
 1. **下载校验**：正式发布及发布候选产物均附带 `SHA256SUMS.txt` 与 `release-manifest.json`。部署或分发前可执行：
    ```bash
@@ -37,7 +45,7 @@
      --manifest release-manifest.json \
      --checksums SHA256SUMS.txt \
      --artifacts-dir ./artifacts \
-     --expected-version v0.1.0-Alpha.2
+     --expected-version v0.1.0-Alpha.4
    ```
 2. **桌面端（Windows / Linux）**：
    - Windows 使用 `NovaDesk-<version>-windows-x64-setup.exe`（NSIS）或 `NovaDesk-<version>-windows-x64.msi` 安装、升级与系统“应用与功能”卸载。
@@ -45,12 +53,14 @@
 3. **移动端（Android）**：
    - 使用已签名 `NovaDesk-<version>-android-arm64.apk` 安装；仅支持作为主控端，清单仅请求 `INTERNET` 与 `ACCESS_NETWORK_STATE`，不包含任何录屏或无障碍权限。
 
-## 4. 常见故障排查
+## 5. 常见故障排查
 
 | 现象 | 排查要点 | 处理建议 |
 | --- | --- | --- |
+| 域名填上后无法连接 `wss://` | 1. 证书缺少中间 CA；2. 使用了自签名证书；3. Nginx 漏配 WebSocket 升级头 | 1. 改传完整 `fullchain.pem`；2. 使用公信 CA（如 Let's Encrypt/云厂商免费 DV）；3. 为 `/ws/v1` 和 `/ws/relay/v1` 配置 `Upgrade`、`Connection` 与 `proxy_read_timeout 3600s` |
+| 控制请求已同意但提示无法连接中继 | `NOVADESK_RELAY_PUBLIC_URL` 仍为内网 IP 或 `ws://`（而页面走的是 `wss://` 反代） | 若前置反代在 443，确保传入 `--relay-public-url wss://<你的域名>/ws/relay/v1`；或确认服务端 `:18082` 已对客户端可达 |
+| 无法 P2P 打洞，每次都走加密中继 | 1. UDP `3478`（STUN）被防火墙/安全组拦截；2. 对端处于对称 NAT（Symmetric NAT）；3. 双方未开通 IPv6 | 确认服务器防火墙与云安全组放行 `3478/udp` 并核验 `/info` 中 `stun_listen_addr`；对称 NAT 环境下自动走加密中继属正常保护行为 |
 | 中继认证报错 `invalid_voucher` | `signal` 与 `relay` `/info` 中的 `voucher_key_fingerprint` 不一致或系统时钟偏差 | 运行 `novadesk-ctl doctor` 检查双端公钥对齐情况与 NTP 时钟 |
-| 无法直连，每次都回退到中继 | 防火墙阻止 TCP 入站、跨 NAT 或 `CandidateOffer` 候选端口不可达 | 确认主机局域网防火墙放行或接受加密中继回退；检查 `/info` 确认中继正常 |
 | 呼叫返回 `hosting_not_supported` | 目标设备为 Android 仅主控端或注册能力未开启 `can_host` | 仅可从主控端发起呼叫指向 Windows/Linux 桌面端 |
 | Wayland 下升级或重连提示重新选屏 | 桌面环境回收恢复令牌、会话类型变更（仅查看 <-> 控制）或权限被撤销 | 按系统弹窗重新授权，或清除本地恢复令牌文件后重连 |
-| 客户端重启服务端后未恢复 | 客户端未在断线后重新执行 `Hello` + `RegisterRequest` | 触发客户端重连流程或重启客户端进程 |
+| 客户端重启服务端后未恢复 | 客户端未在断线后重新执行 `Hello` + `RegisterRequest` | 点击设置页「立即重连」或等待客户端自动退避重连 |
