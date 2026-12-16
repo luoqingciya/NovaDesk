@@ -10,6 +10,7 @@ if str(RELEASE_DIR) not in sys.path:
 
 from build_manifest import generate_manifest, parse_image_spec  # noqa: E402
 from extract_changelog import extract_notes  # noqa: E402
+from resolve_pr_release import resolve_pr_release_tag  # noqa: E402
 from verify_release import verify_release  # noqa: E402
 
 
@@ -106,6 +107,43 @@ class ReleaseManifestTests(unittest.TestCase):
         fallback = extract_notes(sample, "v9.9.9", "abcdef1234567890")
         self.assertIn("NovaDesk v9.9.9 (commit `abcdef1`).", fallback)
         self.assertNotIn("Bilingual zh-CN and en-US UI", fallback)
+
+    def test_resolve_pr_release_tag_validations(self):
+        sample = (
+            "# Changelog\n\n"
+            "## [Unreleased]\n\n"
+            "## [v0.1.0-Alpha.5] - 2026-12-16\n\n"
+            "### Added\n"
+            "- Automated PR-merge release workflow\n"
+        )
+        # Branch release/vX matches CHANGELOG
+        self.assertEqual(
+            resolve_pr_release_tag(sample, "release/v0.1.0-Alpha.5", False, {"v0.1.0-Alpha.4"}),
+            "v0.1.0-Alpha.5",
+        )
+        # Branch release/X (no v prefix) normalizes to vX
+        self.assertEqual(
+            resolve_pr_release_tag(sample, "release/0.1.0-Alpha.5", False, set()),
+            "v0.1.0-Alpha.5",
+        )
+        # Arbitrary branch with 'release' label resolves from CHANGELOG
+        self.assertEqual(
+            resolve_pr_release_tag(sample, "chore/prep-release", True, set()),
+            "v0.1.0-Alpha.5",
+        )
+        # Mismatch between branch version and CHANGELOG top version fails
+        with self.assertRaises(ValueError):
+            resolve_pr_release_tag(sample, "release/v0.1.0-Alpha.6", False, set())
+        # Duplicate existing tag fails
+        with self.assertRaises(ValueError):
+            resolve_pr_release_tag(sample, "release/v0.1.0-Alpha.5", False, {"v0.1.0-Alpha.5"})
+        # Missing release branch and label fails
+        with self.assertRaises(ValueError):
+            resolve_pr_release_tag(sample, "feat/docs-only", False, set())
+        # Empty release notes body fails
+        empty_body = "# Changelog\n\n## [Unreleased]\n\n## [v0.1.0-Alpha.5] - 2026-12-16\n\n"
+        with self.assertRaises(ValueError):
+            resolve_pr_release_tag(empty_body, "release/v0.1.0-Alpha.5", True, set())
 
 
 if __name__ == "__main__":
