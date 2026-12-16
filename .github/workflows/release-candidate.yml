@@ -185,11 +185,17 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           REQUIRE_RELEASE_SIGNING: "false"
         run: |
+          set -euo pipefail
+          export NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          TOOLCHAIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="${TOOLCHAIN}/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="${TOOLCHAIN}/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android24-clang"
+          test -x "${CC_aarch64_linux_android}"
           python3 scripts/ci/check_android_manifest.py
           cd client
           cargo check -p novadesk-domain -p novadesk-application -p novadesk-protocol -p novadesk-media -p novadesk-platform-android -p novadesk-transport --target aarch64-linux-android
           cd ..
-          export NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
           VERSION="${{ inputs.version }}"
           OUT_DIR="dist-rc/android"
           ANDROID_TARGET="aarch64"
