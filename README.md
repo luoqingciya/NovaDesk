@@ -109,7 +109,7 @@ NovaDesk/
   --runtime docker \
   --domain desk.example.com \
   --tls auto \
-  --version v0.1.0-Alpha.4 \
+  --version v0.1.0-Alpha.5 \
   --non-interactive
 
 # 方式 B：直接传入自己的 SSL 证书（阿里云/腾讯云/Let's Encrypt fullchain.pem + privkey.pem）：
@@ -119,7 +119,7 @@ NovaDesk/
   --tls custom \
   --tls-cert /path/to/fullchain.pem \
   --tls-key /path/to/privkey.pem \
-  --version v0.1.0-Alpha.4 \
+  --version v0.1.0-Alpha.5 \
   --non-interactive
 
 # 方式 C：本地源码 Compose 快速验证（开发/测试）：
@@ -132,11 +132,11 @@ docker compose -f deploy/docker/compose.yaml --env-file deploy/docker/.env up -d
 
 ```bash
 # 联网机打包完整离线包（或从 GitHub Release 下载 NovaDesk-server-offline-<version>-linux-amd64.tar.gz）：
-./scripts/deploy/build-offline-bundle.sh --version v0.1.0-Alpha.4 --with-docker-images
+./scripts/deploy/build-offline-bundle.sh --version v0.1.0-Alpha.5 --with-docker-images
 
 # 离线服务器解压并一键安装（支持 --runtime docker | systemd | binary，支持 --domain 与 --tls custom）：
-tar -xzf NovaDesk-server-offline-0.1.0-Alpha.4-linux-amd64.tar.gz
-cd NovaDesk-server-offline-0.1.0-Alpha.4-linux-amd64
+tar -xzf NovaDesk-server-offline-0.1.0-Alpha.5-linux-amd64.tar.gz
+cd NovaDesk-server-offline-0.1.0-Alpha.5-linux-amd64
 sudo ./install-offline.sh --runtime docker --public-host <内网IP或域名>
 ```
 
