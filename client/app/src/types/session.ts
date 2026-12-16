@@ -2,24 +2,47 @@ export type PlatformKind = "linux" | "windows" | "android";
 export type SessionScope = "view_only" | "control";
 export type SessionRole = "controller" | "host";
 export type ScaleMode = "fit" | "actual" | "stretch";
+export type VideoQuality = "smooth" | "balanced" | "sharp";
 export type Orientation = "portrait" | "landscape";
+export type PointerButton = "left" | "right" | "middle";
+
 export type AppLifecycleState =
   | "foreground"
   | "background"
   | "disconnected"
   | "reconnecting";
+
 export type ConnectionPath =
   | "disconnected"
   | "negotiating_direct"
   | "direct"
   | "fallback_to_relay"
   | "relay";
+
 export type EndReason =
   | "user_ended"
   | "revoked"
   | "timeout"
   | "peer_offline"
   | "protocol_error";
+
+export type SignalConnectionState =
+  | { kind: "disconnected" }
+  | { kind: "connecting" }
+  | { kind: "connected" }
+  | { kind: "error"; message: string };
+
+export interface VideoStats {
+  width: number;
+  height: number;
+  fps: number;
+}
+
+export interface SavedDevice {
+  id: string;
+  alias: string;
+  last_connected_ms: number | null;
+}
 
 export interface DeviceCapabilities {
   can_control: boolean;
@@ -75,13 +98,51 @@ export interface MobileControlState {
 export interface ClientSnapshot {
   local_device_id: string;
   device_fingerprint: string;
+  signal_url: string;
+  signal_state: SignalConnectionState;
   online: boolean;
   scale_mode: ScaleMode;
+  video_quality: VideoQuality;
+  video_stats: VideoStats;
   connection: ConnectionStatus;
   mobile: MobileControlState;
   capabilities: DeviceCapabilities;
   session: SessionState;
+  saved_devices: SavedDevice[];
   activity_log: string[];
   close_to_tray: boolean;
   locale: string;
+}
+
+export type RemoteInputEvent =
+  | {
+      kind: "pointer_move";
+      norm_x: number;
+      norm_y: number;
+      monitor_id: number;
+    }
+  | {
+      kind: "pointer_button";
+      button: PointerButton;
+      pressed: boolean;
+    }
+  | {
+      kind: "pointer_scroll";
+      dx: number;
+      dy: number;
+    }
+  | {
+      kind: "key";
+      code: number;
+      pressed: boolean;
+    }
+  | {
+      kind: "release_all";
+    };
+
+export interface VideoFrameMessage {
+  srcWidth: number;
+  srcHeight: number;
+  ptsMs: number;
+  jpegBytes: Uint8Array;
 }

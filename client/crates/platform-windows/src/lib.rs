@@ -14,9 +14,19 @@ pub struct WindowsHostCapabilities {
     pub notes: String,
 }
 
+#[cfg(target_os = "windows")]
+fn ensure_dpi_aware() {
+    use std::sync::Once;
+    static DPI_ONCE: Once = Once::new();
+    DPI_ONCE.call_once(|| unsafe {
+        let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
+    });
+}
+
 pub fn probe_capabilities() -> WindowsHostCapabilities {
     #[cfg(target_os = "windows")]
     {
+        ensure_dpi_aware();
         let width = unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
                 windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
@@ -51,6 +61,7 @@ pub fn probe_capabilities() -> WindowsHostCapabilities {
 pub fn enumerate_topology() -> DisplayTopology {
     #[cfg(target_os = "windows")]
     {
+        ensure_dpi_aware();
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
             SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -99,9 +110,10 @@ pub fn enumerate_topology() -> DisplayTopology {
 }
 
 /// Captures frames on Windows via GDI BitBlt when an interactive desktop exists,
-/// or falls back cleanly to a deterministic test pattern in headless Session 0 CI.
+/// optionally falling back to a test pattern in headless Session 0 CI.
 pub struct WindowsScreenCapture {
     fallback: TestPatternFrameSource,
+    allow_fallback: bool,
     active: bool,
 }
 
@@ -109,6 +121,15 @@ impl WindowsScreenCapture {
     pub fn new(width: u32, height: u32) -> Self {
         Self {
             fallback: TestPatternFrameSource::new(width, height),
+            allow_fallback: true,
+            active: true,
+        }
+    }
+
+    pub fn new_live() -> Self {
+        Self {
+            fallback: TestPatternFrameSource::new(1280, 720),
+            allow_fallback: false,
             active: true,
         }
     }
@@ -129,7 +150,11 @@ impl FrameSource for WindowsScreenCapture {
                 return Ok(frame);
             }
         }
-        self.fallback.capture_frame()
+        if self.allow_fallback {
+            self.fallback.capture_frame()
+        } else {
+            Err("Windows GDI screen capture unavailable (no interactive desktop)".to_string())
+        }
     }
 
     fn stop(&mut self) {
@@ -171,11 +196,13 @@ impl HostInputInjector for WindowsInputInjector {
 
 #[cfg(target_os = "windows")]
 fn send_windows_input(event: &RemoteInputEvent, topology: &DisplayTopology) -> Result<(), String> {
+    ensure_dpi_aware();
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+        MOUSEINPUT,
     };
 
     let build_mouse = |mi: MOUSEINPUT| INPUT {
@@ -232,9 +259,9 @@ fn send_windows_input(event: &RemoteInputEvent, topology: &DisplayTopology) -> R
         }
         RemoteInputEvent::PointerScroll { dx, dy } => {
             let (flag, delta) = if *dy != 0 {
-                (MOUSEEVENTF_WHEEL, *dy as u32)
+                (MOUSEEVENTF_WHEEL, dy.saturating_mul(120) as u32)
             } else {
-                (MOUSEEVENTF_HWHEEL, *dx as u32)
+                (MOUSEEVENTF_HWHEEL, dx.saturating_mul(120) as u32)
             };
             build_mouse(MOUSEINPUT {
                 dx: 0,
@@ -245,13 +272,21 @@ fn send_windows_input(event: &RemoteInputEvent, topology: &DisplayTopology) -> R
                 dwExtraInfo: 0,
             })
         }
-        RemoteInputEvent::Key { code, pressed } => build_key(KEYBDINPUT {
-            wVk: *code as u16,
-            wScan: 0,
-            dwFlags: if *pressed { 0 } else { KEYEVENTF_KEYUP },
-            time: 0,
-            dwExtraInfo: 0,
-        }),
+        RemoteInputEvent::Key { code, pressed } => {
+            let is_extended =
+                matches!(*code, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0xA3 | 0xA5);
+            let mut flags = if *pressed { 0 } else { KEYEVENTF_KEYUP };
+            if is_extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            build_key(KEYBDINPUT {
+                wVk: *code as u16,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            })
+        }
         RemoteInputEvent::ReleaseAll => return Ok(()),
     };
 
@@ -267,17 +302,36 @@ fn send_windows_input(event: &RemoteInputEvent, topology: &DisplayTopology) -> R
 
 #[cfg(target_os = "windows")]
 fn try_capture_gdi() -> Option<RawFrame> {
+    ensure_dpi_aware();
     use std::time::{SystemTime, UNIX_EPOCH};
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         SRCCOPY,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
 
     unsafe {
-        let width = GetSystemMetrics(SM_CXSCREEN);
-        let height = GetSystemMetrics(SM_CYSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        let (vx, vy, width, height) = if vw > 0 && vh > 0 {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                vw,
+                vh,
+            )
+        } else {
+            (
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN),
+            )
+        };
         if width <= 0 || height <= 0 {
             return None;
         }
@@ -297,7 +351,7 @@ fn try_capture_gdi() -> Option<RawFrame> {
             return None;
         }
         let old = SelectObject(mem_dc, bmp);
-        let blt_ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, 0, 0, SRCCOPY);
+        let blt_ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, vx, vy, SRCCOPY);
         let mut out = None;
         if blt_ok != 0 {
             let mut bmi: BITMAPINFO = std::mem::zeroed();

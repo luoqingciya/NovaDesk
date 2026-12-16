@@ -263,6 +263,110 @@ body {
   flex-shrink: 0;
 }
 
+.uu-dot.is-connecting {
+  background: #f59e0b;
+}
+
+.uu-dot.is-offline {
+  background: var(--danger);
+}
+
+.warn-banner {
+  padding: 0.7rem 0.95rem;
+  border-radius: 8px;
+  border: 1px solid #d97706;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.uu-settings-form {
+  display: grid;
+  gap: 0.9rem;
+  max-width: 560px;
+}
+
+.uu-remote-stage-wrap {
+  display: grid;
+  grid-template-rows: auto minmax(320px, 62vh);
+  background: #080d16;
+}
+
+.uu-remote-stage-wrap:fullscreen {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.uu-canvas-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.45rem 0.85rem;
+  background: #0f1724;
+  border-bottom: 1px solid #223047;
+}
+
+.uu-canvas-hint {
+  font-size: var(--text-sm);
+  color: #a9bacf;
+}
+
+.uu-canvas-frame {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 320px;
+  overflow: hidden;
+  display: grid;
+}
+
+.uu-remote-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+  outline: none;
+}
+
+.uu-remote-canvas.is-interactive {
+  cursor: crosshair;
+}
+
+.uu-canvas-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 1.5rem;
+  text-align: center;
+  color: #cddaf0;
+  pointer-events: none;
+}
+
+.uu-host-sharing-box {
+  max-width: 520px;
+  display: grid;
+  gap: 0.85rem;
+  padding: 1rem;
+}
+
+.uu-host-sharing-box h3 {
+  margin: 0;
+  font-size: 1.15rem;
+}
+
+.uu-host-sharing-box p {
+  margin: 0;
+  color: #b7c5da;
+  font-size: var(--text-sm);
+}
+
 .uu-local-meta {
   font-size: var(--text-sm);
   color: var(--text-muted);

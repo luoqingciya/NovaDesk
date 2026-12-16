@@ -4,14 +4,14 @@ use std::cmp::Reverse;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
 const MAX_DIRECT_FRAME_LEN: usize = 16 * 1024 * 1024;
 
-pub(crate) async fn write_framed(
-    stream: &mut TcpStream,
+pub(crate) async fn write_framed<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     data: &[u8],
 ) -> Result<(), TransportError> {
     if data.len() > MAX_DIRECT_FRAME_LEN {
@@ -30,7 +30,9 @@ pub(crate) async fn write_framed(
     stream.flush().await.map_err(map_tcp_io_err)
 }
 
-pub(crate) async fn read_framed(stream: &mut TcpStream) -> Result<Vec<u8>, TransportError> {
+pub(crate) async fn read_framed<R: AsyncRead + Unpin>(
+    stream: &mut R,
+) -> Result<Vec<u8>, TransportError> {
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)

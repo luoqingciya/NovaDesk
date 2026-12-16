@@ -7,6 +7,13 @@ license.workspace = true
 [dependencies]
 novadesk-domain = { path = "../domain" }
 novadesk-host = { path = "../host" }
+novadesk-media = { path = "../media" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+futures-util = { workspace = true }
+tokio = { workspace = true }
+x11rb = { version = "0.13", features = ["xtest", "randr"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

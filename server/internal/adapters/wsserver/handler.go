@@ -333,12 +333,17 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, resp.SessionId, mapDomainErrorCode(respErr), respErr.Error()))
 				continue
 			}
+			var calleePubKey []byte
+			if calleeLease, ok, leaseErr := h.svc.GetLease(ctx, rec.CalleeID); leaseErr == nil && ok {
+				calleePubKey = append([]byte(nil), calleeLease.PublicKey...)
+			}
 			forwarded := h.newEnvelope(&protocolv1.Envelope_CallResponse{
 				CallResponse: &protocolv1.CallResponse{
-					SessionId:    rec.SessionID,
-					Decision:     resp.Decision,
-					GrantedScope: resp.GrantedScope,
-					Reason:       resp.Reason,
+					SessionId:       rec.SessionID,
+					Decision:        resp.Decision,
+					GrantedScope:    resp.GrantedScope,
+					Reason:          resp.Reason,
+					CalleePublicKey: calleePubKey,
 				},
 			})
 			if !h.sendToDevice(rec.CallerID, forwarded) {

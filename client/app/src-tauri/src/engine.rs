@@ -1,0 +1,1980 @@
+use crate::config::{
+    encode_hex, normalize_device_id_input, PersistedConfig, SavedDevice, VideoQuality,
+};
+use crate::host_runtime::LiveHostRuntime;
+use novadesk_domain::{
+    CallDecision, ConnectionStatus, DeviceCapabilities, DeviceId, EndReason, RemoteInputEvent,
+    ScaleMode, SessionRole, SessionScope, SessionState,
+};
+#[cfg(not(target_os = "android"))]
+use novadesk_host::PressedInputTracker;
+use novadesk_media::codec::JpegVideoPacket;
+use novadesk_platform_android::{AppLifecycleState, Orientation, SoftKeyboardTranslator};
+use novadesk_protocol::pb;
+use novadesk_transport::{
+    ConnectPolicy, ControlPacket, E2EPacket, InputPacket, PeerEndpoint, SessionConnector,
+    SignalingClient, TransportError,
+};
+use rand_core::{OsRng, RngCore};
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::task::JoinHandle;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MobileControlState {
+    pub orientation: Orientation,
+    pub zoom: f64,
+    pub lifecycle: AppLifecycleState,
+    pub sticky_ctrl: bool,
+    pub sticky_alt: bool,
+}
+
+impl Default for MobileControlState {
+    fn default() -> Self {
+        Self {
+            orientation: Orientation::Portrait,
+            zoom: 1.0,
+            lifecycle: AppLifecycleState::Foreground,
+            sticky_ctrl: false,
+            sticky_alt: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SignalConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Error { message: String },
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct VideoStats {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClientSnapshot {
+    pub local_device_id: String,
+    pub device_fingerprint: String,
+    pub signal_url: String,
+    pub signal_state: SignalConnectionState,
+    pub online: bool,
+    pub scale_mode: ScaleMode,
+    pub video_quality: VideoQuality,
+    pub video_stats: VideoStats,
+    pub connection: ConnectionStatus,
+    pub mobile: MobileControlState,
+    pub capabilities: DeviceCapabilities,
+    pub session: SessionState,
+    pub saved_devices: Vec<SavedDevice>,
+    pub activity_log: Vec<String>,
+    pub close_to_tray: bool,
+    pub locale: String,
+}
+
+#[derive(Clone, Default)]
+pub struct LogSink {
+    entries: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl LogSink {
+    pub fn push(&self, message: impl Into<String>) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.push_front(message.into());
+            guard.truncate(30);
+        }
+    }
+
+    pub fn list(&self) -> Vec<String> {
+        self.entries
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+struct MutableState {
+    config: PersistedConfig,
+    config_path: Option<PathBuf>,
+    restore_store_path: Option<PathBuf>,
+    capabilities: DeviceCapabilities,
+    signal_state: SignalConnectionState,
+    scale_mode: ScaleMode,
+    video_stats: VideoStats,
+    connection: ConnectionStatus,
+    mobile: MobileControlState,
+    keyboard_translator: SoftKeyboardTranslator,
+    session: SessionState,
+}
+
+impl MutableState {
+    fn snapshot(&self, logs: &LogSink) -> ClientSnapshot {
+        let keypair = self.config.keypair();
+        let online = matches!(self.signal_state, SignalConnectionState::Connected);
+        ClientSnapshot {
+            local_device_id: self.config.device_id.clone(),
+            device_fingerprint: keypair.fingerprint(),
+            signal_url: self.config.signal_url.clone(),
+            signal_state: self.signal_state.clone(),
+            online,
+            scale_mode: self.scale_mode,
+            video_quality: self.config.video_quality,
+            video_stats: self.video_stats.clone(),
+            connection: self.connection.clone(),
+            mobile: self.mobile.clone(),
+            capabilities: self.capabilities.clone(),
+            session: self.session.clone(),
+            saved_devices: self.config.saved_devices.clone(),
+            activity_log: logs.list(),
+            close_to_tray: self.config.close_to_tray,
+            locale: self.config.locale.clone(),
+        }
+    }
+}
+
+enum EngineCommand {
+    Reconnect,
+    StartCall {
+        peer_id: String,
+        scope: SessionScope,
+        reply: oneshot::Sender<Result<ClientSnapshot, String>>,
+    },
+    AcceptCall {
+        session_id: String,
+        granted_scope: SessionScope,
+        reply: oneshot::Sender<Result<ClientSnapshot, String>>,
+    },
+    RejectCall {
+        session_id: String,
+        reply: oneshot::Sender<Result<ClientSnapshot, String>>,
+    },
+    RevokeControl {
+        reply: oneshot::Sender<Result<ClientSnapshot, String>>,
+    },
+    EndSession {
+        reason: EndReason,
+        reply: oneshot::Sender<Result<ClientSnapshot, String>>,
+    },
+    ChannelEnded {
+        session_id: String,
+        reason: EndReason,
+        detail: String,
+    },
+}
+
+struct HostRuntimeControl {
+    runtime: Arc<AsyncMutex<Option<LiveHostRuntime>>>,
+    granted_scope: Arc<Mutex<SessionScope>>,
+    input_enabled: Arc<AtomicBool>,
+    last_input_seq: Arc<AtomicU64>,
+    tracker: TrackerHandle,
+}
+
+#[derive(Clone)]
+struct TrackerHandle {
+    #[cfg(not(target_os = "android"))]
+    inner: Arc<Mutex<PressedInputTracker>>,
+}
+
+impl TrackerHandle {
+    fn new() -> Self {
+        Self {
+            #[cfg(not(target_os = "android"))]
+            inner: Arc::new(Mutex::new(PressedInputTracker::default())),
+        }
+    }
+
+    fn drain_releases(&self) -> Vec<RemoteInputEvent> {
+        #[cfg(not(target_os = "android"))]
+        {
+            self.inner
+                .lock()
+                .map(|mut t| t.drain_release_events())
+                .unwrap_or_default()
+        }
+        #[cfg(target_os = "android")]
+        {
+            Vec::new()
+        }
+    }
+
+    fn record(&self, event: &RemoteInputEvent) {
+        #[cfg(not(target_os = "android"))]
+        if let Ok(mut t) = self.inner.lock() {
+            t.record(event);
+        }
+        #[cfg(target_os = "android")]
+        let _ = event;
+    }
+}
+
+enum OutgoingControl {
+    Packet(E2EPacket),
+    Close,
+}
+
+struct ActiveSessionHandles {
+    session_id: String,
+    ctrl_tx: mpsc::UnboundedSender<OutgoingControl>,
+    tasks: Vec<JoinHandle<()>>,
+    host_ctrl: Option<HostRuntimeControl>,
+}
+
+struct PendingIncoming {
+    session_id: String,
+    caller_id: DeviceId,
+    caller_pubkey: Vec<u8>,
+    requested_scope: SessionScope,
+}
+
+struct PendingHostGrant {
+    session_id: String,
+    peer_id: DeviceId,
+    peer_pubkey: Vec<u8>,
+    granted_scope: SessionScope,
+    runtime: LiveHostRuntime,
+}
+
+struct PendingControllerGrant {
+    session_id: String,
+    peer_id: DeviceId,
+    peer_pubkey: Option<Vec<u8>>,
+    granted_scope: Option<SessionScope>,
+}
+
+pub struct AppState {
+    inner: Mutex<MutableState>,
+    logs: LogSink,
+    quitting: AtomicBool,
+    started: AtomicBool,
+    app_handle: Mutex<Option<AppHandle>>,
+    cmd_tx: Mutex<Option<mpsc::UnboundedSender<EngineCommand>>>,
+    video_channel: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
+    active_ctrl_tx: Mutex<Option<mpsc::UnboundedSender<OutgoingControl>>>,
+    ctrl_input_seq: AtomicU64,
+    quality_atomic: Arc<AtomicU8>,
+    fps_atomic: Arc<AtomicU32>,
+    res_w_atomic: Arc<AtomicU32>,
+    res_h_atomic: Arc<AtomicU32>,
+}
+
+impl AppState {
+    pub fn new_with_path(config_dir: Option<PathBuf>) -> Self {
+        let (config, config_path, restore_store_path) = match config_dir {
+            Some(dir) => {
+                let (cfg, path) = PersistedConfig::load_or_create(dir.join("config.json"));
+                (cfg, path, Some(dir.join("wayland_restore_tokens.json")))
+            }
+            None => (PersistedConfig::default(), None, None),
+        };
+        let fp = config.keypair().fingerprint();
+        let quality_u8 = encode_quality(config.video_quality);
+        let logs = LogSink::default();
+        logs.push(format!("Device {} ready ({fp})", config.device_id));
+
+        Self {
+            inner: Mutex::new(MutableState {
+                config,
+                config_path,
+                restore_store_path,
+                capabilities: DeviceCapabilities::for_current_target(),
+                signal_state: SignalConnectionState::Disconnected,
+                scale_mode: ScaleMode::Fit,
+                video_stats: VideoStats::default(),
+                connection: ConnectionStatus::disconnected(),
+                mobile: MobileControlState::default(),
+                keyboard_translator: SoftKeyboardTranslator::default(),
+                session: SessionState::Idle,
+            }),
+            logs,
+            quitting: AtomicBool::new(false),
+            started: AtomicBool::new(false),
+            app_handle: Mutex::new(None),
+            cmd_tx: Mutex::new(None),
+            video_channel: Arc::new(Mutex::new(None)),
+            active_ctrl_tx: Mutex::new(None),
+            ctrl_input_seq: AtomicU64::new(1),
+            quality_atomic: Arc::new(AtomicU8::new(quality_u8)),
+            fps_atomic: Arc::new(AtomicU32::new(0)),
+            res_w_atomic: Arc::new(AtomicU32::new(0)),
+            res_h_atomic: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    pub fn new() -> Self {
+        Self::new_with_path(None)
+    }
+
+    pub fn start(self: &Arc<Self>, app: AppHandle) {
+        if self.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(mut guard) = self.app_handle.lock() {
+            *guard = Some(app);
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        if let Ok(mut guard) = self.cmd_tx.lock() {
+            *guard = Some(tx);
+        }
+        let engine = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            engine.run_actor(rx).await;
+        });
+    }
+
+    pub fn emit_snapshot(&self) {
+        let snap = match self.get_snapshot_sync() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        if let Ok(guard) = self.app_handle.lock() {
+            if let Some(app) = guard.as_ref() {
+                let _ = app.emit("session-state-changed", &snap);
+                #[cfg(desktop)]
+                crate::refresh_tray_menu(app, &snap.locale, snap.online);
+            }
+        }
+    }
+
+    #[cfg(desktop)]
+    fn reveal_main_window(&self) {
+        if let Ok(guard) = self.app_handle.lock() {
+            if let Some(app) = guard.as_ref() {
+                crate::restore_main_window(app);
+            }
+        }
+    }
+
+    pub fn close_to_tray_enabled(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.config.close_to_tray)
+            .unwrap_or(false)
+    }
+
+    pub fn mark_quitting(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::SeqCst)
+    }
+
+    pub fn get_snapshot_sync(&self) -> Result<ClientSnapshot, String> {
+        let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+        guard.video_stats = VideoStats {
+            width: self.res_w_atomic.load(Ordering::Relaxed),
+            height: self.res_h_atomic.load(Ordering::Relaxed),
+            fps: self.fps_atomic.load(Ordering::Relaxed),
+        };
+        Ok(guard.snapshot(&self.logs))
+    }
+
+    pub fn attach_video_channel_sync(
+        &self,
+        channel: Channel<InvokeResponseBody>,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .video_channel
+            .lock()
+            .map_err(|_| "video channel lock poisoned")?;
+        *guard = Some(channel);
+        Ok(())
+    }
+
+    pub fn update_server_config_sync(
+        &self,
+        signal_url: &str,
+        local_device_id: Option<&str>,
+    ) -> Result<ClientSnapshot, String> {
+        let trimmed_url = signal_url.trim();
+        if !(trimmed_url.starts_with("ws://") || trimmed_url.starts_with("wss://")) {
+            return Err("Signaling URL must start with ws:// or wss://".to_string());
+        }
+        let next_id = match local_device_id {
+            Some(raw) if !raw.trim().is_empty() => {
+                let norm = normalize_device_id_input(raw);
+                DeviceId::new(norm).map_err(|e| e.to_string())?.to_string()
+            }
+            _ => String::new(),
+        };
+
+        let snap = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            if !matches!(
+                guard.session,
+                SessionState::Idle | SessionState::Ended { .. }
+            ) {
+                return Err("End active session before changing server configuration".to_string());
+            }
+            guard.config.signal_url = trimmed_url.to_string();
+            if !next_id.is_empty() {
+                guard.config.device_id = next_id;
+            }
+            guard.config.save_to(guard.config_path.as_deref())?;
+            guard.snapshot(&self.logs)
+        };
+        self.logs
+            .push(format!("Server config updated -> {trimmed_url}"));
+        let _ = self.reconnect_signal_sync();
+        self.emit_snapshot();
+        Ok(snap)
+    }
+
+    pub fn reconnect_signal_sync(&self) -> Result<ClientSnapshot, String> {
+        if let Ok(guard) = self.cmd_tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(EngineCommand::Reconnect);
+            }
+        }
+        self.get_snapshot_sync()
+    }
+
+    pub fn save_device_sync(&self, device_id: &str, alias: &str) -> Result<ClientSnapshot, String> {
+        let normalized = normalize_device_id_input(device_id);
+        let valid = DeviceId::new(normalized).map_err(|e| e.to_string())?;
+        let snap = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            guard
+                .config
+                .upsert_saved_device(valid.as_str(), Some(alias), None);
+            guard.config.save_to(guard.config_path.as_deref())?;
+            guard.snapshot(&self.logs)
+        };
+        self.logs.push(format!("Saved device {}", valid.as_str()));
+        self.emit_snapshot();
+        Ok(snap)
+    }
+
+    pub fn remove_device_sync(&self, device_id: &str) -> Result<ClientSnapshot, String> {
+        let normalized = normalize_device_id_input(device_id);
+        let snap = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            guard.config.remove_saved_device(&normalized);
+            guard.config.save_to(guard.config_path.as_deref())?;
+            guard.snapshot(&self.logs)
+        };
+        self.emit_snapshot();
+        Ok(snap)
+    }
+
+    pub fn set_scale_mode_sync(&self, mode: ScaleMode) -> Result<ClientSnapshot, String> {
+        let snap = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            guard.scale_mode = mode;
+            guard.snapshot(&self.logs)
+        };
+        self.logs.push(format!("Scale mode -> {mode:?}"));
+        self.emit_snapshot();
+        Ok(snap)
+    }
+
+    pub fn set_video_quality_sync(&self, quality: VideoQuality) -> Result<ClientSnapshot, String> {
+        self.quality_atomic
+            .store(encode_quality(quality), Ordering::Relaxed);
+        let snap = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            guard.config.video_quality = quality;
+            guard.config.save_to(guard.config_path.as_deref())?;
+            guard.snapshot(&self.logs)
+        };
+        self.logs.push(format!("Video quality -> {quality:?}"));
+        self.emit_snapshot();
+        Ok(snap)
+    }
+
+    pub fn set_close_to_tray_sync(&self, enabled: bool) -> Result<ClientSnapshot, String> {
+        let effective = if cfg!(target_os = "android") {
+            false
+        } else {
+            enabled
+        };
+        let snap = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            guard.config.close_to_tray = effective;
+            guard.config.save_to(guard.config_path.as_deref())?;
+            guard.snapshot(&self.logs)
+        };
+        self.logs.push(format!("Close to tray -> {effective}"));
+        self.emit_snapshot();
+        Ok(snap)
+    }
+
+    pub fn set_locale_sync(&self, locale: &str) -> Result<ClientSnapshot, String> {
+        let normalized = match locale.trim() {
+            "zh-CN" | "zh" => "zh-CN",
+            "en-US" | "en" => "en-US",
+            other => return Err(format!("unsupported locale: {other}")),
+        };
+        let snap = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            guard.config.locale = normalized.to_string();
+            guard.config.save_to(guard.config_path.as_deref())?;
+            guard.snapshot(&self.logs)
+        };
+        self.logs.push(format!("Locale -> {normalized}"));
+        self.emit_snapshot();
+        Ok(snap)
+    }
+
+    pub fn reset_session_sync(&self) -> Result<ClientSnapshot, String> {
+        let snap = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            if !matches!(
+                guard.session,
+                SessionState::Idle | SessionState::Ended { .. }
+            ) {
+                return Err("cannot reset active session before ending it".to_string());
+            }
+            guard.session = SessionState::Idle;
+            guard.connection = ConnectionStatus::disconnected();
+            guard.snapshot(&self.logs)
+        };
+        self.res_w_atomic.store(0, Ordering::Relaxed);
+        self.res_h_atomic.store(0, Ordering::Relaxed);
+        self.fps_atomic.store(0, Ordering::Relaxed);
+        self.emit_snapshot();
+        Ok(snap)
+    }
+
+    pub fn set_viewport_transform_sync(
+        &self,
+        orientation: Orientation,
+        zoom: f64,
+    ) -> Result<ClientSnapshot, String> {
+        let clamped_zoom = if zoom.is_finite() {
+            zoom.clamp(1.0, 5.0)
+        } else {
+            1.0
+        };
+        let snap = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            guard.mobile.orientation = orientation;
+            guard.mobile.zoom = clamped_zoom;
+            guard.snapshot(&self.logs)
+        };
+        self.emit_snapshot();
+        Ok(snap)
+    }
+
+    pub fn send_remote_input_sync(&self, event: RemoteInputEvent) -> Result<(), String> {
+        {
+            let guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            if !matches!(
+                guard.session,
+                SessionState::Active {
+                    role: SessionRole::Controller,
+                    input_enabled: true,
+                    ..
+                }
+            ) {
+                return Err("remote input blocked in read-only or inactive session".to_string());
+            }
+        }
+        let seq = self.ctrl_input_seq.fetch_add(1, Ordering::Relaxed);
+        let pkt = E2EPacket::Input(InputPacket { seq, event });
+        if let Ok(tx_guard) = self.active_ctrl_tx.lock() {
+            if let Some(tx) = tx_guard.as_ref() {
+                tx.send(OutgoingControl::Packet(pkt))
+                    .map_err(|_| "session input channel closed".to_string())?;
+                return Ok(());
+            }
+        }
+        Err("active session input channel not available".to_string())
+    }
+
+    pub fn release_all_inputs_sync(&self) -> Result<(), String> {
+        let is_ctrl = {
+            let guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            matches!(
+                guard.session,
+                SessionState::Active {
+                    role: SessionRole::Controller,
+                    ..
+                }
+            )
+        };
+        if !is_ctrl {
+            return Ok(());
+        }
+        let seq = self.ctrl_input_seq.fetch_add(1, Ordering::Relaxed);
+        let pkt = E2EPacket::Input(InputPacket {
+            seq,
+            event: RemoteInputEvent::ReleaseAll,
+        });
+        if let Ok(tx_guard) = self.active_ctrl_tx.lock() {
+            if let Some(tx) = tx_guard.as_ref() {
+                let _ = tx.send(OutgoingControl::Packet(pkt));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn send_soft_keyboard_text_sync(&self, text: &str) -> Result<ClientSnapshot, String> {
+        let events = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            if !matches!(
+                guard.session,
+                SessionState::Active {
+                    role: SessionRole::Controller,
+                    input_enabled: true,
+                    ..
+                }
+            ) {
+                return Err("remote input blocked in read-only or inactive session".to_string());
+            }
+            let evs = guard.keyboard_translator.translate_text(text);
+            guard.mobile.sticky_ctrl = false;
+            guard.mobile.sticky_alt = false;
+            evs
+        };
+
+        let count = events.len();
+        if let Ok(tx_guard) = self.active_ctrl_tx.lock() {
+            let tx = tx_guard
+                .as_ref()
+                .ok_or_else(|| "active session input channel not available".to_string())?;
+            for ev in events {
+                let seq = self.ctrl_input_seq.fetch_add(1, Ordering::Relaxed);
+                tx.send(OutgoingControl::Packet(E2EPacket::Input(InputPacket {
+                    seq,
+                    event: ev,
+                })))
+                .map_err(|_| "session input channel closed".to_string())?;
+            }
+        }
+        self.logs
+            .push(format!("Sent soft keyboard batch ({count} key events)"));
+        self.get_snapshot_sync()
+    }
+
+    pub fn trigger_app_background_sync(&self) -> Result<ClientSnapshot, String> {
+        {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            let _ = guard.keyboard_translator.release_all_modifiers();
+            guard.mobile.lifecycle = AppLifecycleState::Background;
+            guard.mobile.sticky_ctrl = false;
+            guard.mobile.sticky_alt = false;
+        }
+        let _ = self.release_all_inputs_sync();
+        self.logs
+            .push("App backgrounded -> released all held inputs".to_string());
+        self.emit_snapshot();
+        self.get_snapshot_sync()
+    }
+
+    pub fn trigger_app_resume_sync(&self) -> Result<ClientSnapshot, String> {
+        {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            guard.mobile.lifecycle = AppLifecycleState::Foreground;
+        }
+        self.logs
+            .push("App foregrounded -> resumed session viewport".to_string());
+        self.emit_snapshot();
+        self.get_snapshot_sync()
+    }
+
+    fn send_actor_cmd(&self, cmd: EngineCommand) -> Result<(), String> {
+        let guard = self.cmd_tx.lock().map_err(|_| "cmd lock poisoned")?;
+        let tx = guard
+            .as_ref()
+            .ok_or_else(|| "signaling engine has not started".to_string())?;
+        tx.send(cmd)
+            .map_err(|_| "signaling engine channel closed".to_string())
+    }
+
+    pub async fn start_call_async(
+        &self,
+        peer_id: String,
+        scope: SessionScope,
+    ) -> Result<ClientSnapshot, String> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor_cmd(EngineCommand::StartCall {
+            peer_id,
+            scope,
+            reply,
+        })?;
+        rx.await.map_err(|_| "engine dropped reply".to_string())?
+    }
+
+    pub async fn accept_call_async(
+        &self,
+        session_id: String,
+        granted_scope: SessionScope,
+    ) -> Result<ClientSnapshot, String> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor_cmd(EngineCommand::AcceptCall {
+            session_id,
+            granted_scope,
+            reply,
+        })?;
+        rx.await.map_err(|_| "engine dropped reply".to_string())?
+    }
+
+    pub async fn reject_call_async(&self, session_id: String) -> Result<ClientSnapshot, String> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor_cmd(EngineCommand::RejectCall { session_id, reply })?;
+        rx.await.map_err(|_| "engine dropped reply".to_string())?
+    }
+
+    pub async fn revoke_control_async(&self) -> Result<ClientSnapshot, String> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor_cmd(EngineCommand::RevokeControl { reply })?;
+        rx.await.map_err(|_| "engine dropped reply".to_string())?
+    }
+
+    pub async fn end_session_async(&self, reason: EndReason) -> Result<ClientSnapshot, String> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor_cmd(EngineCommand::EndSession { reason, reply })?;
+        rx.await.map_err(|_| "engine dropped reply".to_string())?
+    }
+
+    async fn run_actor(self: Arc<Self>, mut cmd_rx: mpsc::UnboundedReceiver<EngineCommand>) {
+        let mut backoff_secs = 2u64;
+        loop {
+            if self.is_quitting() {
+                break;
+            }
+            let (signal_url, device_id_str, caps, keypair) = {
+                let mut guard = match self.inner.lock() {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+                guard.signal_state = SignalConnectionState::Connecting;
+                (
+                    guard.config.signal_url.clone(),
+                    guard.config.device_id.clone(),
+                    guard.capabilities.clone(),
+                    guard.config.keypair(),
+                )
+            };
+            self.emit_snapshot();
+
+            let device_id = match DeviceId::new(&device_id_str) {
+                Ok(id) => id,
+                Err(e) => {
+                    self.set_signal_error(format!("Invalid local device id: {e}"));
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    continue;
+                }
+            };
+
+            match SignalingClient::connect_and_register(&signal_url, device_id, caps, keypair).await
+            {
+                Ok(mut sig) => {
+                    backoff_secs = 2;
+                    let lease_ttl = u64::from(sig.lease_ttl_seconds()).max(15);
+                    {
+                        if let Ok(mut guard) = self.inner.lock() {
+                            guard.signal_state = SignalConnectionState::Connected;
+                        }
+                    }
+                    self.logs
+                        .push(format!("Connected & registered at {signal_url}"));
+                    self.emit_snapshot();
+
+                    self.run_connected_loop(&mut sig, lease_ttl, &signal_url, &mut cmd_rx)
+                        .await;
+
+                    // Cleanup any leftover session on disconnect
+                    if let Ok(mut guard) = self.inner.lock() {
+                        if !matches!(
+                            guard.session,
+                            SessionState::Idle | SessionState::Ended { .. }
+                        ) {
+                            let sid = session_id_of(&guard.session).unwrap_or_default();
+                            let peer = peer_id_of(&guard.session)
+                                .unwrap_or_else(|| DeviceId::new("unknown").unwrap());
+                            guard.session = SessionState::Ended {
+                                session_id: sid,
+                                peer_id: peer,
+                                reason: EndReason::PeerOffline,
+                            };
+                            guard.connection = ConnectionStatus::disconnected();
+                        }
+                    }
+                    self.emit_snapshot();
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.logs.push(format!("Signaling connect error: {msg}"));
+                    self.set_signal_error(msg);
+                }
+            }
+
+            // Wait backoff unless Reconnect requested or quitting
+            let sleep = tokio::time::sleep(Duration::from_secs(backoff_secs));
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    _ = &mut sleep => {
+                        backoff_secs = (backoff_secs * 2).min(10);
+                        break;
+                    }
+                    maybe_cmd = cmd_rx.recv() => {
+                        match maybe_cmd {
+                            None => return,
+                            Some(EngineCommand::Reconnect) => {
+                                backoff_secs = 2;
+                                break;
+                            }
+                            Some(cmd) => {
+                                self.fail_offline_command(cmd);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_signal_error(&self, msg: String) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.signal_state = SignalConnectionState::Error { message: msg };
+        }
+        self.emit_snapshot();
+    }
+
+    fn fail_offline_command(&self, cmd: EngineCommand) {
+        match cmd {
+            EngineCommand::StartCall { reply, .. } => {
+                let _ = reply.send(Err("Not connected to signaling server".to_string()));
+            }
+            EngineCommand::AcceptCall { reply, .. } => {
+                let _ = reply.send(Err("Not connected to signaling server".to_string()));
+            }
+            EngineCommand::RejectCall { reply, .. } => {
+                let _ = reply.send(Err("Not connected to signaling server".to_string()));
+            }
+            EngineCommand::RevokeControl { reply } => {
+                let _ = reply.send(Err("No active session".to_string()));
+            }
+            EngineCommand::EndSession { reason: _, reply } => {
+                if let Ok(s) = self.reset_session_sync() {
+                    let _ = reply.send(Ok(s));
+                }
+            }
+            EngineCommand::Reconnect | EngineCommand::ChannelEnded { .. } => {}
+        }
+    }
+
+    async fn run_connected_loop(
+        self: &Arc<Self>,
+        sig: &mut SignalingClient,
+        lease_ttl_secs: u64,
+        signal_url: &str,
+        cmd_rx: &mut mpsc::UnboundedReceiver<EngineCommand>,
+    ) {
+        let hb_secs = (lease_ttl_secs / 3).max(5);
+        let mut hb_interval = tokio::time::interval(Duration::from_secs(hb_secs));
+        hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        hb_interval.tick().await; // consume immediate first tick
+
+        let mut pending_incoming: Option<PendingIncoming> = None;
+        let mut pending_host: Option<PendingHostGrant> = None;
+        let mut pending_ctrl: Option<PendingControllerGrant> = None;
+        let mut active: Option<ActiveSessionHandles> = None;
+
+        loop {
+            tokio::select! {
+                _ = hb_interval.tick() => {
+                    if let Err(err) = sig.send_heartbeat().await {
+                        self.logs.push(format!("Heartbeat failed: {err}"));
+                        break;
+                    }
+                }
+                env_res = sig.next_envelope() => {
+                    let env = match env_res {
+                        Ok(e) => e,
+                        Err(err) => {
+                            self.logs.push(format!("Signaling disconnected: {err}"));
+                            break;
+                        }
+                    };
+                    if let Some(payload) = env.payload {
+                        match payload {
+                            pb::envelope::Payload::HeartbeatResponse(_) => {}
+                            pb::envelope::Payload::CallRequest(req) => {
+                                let can_accept = {
+                                    let guard = self.inner.lock().ok();
+                                    guard.as_ref().is_some_and(|g| {
+                                        g.capabilities.can_host && matches!(g.session, SessionState::Idle | SessionState::Ended { .. })
+                                    })
+                                };
+                                if !can_accept {
+                                    let _ = sig.send_call_response(
+                                        &req.session_id,
+                                        CallDecision::Reject,
+                                        None,
+                                        "device_busy_or_controller_only",
+                                    ).await;
+                                    continue;
+                                }
+                                let scope = novadesk_protocol::from_pb_scope(req.requested_scope)
+                                    .unwrap_or(SessionScope::ViewOnly);
+                                let caller_id = match DeviceId::new(&req.caller_device_id) {
+                                    Ok(id) => id,
+                                    Err(_) => continue,
+                                };
+                                pending_incoming = Some(PendingIncoming {
+                                    session_id: req.session_id.clone(),
+                                    caller_id: caller_id.clone(),
+                                    caller_pubkey: req.caller_public_key.clone(),
+                                    requested_scope: scope,
+                                });
+                                if let Ok(mut guard) = self.inner.lock() {
+                                    guard.session = SessionState::Incoming {
+                                        session_id: req.session_id,
+                                        peer_id: caller_id,
+                                        requested_scope: scope,
+                                    };
+                                    guard.connection = ConnectionStatus::disconnected();
+                                }
+                                self.logs.push(format!("Incoming call from {}", req.caller_device_id));
+                                #[cfg(desktop)]
+                                self.reveal_main_window();
+                                self.emit_snapshot();
+                            }
+                            pb::envelope::Payload::CallResponse(resp) => {
+                                let Some(pending) = pending_ctrl.as_mut() else { continue; };
+                                if pending.session_id != resp.session_id {
+                                    continue;
+                                }
+                                let decision = pb::CallDecision::try_from(resp.decision).unwrap_or_default();
+                                if decision == pb::CallDecision::Reject {
+                                    let sid = pending.session_id.clone();
+                                    let peer = pending.peer_id.clone();
+                                    pending_ctrl = None;
+                                    if let Ok(mut guard) = self.inner.lock() {
+                                        guard.session = SessionState::Ended {
+                                            session_id: sid,
+                                            peer_id: peer,
+                                            reason: EndReason::Revoked,
+                                        };
+                                        guard.connection = ConnectionStatus::disconnected();
+                                    }
+                                    self.logs.push("Peer rejected remote session".to_string());
+                                    self.emit_snapshot();
+                                    continue;
+                                }
+                                let granted = match novadesk_protocol::from_pb_scope(resp.granted_scope) {
+                                    Ok(s) => s,
+                                    Err(_) => continue,
+                                };
+                                if resp.callee_public_key.len() != 32 {
+                                    self.logs.push("CallResponse missing callee public key".to_string());
+                                    let _ = sig.send_session_end(&pending.session_id, EndReason::ProtocolError, "missing_callee_public_key").await;
+                                    pending_ctrl = None;
+                                    continue;
+                                }
+                                pending.peer_pubkey = Some(resp.callee_public_key);
+                                pending.granted_scope = Some(granted);
+                                if let Ok(mut guard) = self.inner.lock() {
+                                    guard.connection = ConnectionStatus::negotiating_direct();
+                                }
+                                self.logs.push(format!("Peer accepted ({granted:?}); negotiating E2E transport..."));
+                                self.emit_snapshot();
+                            }
+                            pb::envelope::Payload::RelayGrant(mut grant) => {
+                                grant.relay_url = rewrite_relay_url_host_if_loopback(&grant.relay_url, signal_url);
+                                if let Some(host_p) = pending_host.take() {
+                                    if host_p.session_id == grant.session_id {
+                                        match self.establish_host_data_plane(sig, &grant, host_p).await {
+                                            Ok(handles) => {
+                                                active = Some(handles);
+                                            }
+                                            Err(err) => {
+                                                self.logs.push(format!("Host transport setup failed: {err}"));
+                                                if let Ok(mut guard) = self.inner.lock() {
+                                                    guard.session = SessionState::Ended {
+                                                        session_id: grant.session_id.clone(),
+                                                        peer_id: DeviceId::new("unknown").unwrap(),
+                                                        reason: EndReason::Timeout,
+                                                    };
+                                                    guard.connection = ConnectionStatus::disconnected();
+                                                }
+                                                self.emit_snapshot();
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    pending_host = Some(host_p);
+                                }
+                                if let Some(ctrl_p) = pending_ctrl.take() {
+                                    if ctrl_p.session_id == grant.session_id {
+                                        match self.establish_controller_data_plane(sig, &grant, ctrl_p).await {
+                                            Ok(handles) => {
+                                                active = Some(handles);
+                                            }
+                                            Err(err) => {
+                                                self.logs.push(format!("Controller transport setup failed: {err}"));
+                                                if let Ok(mut guard) = self.inner.lock() {
+                                                    guard.session = SessionState::Ended {
+                                                        session_id: grant.session_id.clone(),
+                                                        peer_id: DeviceId::new("unknown").unwrap(),
+                                                        reason: EndReason::Timeout,
+                                                    };
+                                                    guard.connection = ConnectionStatus::disconnected();
+                                                }
+                                                self.emit_snapshot();
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    pending_ctrl = Some(ctrl_p);
+                                }
+                            }
+                            pb::envelope::Payload::SessionEnd(end) => {
+                                let matches_pending_in = pending_incoming.as_ref().is_some_and(|p| p.session_id == end.session_id);
+                                let matches_pending_h = pending_host.as_ref().is_some_and(|p| p.session_id == end.session_id);
+                                let matches_pending_c = pending_ctrl.as_ref().is_some_and(|p| p.session_id == end.session_id);
+                                let matches_active = active.as_ref().is_some_and(|a| a.session_id == end.session_id);
+
+                                if matches_pending_in { pending_incoming = None; }
+                                if matches_pending_h {
+                                    if let Some(mut p) = pending_host.take() { p.runtime.stop(); }
+                                }
+                                if matches_pending_c { pending_ctrl = None; }
+                                if matches_active {
+                                    if let Some(a) = active.take() {
+                                        self.teardown_active(a).await;
+                                    }
+                                }
+                                if matches_pending_in || matches_pending_h || matches_pending_c || matches_active {
+                                    let reason = pb_end_reason_to_domain(end.reason);
+                                    if let Ok(mut guard) = self.inner.lock() {
+                                        let peer = peer_id_of(&guard.session).unwrap_or_else(|| DeviceId::new("unknown").unwrap());
+                                        guard.session = SessionState::Ended {
+                                            session_id: end.session_id,
+                                            peer_id: peer,
+                                            reason,
+                                        };
+                                        guard.connection = ConnectionStatus::disconnected();
+                                    }
+                                    self.logs.push(format!("Session ended by peer ({reason:?})"));
+                                    self.emit_snapshot();
+                                }
+                            }
+                            pb::envelope::Payload::ErrorNotice(err) => {
+                                self.logs.push(format!("Server notice ({}): {}", err.code, err.detail));
+                                let matches_c = pending_ctrl.as_ref().is_some_and(|p| p.session_id == err.session_id);
+                                if matches_c {
+                                    if let Some(p) = pending_ctrl.take() {
+                                        let reason = if err.code == "device_offline" {
+                                            EndReason::PeerOffline
+                                        } else {
+                                            EndReason::Timeout
+                                        };
+                                        if let Ok(mut guard) = self.inner.lock() {
+                                            guard.session = SessionState::Ended {
+                                                session_id: p.session_id,
+                                                peer_id: p.peer_id,
+                                                reason,
+                                            };
+                                            guard.connection = ConnectionStatus::disconnected();
+                                        }
+                                        self.emit_snapshot();
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                maybe_cmd = cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else {
+                        if let Some(a) = active.take() { self.teardown_active(a).await; }
+                        return;
+                    };
+                    match cmd {
+                        EngineCommand::Reconnect => {
+                            if let Some(a) = active.take() { self.teardown_active(a).await; }
+                            if let Some(mut p) = pending_host.take() { p.runtime.stop(); }
+                            let _ = (pending_incoming, pending_ctrl);
+                            break;
+                        }
+                        EngineCommand::StartCall { peer_id, scope, reply } => {
+                            let res = self.handle_start_call(sig, &peer_id, scope, &mut pending_ctrl).await;
+                            let _ = reply.send(res);
+                        }
+                        EngineCommand::AcceptCall { session_id, granted_scope, reply } => {
+                            let res = self.handle_accept_call(sig, &session_id, granted_scope, &mut pending_incoming, &mut pending_host).await;
+                            let _ = reply.send(res);
+                        }
+                        EngineCommand::RejectCall { session_id, reply } => {
+                            let res = self.handle_reject_call(sig, &session_id, &mut pending_incoming).await;
+                            let _ = reply.send(res);
+                        }
+                        EngineCommand::RevokeControl { reply } => {
+                            let res = self.handle_revoke_control(active.as_ref()).await;
+                            let _ = reply.send(res);
+                        }
+                        EngineCommand::EndSession { reason, reply } => {
+                            let sid = {
+                                if let Some(a) = active.take() {
+                                    let s = a.session_id.clone();
+                                    self.teardown_active(a).await;
+                                    Some(s)
+                                } else if let Some(mut h) = pending_host.take() {
+                                    h.runtime.stop();
+                                    Some(h.session_id)
+                                } else if let Some(c) = pending_ctrl.take() {
+                                    Some(c.session_id)
+                                } else if let Some(i) = pending_incoming.take() {
+                                    Some(i.session_id)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(session_id) = sid {
+                                let _ = sig.send_session_end(&session_id, reason, "user_ended").await;
+                                if let Ok(mut guard) = self.inner.lock() {
+                                    let peer = peer_id_of(&guard.session).unwrap_or_else(|| DeviceId::new("unknown").unwrap());
+                                    guard.session = SessionState::Ended { session_id, peer_id: peer, reason };
+                                    guard.connection = ConnectionStatus::disconnected();
+                                }
+                                self.logs.push(format!("Session ended ({reason:?})"));
+                                self.emit_snapshot();
+                                let _ = reply.send(self.get_snapshot_sync());
+                            } else {
+                                let _ = reply.send(Err("No active or pending session".to_string()));
+                            }
+                        }
+                        EngineCommand::ChannelEnded { session_id, reason, detail } => {
+                            if active.as_ref().is_some_and(|a| a.session_id == session_id) {
+                                if let Some(a) = active.take() {
+                                    self.teardown_active(a).await;
+                                }
+                                let _ = sig.send_session_end(&session_id, reason, &detail).await;
+                                if let Ok(mut guard) = self.inner.lock() {
+                                    let peer = peer_id_of(&guard.session).unwrap_or_else(|| DeviceId::new("unknown").unwrap());
+                                    guard.session = SessionState::Ended { session_id, peer_id: peer, reason };
+                                    guard.connection = ConnectionStatus::disconnected();
+                                }
+                                self.logs.push(format!("Session disconnected: {detail}"));
+                                self.emit_snapshot();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_start_call(
+        self: &Arc<Self>,
+        sig: &mut SignalingClient,
+        peer_id: &str,
+        scope: SessionScope,
+        pending_ctrl: &mut Option<PendingControllerGrant>,
+    ) -> Result<ClientSnapshot, String> {
+        let normalized = normalize_device_id_input(peer_id);
+        let peer = DeviceId::new(&normalized).map_err(|e| e.to_string())?;
+        {
+            let guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            if guard.config.device_id == peer.as_str() {
+                return Err("Cannot call local device itself".to_string());
+            }
+            if !matches!(
+                guard.session,
+                SessionState::Idle | SessionState::Ended { .. }
+            ) {
+                return Err("Another session is already active or calling".to_string());
+            }
+        }
+
+        let sid = generate_session_id();
+        sig.send_call(&sid, &peer, scope, Duration::from_secs(60))
+            .await
+            .map_err(|e| e.to_string())?;
+
+        *pending_ctrl = Some(PendingControllerGrant {
+            session_id: sid.clone(),
+            peer_id: peer.clone(),
+            peer_pubkey: None,
+            granted_scope: None,
+        });
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        let snap = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            guard
+                .config
+                .upsert_saved_device(peer.as_str(), None, Some(now_ms));
+            let _ = guard.config.save_to(guard.config_path.as_deref());
+            guard.session = SessionState::Calling {
+                session_id: sid,
+                peer_id: peer.clone(),
+                requested_scope: scope,
+            };
+            guard.connection = ConnectionStatus::disconnected();
+            guard.snapshot(&self.logs)
+        };
+        self.logs
+            .push(format!("Calling {} ({scope:?})", peer.as_str()));
+        self.emit_snapshot();
+        Ok(snap)
+    }
+
+    async fn handle_accept_call(
+        self: &Arc<Self>,
+        sig: &mut SignalingClient,
+        session_id: &str,
+        granted_scope: SessionScope,
+        pending_incoming: &mut Option<PendingIncoming>,
+        pending_host: &mut Option<PendingHostGrant>,
+    ) -> Result<ClientSnapshot, String> {
+        let Some(inc) = pending_incoming.take() else {
+            return Err("No incoming call waiting for authorization".to_string());
+        };
+        if inc.session_id != session_id {
+            *pending_incoming = Some(inc);
+            return Err("Session ID does not match incoming call".to_string());
+        }
+        if inc.requested_scope == SessionScope::ViewOnly && granted_scope == SessionScope::Control {
+            *pending_incoming = Some(inc);
+            return Err("Cannot escalate granted scope beyond requested scope".to_string());
+        }
+
+        let (max_w, jpeg_q, _) =
+            decode_quality(self.quality_atomic.load(Ordering::Relaxed)).params();
+        let restore_path = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|g| g.restore_store_path.clone());
+
+        let runtime = match LiveHostRuntime::start(granted_scope, max_w, jpeg_q, restore_path).await
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                // Reject cleanly so caller isn't left waiting forever if host denied screen portal
+                let _ = sig
+                    .send_call_response(session_id, CallDecision::Reject, None, &err)
+                    .await;
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard.session = SessionState::Ended {
+                        session_id: session_id.to_string(),
+                        peer_id: inc.caller_id,
+                        reason: EndReason::Revoked,
+                    };
+                }
+                self.logs
+                    .push(format!("Host capture failed to start: {err}"));
+                self.emit_snapshot();
+                return Err(err);
+            }
+        };
+
+        let decision = match granted_scope {
+            SessionScope::ViewOnly => CallDecision::AcceptViewOnly,
+            SessionScope::Control => CallDecision::AcceptControl,
+        };
+        if let Err(err) = sig
+            .send_call_response(session_id, decision, Some(granted_scope), "accepted")
+            .await
+        {
+            return Err(err.to_string());
+        }
+
+        *pending_host = Some(PendingHostGrant {
+            session_id: inc.session_id.clone(),
+            peer_id: inc.caller_id.clone(),
+            peer_pubkey: inc.caller_pubkey,
+            granted_scope,
+            runtime,
+        });
+
+        let snap = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            guard.connection = ConnectionStatus::negotiating_direct();
+            guard.snapshot(&self.logs)
+        };
+        self.logs.push(format!(
+            "Accepted {} ({granted_scope:?}); negotiating transport...",
+            inc.caller_id
+        ));
+        self.emit_snapshot();
+        Ok(snap)
+    }
+
+    async fn handle_reject_call(
+        self: &Arc<Self>,
+        sig: &mut SignalingClient,
+        session_id: &str,
+        pending_incoming: &mut Option<PendingIncoming>,
+    ) -> Result<ClientSnapshot, String> {
+        let Some(inc) = pending_incoming.take() else {
+            return Err("No incoming call to reject".to_string());
+        };
+        if inc.session_id != session_id {
+            *pending_incoming = Some(inc);
+            return Err("Session ID does not match incoming call".to_string());
+        }
+        let _ = sig
+            .send_call_response(session_id, CallDecision::Reject, None, "user_rejected")
+            .await;
+        let snap = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            guard.session = SessionState::Ended {
+                session_id: inc.session_id,
+                peer_id: inc.caller_id,
+                reason: EndReason::Revoked,
+            };
+            guard.connection = ConnectionStatus::disconnected();
+            guard.snapshot(&self.logs)
+        };
+        self.logs.push("Rejected incoming call".to_string());
+        self.emit_snapshot();
+        Ok(snap)
+    }
+
+    async fn handle_revoke_control(
+        self: &Arc<Self>,
+        active: Option<&ActiveSessionHandles>,
+    ) -> Result<ClientSnapshot, String> {
+        let Some(handles) = active else {
+            return Err("No active session".to_string());
+        };
+        if let Some(host_ctrl) = &handles.host_ctrl {
+            host_ctrl.input_enabled.store(false, Ordering::SeqCst);
+            if let Ok(mut gs) = host_ctrl.granted_scope.lock() {
+                *gs = SessionScope::ViewOnly;
+            }
+            let releases = host_ctrl.tracker.drain_releases();
+            if !releases.is_empty() {
+                let mut rt_guard = host_ctrl.runtime.lock().await;
+                if let Some(rt) = rt_guard.as_mut() {
+                    for ev in releases {
+                        let _ = rt.inject_input(&ev).await;
+                    }
+                }
+            }
+        } else {
+            let _ = self.release_all_inputs_sync();
+        }
+        let _ = handles
+            .ctrl_tx
+            .send(OutgoingControl::Packet(E2EPacket::Control(
+                ControlPacket::ScopeChanged {
+                    scope: SessionScope::ViewOnly,
+                },
+            )));
+        let snap = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            if let SessionState::Active {
+                ref mut granted_scope,
+                ref mut input_enabled,
+                ..
+            } = guard.session
+            {
+                *granted_scope = SessionScope::ViewOnly;
+                *input_enabled = false;
+            }
+            guard.snapshot(&self.logs)
+        };
+        self.logs
+            .push("Control revoked -> downgraded to view_only, inputs released".to_string());
+        self.emit_snapshot();
+        Ok(snap)
+    }
+
+    async fn establish_host_data_plane(
+        self: &Arc<Self>,
+        sig: &mut SignalingClient,
+        grant: &pb::RelayGrant,
+        mut pending: PendingHostGrant,
+    ) -> Result<ActiveSessionHandles, String> {
+        let (keypair, mut identity_store) = {
+            let guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            (guard.config.keypair(), guard.config.identity_store())
+        };
+        let policy = ConnectPolicy::default();
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let established = match SessionConnector::connect_as_host(
+            sig,
+            grant,
+            bind_addr,
+            None,
+            &keypair,
+            PeerEndpoint {
+                id: &pending.peer_id,
+                ed25519_pub: &pending.peer_pubkey,
+            },
+            &mut identity_store,
+            &policy,
+        )
+        .await
+        {
+            Ok(est) => est,
+            Err(err) => {
+                pending.runtime.stop();
+                return Err(err.to_string());
+            }
+        };
+
+        let topology = pending.runtime.topology();
+        let (mut tx, rx) = established.channel.split();
+        let _ = tx
+            .send_packet(&E2EPacket::Control(ControlPacket::DisplayTopology(
+                topology.clone(),
+            )))
+            .await;
+
+        {
+            if let Ok(mut guard) = self.inner.lock() {
+                if guard.config.absorb_identity_store(&identity_store) {
+                    let _ = guard.config.save_to(guard.config_path.as_deref());
+                }
+                guard.connection = established.status.clone();
+                guard.session = SessionState::Active {
+                    session_id: pending.session_id.clone(),
+                    peer_id: pending.peer_id.clone(),
+                    role: SessionRole::Host,
+                    granted_scope: pending.granted_scope,
+                    input_enabled: pending.granted_scope == SessionScope::Control,
+                };
+            }
+        }
+        self.logs.push(format!(
+            "Host streaming live ({:?}, SAS {})",
+            established.status.path,
+            established.status.short_auth_code.as_deref().unwrap_or("-")
+        ));
+        self.emit_snapshot();
+
+        let runtime_arc = Arc::new(AsyncMutex::new(Some(pending.runtime)));
+        let host_ctrl = HostRuntimeControl {
+            runtime: Arc::clone(&runtime_arc),
+            granted_scope: Arc::new(Mutex::new(pending.granted_scope)),
+            input_enabled: Arc::new(AtomicBool::new(
+                pending.granted_scope == SessionScope::Control,
+            )),
+            last_input_seq: Arc::new(AtomicU64::new(0)),
+            tracker: TrackerHandle::new(),
+        };
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<OutgoingControl>();
+        let (video_tx, mut video_rx) = mpsc::channel::<Vec<u8>>(2);
+
+        // Writer task: prioritizes Control packets, bounded-drops stale Video frames
+        let sid_writer = pending.session_id.clone();
+        let engine_writer = Arc::clone(self);
+        let writer_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_ctrl = ctrl_rx.recv() => {
+                        match maybe_ctrl {
+                            Some(OutgoingControl::Packet(pkt)) => {
+                                if tx.send_packet(&pkt).await.is_err() {
+                                    engine_writer.notify_channel_ended(&sid_writer, EndReason::Timeout, "host_send_failed");
+                                    break;
+                                }
+                            }
+                            Some(OutgoingControl::Close) | None => {
+                                let _ = tx.close().await;
+                                break;
+                            }
+                        }
+                    }
+                    maybe_vid = video_rx.recv() => {
+                        match maybe_vid {
+                            Some(ndvj_bytes) => {
+                                if tx.send_packet(&E2EPacket::Video(ndvj_bytes)).await.is_err() {
+                                    engine_writer.notify_channel_ended(&sid_writer, EndReason::Timeout, "host_video_send_failed");
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        // Capture task
+        let runtime_cap = Arc::clone(&runtime_arc);
+        let quality_cap = Arc::clone(&self.quality_atomic);
+        let fps_cap = Arc::clone(&self.fps_atomic);
+        let res_w_cap = Arc::clone(&self.res_w_atomic);
+        let res_h_cap = Arc::clone(&self.res_h_atomic);
+        let engine_cap = Arc::clone(self);
+        let capture_task = tokio::spawn(async move {
+            let mut frames_in_sec = 0u32;
+            let mut sec_started = Instant::now();
+            loop {
+                let q = decode_quality(quality_cap.load(Ordering::Relaxed));
+                let (max_w, jpeg_q, target_fps) = q.params();
+                let frame_interval = Duration::from_millis(1000 / target_fps.max(1));
+                let tick_start = Instant::now();
+
+                let mut rt_opt = runtime_cap.lock().await;
+                let Some(rt) = rt_opt.as_mut() else {
+                    break;
+                };
+                match rt.capture_packet(max_w, jpeg_q) {
+                    Ok(Some(pkt)) => {
+                        if let Ok(hdr) = JpegVideoPacket::decode_header(&pkt) {
+                            res_w_cap.store(hdr.src_width, Ordering::Relaxed);
+                            res_h_cap.store(hdr.src_height, Ordering::Relaxed);
+                        }
+                        let _ = video_tx.try_send(pkt);
+                        frames_in_sec += 1;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {}
+                }
+                drop(rt_opt);
+
+                if sec_started.elapsed() >= Duration::from_secs(1) {
+                    fps_cap.store(frames_in_sec, Ordering::Relaxed);
+                    frames_in_sec = 0;
+                    sec_started = Instant::now();
+                    engine_cap.emit_snapshot();
+                }
+
+                let elapsed = tick_start.elapsed();
+                if elapsed < frame_interval {
+                    tokio::time::sleep(frame_interval - elapsed).await;
+                }
+            }
+        });
+
+        // Input & Control Receiver task
+        let runtime_in = Arc::clone(&runtime_arc);
+        let input_enabled_in = Arc::clone(&host_ctrl.input_enabled);
+        let last_seq_in = Arc::clone(&host_ctrl.last_input_seq);
+        let tracker_in = host_ctrl.tracker.clone();
+        let sid_reader = pending.session_id.clone();
+        let engine_reader = Arc::clone(self);
+        let reader_task = tokio::spawn(async move {
+            let mut rx = rx;
+            loop {
+                match rx.recv_packet().await {
+                    Ok(E2EPacket::Input(pkt)) => {
+                        if !input_enabled_in.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        let prev = last_seq_in.load(Ordering::Relaxed);
+                        if pkt.seq <= prev {
+                            continue;
+                        }
+                        last_seq_in.store(pkt.seq, Ordering::Relaxed);
+
+                        if matches!(pkt.event, RemoteInputEvent::ReleaseAll) {
+                            let releases = tracker_in.drain_releases();
+                            let mut rt_opt = runtime_in.lock().await;
+                            if let Some(rt) = rt_opt.as_mut() {
+                                for ev in releases {
+                                    let _ = rt.inject_input(&ev).await;
+                                }
+                            }
+                            continue;
+                        }
+
+                        let mut rt_opt = runtime_in.lock().await;
+                        if let Some(rt) = rt_opt.as_mut() {
+                            if rt.inject_input(&pkt.event).await.is_ok() {
+                                tracker_in.record(&pkt.event);
+                            }
+                        }
+                    }
+                    Ok(E2EPacket::Control(ControlPacket::RevokeControl)) => {
+                        input_enabled_in.store(false, Ordering::SeqCst);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let reason = match err {
+                            TransportError::Closed => EndReason::UserEnded,
+                            _ => EndReason::Timeout,
+                        };
+                        engine_reader.notify_channel_ended(&sid_reader, reason, err.to_string());
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(ActiveSessionHandles {
+            session_id: pending.session_id,
+            ctrl_tx,
+            tasks: vec![writer_task, capture_task, reader_task],
+            host_ctrl: Some(host_ctrl),
+        })
+    }
+
+    async fn establish_controller_data_plane(
+        self: &Arc<Self>,
+        sig: &mut SignalingClient,
+        grant: &pb::RelayGrant,
+        pending: PendingControllerGrant,
+    ) -> Result<ActiveSessionHandles, String> {
+        let Some(peer_pubkey) = pending.peer_pubkey else {
+            return Err("RelayGrant arrived before CallResponse public key".to_string());
+        };
+        let granted_scope = pending.granted_scope.unwrap_or(SessionScope::ViewOnly);
+
+        let (keypair, mut identity_store) = {
+            let guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            (guard.config.keypair(), guard.config.identity_store())
+        };
+        let policy = ConnectPolicy::default();
+        let established = SessionConnector::connect_as_controller(
+            sig,
+            grant,
+            &keypair,
+            PeerEndpoint {
+                id: &pending.peer_id,
+                ed25519_pub: &peer_pubkey,
+            },
+            &mut identity_store,
+            &policy,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let (mut tx, mut rx) = established.channel.split();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<OutgoingControl>();
+        if let Ok(mut guard) = self.active_ctrl_tx.lock() {
+            *guard = Some(ctrl_tx.clone());
+        }
+        self.ctrl_input_seq.store(1, Ordering::Relaxed);
+
+        {
+            if let Ok(mut guard) = self.inner.lock() {
+                if guard.config.absorb_identity_store(&identity_store) {
+                    let _ = guard.config.save_to(guard.config_path.as_deref());
+                }
+                guard.connection = established.status.clone();
+                guard.session = SessionState::Active {
+                    session_id: pending.session_id.clone(),
+                    peer_id: pending.peer_id.clone(),
+                    role: SessionRole::Controller,
+                    granted_scope,
+                    input_enabled: granted_scope == SessionScope::Control,
+                };
+            }
+        }
+        self.logs.push(format!(
+            "Connected to {} ({:?}, SAS {})",
+            pending.peer_id,
+            established.status.path,
+            established.status.short_auth_code.as_deref().unwrap_or("-")
+        ));
+        self.emit_snapshot();
+
+        let sid_writer = pending.session_id.clone();
+        let engine_writer = Arc::clone(self);
+        let writer_task = tokio::spawn(async move {
+            while let Some(cmd) = ctrl_rx.recv().await {
+                match cmd {
+                    OutgoingControl::Packet(pkt) => {
+                        if tx.send_packet(&pkt).await.is_err() {
+                            engine_writer.notify_channel_ended(
+                                &sid_writer,
+                                EndReason::Timeout,
+                                "controller_send_failed",
+                            );
+                            break;
+                        }
+                    }
+                    OutgoingControl::Close => {
+                        let _ = tx.close().await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let video_ch_arc = Arc::clone(&self.video_channel);
+        let fps_atomic = Arc::clone(&self.fps_atomic);
+        let res_w_atomic = Arc::clone(&self.res_w_atomic);
+        let res_h_atomic = Arc::clone(&self.res_h_atomic);
+        let sid_reader = pending.session_id.clone();
+        let engine_reader = Arc::clone(self);
+        let reader_task = tokio::spawn(async move {
+            let mut frames_in_sec = 0u32;
+            let mut sec_started = Instant::now();
+            loop {
+                match rx.recv_packet().await {
+                    Ok(E2EPacket::Video(pkt)) => {
+                        if let Ok(frame) = JpegVideoPacket::decode_header(&pkt) {
+                            res_w_atomic.store(frame.src_width, Ordering::Relaxed);
+                            res_h_atomic.store(frame.src_height, Ordering::Relaxed);
+
+                            // Binary payload layout: [src_w:u32 LE][src_h:u32 LE][pts_ms:u64 LE][jpeg_bytes...]
+                            let mut payload = Vec::with_capacity(16 + frame.jpeg_data.len());
+                            payload.extend_from_slice(&frame.src_width.to_le_bytes());
+                            payload.extend_from_slice(&frame.src_height.to_le_bytes());
+                            payload.extend_from_slice(&frame.pts_ms.to_le_bytes());
+                            payload.extend_from_slice(frame.jpeg_data);
+
+                            if let Ok(ch_guard) = video_ch_arc.lock() {
+                                if let Some(ch) = ch_guard.as_ref() {
+                                    let _ = ch.send(InvokeResponseBody::Raw(payload));
+                                }
+                            }
+                            frames_in_sec += 1;
+                            if sec_started.elapsed() >= Duration::from_secs(1) {
+                                fps_atomic.store(frames_in_sec, Ordering::Relaxed);
+                                frames_in_sec = 0;
+                                sec_started = Instant::now();
+                                engine_reader.emit_snapshot();
+                            }
+                        }
+                    }
+                    Ok(E2EPacket::Control(ctrl)) => match ctrl {
+                        ControlPacket::ScopeChanged { scope } => {
+                            if let Ok(mut guard) = engine_reader.inner.lock() {
+                                if let SessionState::Active {
+                                    ref mut granted_scope,
+                                    ref mut input_enabled,
+                                    ..
+                                } = guard.session
+                                {
+                                    *granted_scope = scope;
+                                    *input_enabled = scope == SessionScope::Control;
+                                }
+                            }
+                            engine_reader
+                                .logs
+                                .push(format!("Host changed permission -> {scope:?}"));
+                            engine_reader.emit_snapshot();
+                        }
+                        ControlPacket::RevokeControl => {
+                            if let Ok(mut guard) = engine_reader.inner.lock() {
+                                if let SessionState::Active {
+                                    ref mut granted_scope,
+                                    ref mut input_enabled,
+                                    ..
+                                } = guard.session
+                                {
+                                    *granted_scope = SessionScope::ViewOnly;
+                                    *input_enabled = false;
+                                }
+                            }
+                            engine_reader
+                                .logs
+                                .push("Host revoked remote control".to_string());
+                            engine_reader.emit_snapshot();
+                        }
+                        ControlPacket::DisplayTopology(topo) => {
+                            if let Some(m) = topo.primary() {
+                                res_w_atomic.store(m.width, Ordering::Relaxed);
+                                res_h_atomic.store(m.height, Ordering::Relaxed);
+                                engine_reader.emit_snapshot();
+                            }
+                        }
+                    },
+                    Ok(_) => {}
+                    Err(err) => {
+                        let reason = match err {
+                            TransportError::Closed => EndReason::UserEnded,
+                            _ => EndReason::Timeout,
+                        };
+                        engine_reader.notify_channel_ended(&sid_reader, reason, err.to_string());
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(ActiveSessionHandles {
+            session_id: pending.session_id,
+            ctrl_tx,
+            tasks: vec![writer_task, reader_task],
+            host_ctrl: None,
+        })
+    }
+
+    fn notify_channel_ended(&self, session_id: &str, reason: EndReason, detail: impl Into<String>) {
+        let _ = self.send_actor_cmd(EngineCommand::ChannelEnded {
+            session_id: session_id.to_string(),
+            reason,
+            detail: detail.into(),
+        });
+    }
+
+    async fn teardown_active(&self, handles: ActiveSessionHandles) {
+        if let Ok(mut guard) = self.active_ctrl_tx.lock() {
+            *guard = None;
+        }
+        let _ = handles.ctrl_tx.send(OutgoingControl::Close);
+        if let Some(host_ctrl) = handles.host_ctrl {
+            host_ctrl.input_enabled.store(false, Ordering::SeqCst);
+            let releases = host_ctrl.tracker.drain_releases();
+            let mut rt_opt = host_ctrl.runtime.lock().await;
+            if let Some(mut rt) = rt_opt.take() {
+                for ev in releases {
+                    let _ = rt.inject_input(&ev).await;
+                }
+                rt.stop();
+            }
+        }
+        for handle in handles.tasks {
+            handle.abort();
+        }
+        self.res_w_atomic.store(0, Ordering::Relaxed);
+        self.res_h_atomic.store(0, Ordering::Relaxed);
+        self.fps_atomic.store(0, Ordering::Relaxed);
+    }
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn generate_session_id() -> String {
+    let mut buf = [0u8; 6];
+    OsRng.fill_bytes(&mut buf);
+    format!("sess-{}", encode_hex(&buf))
+}
+
+fn encode_quality(q: VideoQuality) -> u8 {
+    match q {
+        VideoQuality::Smooth => 0,
+        VideoQuality::Balanced => 1,
+        VideoQuality::Sharp => 2,
+    }
+}
+
+fn decode_quality(v: u8) -> VideoQuality {
+    match v {
+        0 => VideoQuality::Smooth,
+        2 => VideoQuality::Sharp,
+        _ => VideoQuality::Balanced,
+    }
+}
+
+fn session_id_of(state: &SessionState) -> Option<String> {
+    match state {
+        SessionState::Idle => None,
+        SessionState::Calling { session_id, .. }
+        | SessionState::Incoming { session_id, .. }
+        | SessionState::Active { session_id, .. }
+        | SessionState::Ended { session_id, .. } => Some(session_id.clone()),
+    }
+}
+
+fn peer_id_of(state: &SessionState) -> Option<DeviceId> {
+    match state {
+        SessionState::Idle => None,
+        SessionState::Calling { peer_id, .. }
+        | SessionState::Incoming { peer_id, .. }
+        | SessionState::Active { peer_id, .. }
+        | SessionState::Ended { peer_id, .. } => Some(peer_id.clone()),
+    }
+}
+
+fn pb_end_reason_to_domain(r: i32) -> EndReason {
+    match pb::EndReason::try_from(r) {
+        Ok(pb::EndReason::UserEnded) => EndReason::UserEnded,
+        Ok(pb::EndReason::Revoked) => EndReason::Revoked,
+        Ok(pb::EndReason::Timeout) => EndReason::Timeout,
+        Ok(pb::EndReason::PeerOffline) => EndReason::PeerOffline,
+        _ => EndReason::ProtocolError,
+    }
+}
+
+/// Rewrites `ws(s)://127.0.0.1:<port>/...` or `localhost` in `relay_url` to the host
+/// used in `signal_url` when `signal_url` points to a non-loopback address.
+pub fn rewrite_relay_url_host_if_loopback(relay_url: &str, signal_url: &str) -> String {
+    let Some(sig_host) = extract_url_host(signal_url) else {
+        return relay_url.to_string();
+    };
+    if is_loopback_host(&sig_host) {
+        return relay_url.to_string();
+    }
+    let Some((scheme_rest, path)) = split_scheme_authority_path(relay_url) else {
+        return relay_url.to_string();
+    };
+    let (scheme, authority) = scheme_rest;
+    let Some((relay_host, relay_port)) = split_host_port(authority) else {
+        return relay_url.to_string();
+    };
+    if !is_loopback_host(relay_host) {
+        return relay_url.to_string();
+    }
+    match relay_port {
+        Some(port) => format!("{scheme}://{sig_host}:{port}{path}"),
+        None => format!("{scheme}://{sig_host}{path}"),
+    }
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let ((_, authority), _) = split_scheme_authority_path(url)?;
+    let (host, _) = split_host_port(authority)?;
+    Some(host.to_string())
+}
+
+fn split_scheme_authority_path(url: &str) -> Option<((&str, &str), &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    match rest.find('/') {
+        Some(idx) => Some(((scheme, &rest[..idx]), &rest[idx..])),
+        None => Some(((scheme, rest), "")),
+    }
+}
+
+fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &authority[..end + 2];
+        let after = &rest[end + 1..];
+        let port = after.strip_prefix(':');
+        return Some((host, port));
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && !p.is_empty() => Some((h, Some(p))),
+        _ => Some((authority, None)),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host,
+        "127.0.0.1" | "localhost" | "[::1]" | "::1" | "0.0.0.0"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_loopback_relay_host_to_remote_signal_host() {
+        assert_eq!(
+            rewrite_relay_url_host_if_loopback(
+                "ws://127.0.0.1:18082/ws/relay/v1",
+                "ws://192.168.1.50:18081/ws/v1"
+            ),
+            "ws://192.168.1.50:18082/ws/relay/v1"
+        );
+        assert_eq!(
+            rewrite_relay_url_host_if_loopback(
+                "wss://relay.example.com/ws/relay/v1",
+                "wss://signal.example.com/ws/v1"
+            ),
+            "wss://relay.example.com/ws/relay/v1"
+        );
+    }
+}

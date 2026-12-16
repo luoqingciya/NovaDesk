@@ -1,7 +1,7 @@
 import pathlib
 import unittest
 
-from check_android_manifest import audit_cargo_toml, audit_manifest_xml
+from check_android_manifest import audit_cargo_toml, audit_cargo_toml_text, audit_manifest_xml
 
 
 class AndroidManifestAuditTests(unittest.TestCase):
@@ -11,6 +11,41 @@ class AndroidManifestAuditTests(unittest.TestCase):
         self.assertEqual(audit_manifest_xml(manifest.read_text(encoding="utf-8")), [])
         self.assertEqual(audit_cargo_toml(root / "client/app/src-tauri/Cargo.toml"), [])
         self.assertEqual(audit_cargo_toml(root / "client/plugins/platform-android/Cargo.toml"), [])
+
+    def test_rejects_unconditional_or_android_host_dependencies(self):
+        bad_unconditional = """
+[package]
+name = "novadesk-app"
+[dependencies]
+novadesk-host = { path = "../../crates/host" }
+"""
+        self.assertTrue(audit_cargo_toml_text(bad_unconditional, "unconditional"))
+
+        bad_unix = """
+[package]
+name = "novadesk-app"
+[target.'cfg(unix)'.dependencies]
+novadesk-platform-linux = { path = "../../crates/platform-linux" }
+"""
+        self.assertTrue(audit_cargo_toml_text(bad_unix, "unix"))
+
+        bad_android = """
+[package]
+name = "novadesk-app"
+[target.'cfg(target_os = "android")'.dependencies]
+novadesk-host = { path = "../../crates/host" }
+"""
+        self.assertTrue(audit_cargo_toml_text(bad_android, "android"))
+
+        good_desktop = """
+[package]
+name = "novadesk-app"
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+novadesk-host = { path = "../../crates/host" }
+[target.'cfg(target_os = "linux")'.dependencies]
+novadesk-platform-linux = { path = "../../crates/platform-linux" }
+"""
+        self.assertEqual(audit_cargo_toml_text(good_desktop, "desktop"), [])
 
     def test_rejects_accessibility_and_media_projection(self):
         bad_accessibility = """<?xml version="1.0" encoding="utf-8"?>

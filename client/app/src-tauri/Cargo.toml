@@ -12,13 +12,23 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-novadesk-application = { path = "../../crates/application" }
 novadesk-domain = { path = "../../crates/domain" }
+novadesk-media = { path = "../../crates/media" }
 novadesk-platform-android = { path = "../../plugins/platform-android" }
+novadesk-protocol = { path = "../../crates/protocol" }
 novadesk-transport = { path = "../../crates/transport" }
+rand_core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tauri = { version = "2", features = [] }
+tokio = { workspace = true }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+novadesk-host = { path = "../../crates/host" }
 tauri = { version = "2", features = ["tray-icon"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+novadesk-platform-linux = { path = "../../crates/platform-linux" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+novadesk-platform-windows = { path = "../../crates/platform-windows" }

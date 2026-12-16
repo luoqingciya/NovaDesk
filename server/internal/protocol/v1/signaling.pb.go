@@ -734,13 +734,14 @@ func (x *CallRequest) GetCallerPublicKey() []byte {
 }
 
 type CallResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	Decision      CallDecision           `protobuf:"varint,2,opt,name=decision,proto3,enum=novadesk.v1.CallDecision" json:"decision,omitempty"`
-	GrantedScope  SessionScope           `protobuf:"varint,3,opt,name=granted_scope,json=grantedScope,proto3,enum=novadesk.v1.SessionScope" json:"granted_scope,omitempty"`
-	Reason        string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	SessionId       string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Decision        CallDecision           `protobuf:"varint,2,opt,name=decision,proto3,enum=novadesk.v1.CallDecision" json:"decision,omitempty"`
+	GrantedScope    SessionScope           `protobuf:"varint,3,opt,name=granted_scope,json=grantedScope,proto3,enum=novadesk.v1.SessionScope" json:"granted_scope,omitempty"`
+	Reason          string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
+	CalleePublicKey []byte                 `protobuf:"bytes,5,opt,name=callee_public_key,json=calleePublicKey,proto3" json:"callee_public_key,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *CallResponse) Reset() {
@@ -799,6 +800,13 @@ func (x *CallResponse) GetReason() string {
 		return x.Reason
 	}
 	return ""
+}
+
+func (x *CallResponse) GetCalleePublicKey() []byte {
+	if x != nil {
+		return x.CalleePublicKey
+	}
+	return nil
 }
 
 type SessionEnd struct {
@@ -1626,13 +1634,14 @@ const file_novadesk_v1_signaling_proto_rawDesc = "" +
 	"\x10callee_device_id\x18\x03 \x01(\tR\x0ecalleeDeviceId\x12B\n" +
 	"\x0frequested_scope\x18\x04 \x01(\x0e2\x19.novadesk.v1.SessionScopeR\x0erequestedScope\x12\"\n" +
 	"\rexpires_at_ms\x18\x05 \x01(\x03R\vexpiresAtMs\x12*\n" +
-	"\x11caller_public_key\x18\x06 \x01(\fR\x0fcallerPublicKey\"\xbc\x01\n" +
+	"\x11caller_public_key\x18\x06 \x01(\fR\x0fcallerPublicKey\"\xe8\x01\n" +
 	"\fCallResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x125\n" +
 	"\bdecision\x18\x02 \x01(\x0e2\x19.novadesk.v1.CallDecisionR\bdecision\x12>\n" +
 	"\rgranted_scope\x18\x03 \x01(\x0e2\x19.novadesk.v1.SessionScopeR\fgrantedScope\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason\"s\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reason\x12*\n" +
+	"\x11callee_public_key\x18\x05 \x01(\fR\x0fcalleePublicKey\"s\n" +
 	"\n" +
 	"SessionEnd\x12\x1d\n" +
 	"\n" +

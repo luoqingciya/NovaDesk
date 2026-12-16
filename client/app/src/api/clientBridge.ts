@@ -1,38 +1,47 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { Locale } from "../i18n";
 import type {
   ClientSnapshot,
-  ConnectionPath,
   EndReason,
   Orientation,
+  RemoteInputEvent,
   ScaleMode,
   SessionScope,
+  VideoFrameMessage,
+  VideoQuality,
 } from "../types/session";
 
 export interface ClientBridge {
   getSnapshot(): Promise<ClientSnapshot>;
+  updateServerConfig(
+    signalUrl: string,
+    localDeviceId?: string,
+  ): Promise<ClientSnapshot>;
+  reconnectSignal(): Promise<ClientSnapshot>;
+  saveDevice(deviceId: string, alias: string): Promise<ClientSnapshot>;
+  removeDevice(deviceId: string): Promise<ClientSnapshot>;
   startCall(peerId: string, scope: SessionScope): Promise<ClientSnapshot>;
-  simulateIncomingCall(callerId: string, scope: SessionScope): Promise<ClientSnapshot>;
-  acceptCall(sessionId: string, grantedScope: SessionScope): Promise<ClientSnapshot>;
+  acceptCall(
+    sessionId: string,
+    grantedScope: SessionScope,
+  ): Promise<ClientSnapshot>;
   rejectCall(sessionId: string): Promise<ClientSnapshot>;
   revokeControl(): Promise<ClientSnapshot>;
   endSession(reason?: EndReason): Promise<ClientSnapshot>;
   resetSession(): Promise<ClientSnapshot>;
-  simulateRemoteAccept(grantedScope: SessionScope): Promise<ClientSnapshot>;
-  simulateRemoteReject(): Promise<ClientSnapshot>;
+  attachVideoChannel(
+    onFrame: (frame: VideoFrameMessage) => void,
+  ): Promise<() => void>;
+  sendRemoteInput(event: RemoteInputEvent): Promise<void>;
+  sendSoftKeyboardText(text: string): Promise<ClientSnapshot>;
+  releaseAllInputs(): Promise<void>;
   setScaleMode(mode: ScaleMode): Promise<ClientSnapshot>;
-  sendMockInput(x: number, y: number): Promise<ClientSnapshot>;
-  switchConnectionPath(
-    path: ConnectionPath,
-    fallbackReason?: string,
-  ): Promise<ClientSnapshot>;
-  simulateTransportFailure(reason?: string): Promise<ClientSnapshot>;
+  setVideoQuality(quality: VideoQuality): Promise<ClientSnapshot>;
   setViewportTransform(
     orientation: Orientation,
     zoom: number,
   ): Promise<ClientSnapshot>;
-  sendSoftKeyboardText(text: string): Promise<ClientSnapshot>;
   triggerAppBackground(): Promise<ClientSnapshot>;
   triggerAppResume(): Promise<ClientSnapshot>;
   setCloseToTray(enabled: boolean): Promise<ClientSnapshot>;
@@ -46,13 +55,45 @@ function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-export function createMockBridge(initialCanHost = true): ClientBridge {
+export function decodeVideoFrameBuffer(raw: ArrayBuffer): VideoFrameMessage | null {
+  if (raw.byteLength <= 16) {
+    return null;
+  }
+  const view = new DataView(raw);
+  const srcWidth = view.getUint32(0, true);
+  const srcHeight = view.getUint32(4, true);
+  const low = view.getUint32(8, true);
+  const high = view.getUint32(12, true);
+  const ptsMs = high * 4294967296 + low;
+  const jpegBytes = new Uint8Array(raw, 16);
+  return { srcWidth, srcHeight, ptsMs, jpegBytes };
+}
+
+export interface TestBridgeHandle {
+  bridge: ClientBridge;
+  sentInputs: RemoteInputEvent[];
+  pushIncomingCall(callerId: string, scope: SessionScope): void;
+  pushRemoteAccept(grantedScope: SessionScope, path?: "direct" | "relay"): void;
+  pushRemoteReject(): void;
+  pushPeerRevokeControl(): void;
+  pushVideoFrame(frame: VideoFrameMessage): void;
+  pushOnlineState(online: boolean): void;
+}
+
+/**
+ * In-memory bridge exclusively for automated Vitest UI tests and non-Tauri browser preview.
+ */
+export function createTestBridge(initialCanHost = true): TestBridgeHandle {
   let seq = 1;
   let state: ClientSnapshot = {
-    local_device_id: initialCanHost ? "linux-desk-01" : "android-ctrl-01",
+    local_device_id: initialCanHost ? "482910374" : "719283645",
     device_fingerprint: "0102-0304-0506-0708",
+    signal_url: "ws://127.0.0.1:18081/ws/v1",
+    signal_state: { kind: "connected" },
     online: true,
     scale_mode: "fit",
+    video_quality: "balanced",
+    video_stats: { width: 0, height: 0, fps: 0 },
     connection: {
       path: "disconnected",
       endpoint: null,
@@ -73,17 +114,20 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
       platform: initialCanHost ? "linux" : "android",
     },
     session: { kind: "idle" },
-    activity_log: ["M0 prototype mock adapter ready"],
+    saved_devices: [],
+    activity_log: ["Client initialized"],
     close_to_tray: initialCanHost,
     locale: "zh-CN",
   };
   const listeners = new Set<(snapshot: ClientSnapshot) => void>();
+  const videoListeners = new Set<(frame: VideoFrameMessage) => void>();
+  const sentInputs: RemoteInputEvent[] = [];
 
   const emit = (msg?: string): ClientSnapshot => {
     if (msg) {
       state = {
         ...state,
-        activity_log: [msg, ...state.activity_log].slice(0, 12),
+        activity_log: [msg, ...state.activity_log].slice(0, 30),
       };
     }
     const copy = structuredClone(state);
@@ -95,22 +139,72 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
 
   const validPeer = (peerId: string) => /^[A-Za-z0-9_-]{4,64}$/.test(peerId);
 
-  return {
+  const bridge: ClientBridge = {
     async getSnapshot() {
       return structuredClone(state);
     },
+    async updateServerConfig(signalUrl, localDeviceId) {
+      const trimmed = signalUrl.trim();
+      if (!(trimmed.startsWith("ws://") || trimmed.startsWith("wss://"))) {
+        throw new Error("Signaling URL must start with ws:// or wss://");
+      }
+      state.signal_url = trimmed;
+      if (localDeviceId && localDeviceId.trim()) {
+        const cleanId = localDeviceId.replace(/\s+/g, "");
+        if (!validPeer(cleanId)) {
+          throw new Error("invalid device id (4-64 chars: A-Za-z0-9_-)");
+        }
+        state.local_device_id = cleanId;
+      }
+      return emit(`Server config updated -> ${trimmed}`);
+    },
+    async reconnectSignal() {
+      state.signal_state = { kind: "connected" };
+      state.online = true;
+      return emit(`Connected & registered at ${state.signal_url}`);
+    },
+    async saveDevice(deviceId, alias) {
+      const cleanId = deviceId.replace(/\s+/g, "");
+      if (!validPeer(cleanId)) {
+        throw new Error("invalid device id");
+      }
+      const cleanAlias = alias.trim() || cleanId;
+      const existing = state.saved_devices.find((d) => d.id === cleanId);
+      if (existing) {
+        existing.alias = cleanAlias;
+      } else {
+        state.saved_devices = [
+          { id: cleanId, alias: cleanAlias, last_connected_ms: null },
+          ...state.saved_devices,
+        ];
+      }
+      return emit(`Saved device ${cleanId}`);
+    },
+    async removeDevice(deviceId) {
+      state.saved_devices = state.saved_devices.filter((d) => d.id !== deviceId);
+      return emit();
+    },
     async startCall(peerId, scope) {
-      const trimmed = peerId.trim();
+      const trimmed = peerId.replace(/\s+/g, "");
       if (!validPeer(trimmed)) {
         throw new Error("invalid device id (4-64 chars: A-Za-z0-9_-)");
       }
       if (trimmed === state.local_device_id) {
-        throw new Error("cannot call self");
+        throw new Error("Cannot call local device itself");
       }
-      if (state.session.kind !== "idle") {
-        throw new Error("session is not idle");
+      if (!state.online) {
+        throw new Error("Not connected to signaling server");
+      }
+      if (state.session.kind !== "idle" && state.session.kind !== "ended") {
+        throw new Error("Another session is already active or calling");
       }
       const sid = `sess-${String(seq++).padStart(4, "0")}`;
+      if (!state.saved_devices.some((d) => d.id === trimmed)) {
+        state.saved_devices = [
+          { id: trimmed, alias: trimmed, last_connected_ms: Date.now() },
+          ...state.saved_devices,
+        ];
+      }
       state.session = {
         kind: "calling",
         session_id: sid,
@@ -118,26 +212,6 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
         requested_scope: scope,
       };
       return emit(`Calling ${trimmed} (${scope})`);
-    },
-    async simulateIncomingCall(callerId, scope) {
-      if (!state.capabilities.can_host) {
-        throw new Error("device cannot act as host");
-      }
-      const trimmed = callerId.trim();
-      if (!validPeer(trimmed)) {
-        throw new Error("invalid caller device id");
-      }
-      if (state.session.kind !== "idle") {
-        throw new Error("session is not idle");
-      }
-      const sid = `sess-${String(seq++).padStart(4, "0")}`;
-      state.session = {
-        kind: "incoming",
-        session_id: sid,
-        peer_id: trimmed,
-        requested_scope: scope,
-      };
-      return emit(`Incoming call ${sid} from ${trimmed} (${scope})`);
     },
     async acceptCall(sessionId, grantedScope) {
       if (state.session.kind !== "incoming" || state.session.session_id !== sessionId) {
@@ -215,6 +289,7 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
         rtt_ms: null,
         short_auth_code: null,
       };
+      state.video_stats = { width: 0, height: 0, fps: 0 };
       return emit(`Ended ${sid} (${reason})`);
     },
     async resetSession() {
@@ -226,127 +301,20 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
         rtt_ms: null,
         short_auth_code: null,
       };
+      state.video_stats = { width: 0, height: 0, fps: 0 };
       return emit("Reset session to idle");
     },
-    async simulateRemoteAccept(grantedScope) {
-      if (state.session.kind !== "calling") {
-        throw new Error("no outgoing call in progress");
-      }
-      if (state.session.requested_scope === "view_only" && grantedScope === "control") {
-        throw new Error("remote cannot escalate beyond view_only");
-      }
-      state.session = {
-        kind: "active",
-        session_id: state.session.session_id,
-        peer_id: state.session.peer_id,
-        role: "controller",
-        granted_scope: grantedScope,
-        input_enabled: grantedScope === "control",
+    async attachVideoChannel(onFrame) {
+      videoListeners.add(onFrame);
+      return () => {
+        videoListeners.delete(onFrame);
       };
-      state.connection = {
-        path: "direct",
-        endpoint: "192.168.1.42:45123",
-        fallback_reason: null,
-        rtt_ms: 4,
-        short_auth_code: "A1B2-C3D4",
-      };
-      return emit(`Peer accepted ${state.session.session_id} (${grantedScope})`);
     },
-    async simulateRemoteReject() {
-      if (state.session.kind !== "calling") {
-        throw new Error("no outgoing call in progress");
-      }
-      const sid = state.session.session_id;
-      state.session = {
-        kind: "ended",
-        session_id: sid,
-        peer_id: state.session.peer_id,
-        reason: "revoked",
-      };
-      state.connection = {
-        path: "disconnected",
-        endpoint: null,
-        fallback_reason: null,
-        rtt_ms: null,
-        short_auth_code: null,
-      };
-      return emit(`Peer rejected ${sid}`);
-    },
-    async setScaleMode(mode) {
-      state.scale_mode = mode;
-      return emit(`Scale mode -> ${mode}`);
-    },
-    async sendMockInput(x, y) {
+    async sendRemoteInput(event) {
       if (state.session.kind !== "active" || !state.session.input_enabled) {
         throw new Error("remote input blocked in read-only mode");
       }
-      return emit(`Input pointer move (${x}, ${y})`);
-    },
-    async switchConnectionPath(path, fallbackReason) {
-      if (state.session.kind !== "active") {
-        throw new Error("connection path switch requires an active session");
-      }
-      if (path === "direct") {
-        state.connection = {
-          path: "direct",
-          endpoint: "192.168.1.42:45123",
-          fallback_reason: null,
-          rtt_ms: 4,
-          short_auth_code: "A1B2-C3D4",
-        };
-      } else if (path === "relay") {
-        state.connection = {
-          path: "relay",
-          endpoint: "ws://127.0.0.1:18082/ws/relay/v1",
-          fallback_reason: fallbackReason ?? "direct_timeout",
-          rtt_ms: 28,
-          short_auth_code: "A1B2-C3D4",
-        };
-      } else if (path === "disconnected") {
-        throw new Error("use endSession or simulateTransportFailure to disconnect");
-      } else {
-        state.connection = {
-          path,
-          endpoint: null,
-          fallback_reason: fallbackReason ?? "direct_timeout",
-          rtt_ms: null,
-          short_auth_code: null,
-        };
-      }
-      return emit(`Connection path -> ${path}`);
-    },
-    async simulateTransportFailure(reason = "direct_and_relay_failed") {
-      if (
-        state.session.kind !== "calling" &&
-        state.session.kind !== "incoming" &&
-        state.session.kind !== "active"
-      ) {
-        throw new Error("no active or pending session");
-      }
-      const sid = state.session.session_id;
-      state.session = {
-        kind: "ended",
-        session_id: sid,
-        peer_id: state.session.peer_id,
-        reason: "timeout",
-      };
-      state.connection = {
-        path: "disconnected",
-        endpoint: null,
-        fallback_reason: null,
-        rtt_ms: null,
-        short_auth_code: null,
-      };
-      return emit(`Transport failure (${reason}) -> session ${sid} cleaned up`);
-    },
-    async setViewportTransform(orientation, zoom) {
-      const clamped = Number.isFinite(zoom) ? Math.min(5.0, Math.max(1.0, zoom)) : 1.0;
-      state.mobile = {
-        ...state.mobile,
-        orientation,
-        zoom: clamped,
-      };
-      return emit(`Viewport transform -> ${orientation}, ${clamped.toFixed(1)}x`);
+      sentInputs.push(event);
     },
     async sendSoftKeyboardText(text) {
       if (state.session.kind !== "active" || !state.session.input_enabled) {
@@ -359,6 +327,28 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
         sticky_alt: false,
       };
       return emit(`Sent soft keyboard batch (${keyEventCount} key events)`);
+    },
+    async releaseAllInputs() {
+      sentInputs.push({ kind: "release_all" });
+    },
+    async setScaleMode(mode) {
+      state.scale_mode = mode;
+      return emit(`Scale mode -> ${mode}`);
+    },
+    async setVideoQuality(quality) {
+      state.video_quality = quality;
+      return emit(`Video quality -> ${quality}`);
+    },
+    async setViewportTransform(orientation, zoom) {
+      const clamped = Number.isFinite(zoom)
+        ? Math.min(5.0, Math.max(1.0, zoom))
+        : 1.0;
+      state.mobile = {
+        ...state.mobile,
+        orientation,
+        zoom: clamped,
+      };
+      return emit(`Viewport transform -> ${orientation}, ${clamped.toFixed(1)}x`);
     },
     async triggerAppBackground() {
       state.mobile = {
@@ -397,18 +387,111 @@ export function createMockBridge(initialCanHost = true): ClientBridge {
       };
     },
   };
+
+  return {
+    bridge,
+    sentInputs,
+    pushIncomingCall(callerId, scope) {
+      const sid = `sess-${String(seq++).padStart(4, "0")}`;
+      state.session = {
+        kind: "incoming",
+        session_id: sid,
+        peer_id: callerId,
+        requested_scope: scope,
+      };
+      emit(`Incoming call from ${callerId}`);
+    },
+    pushRemoteAccept(grantedScope, path = "direct") {
+      if (state.session.kind !== "calling") {
+        throw new Error("not calling");
+      }
+      state.session = {
+        kind: "active",
+        session_id: state.session.session_id,
+        peer_id: state.session.peer_id,
+        role: "controller",
+        granted_scope: grantedScope,
+        input_enabled: grantedScope === "control",
+      };
+      state.connection =
+        path === "direct"
+          ? {
+              path: "direct",
+              endpoint: "192.168.1.42:45123",
+              fallback_reason: null,
+              rtt_ms: 4,
+              short_auth_code: "A1B2-C3D4",
+            }
+          : {
+              path: "relay",
+              endpoint: "ws://127.0.0.1:18082/ws/relay/v1",
+              fallback_reason: "direct_timeout",
+              rtt_ms: 28,
+              short_auth_code: "A1B2-C3D4",
+            };
+      emit(`Connected (${path})`);
+    },
+    pushRemoteReject() {
+      if (state.session.kind !== "calling") {
+        throw new Error("not calling");
+      }
+      state.session = {
+        kind: "ended",
+        session_id: state.session.session_id,
+        peer_id: state.session.peer_id,
+        reason: "revoked",
+      };
+      emit("Peer rejected session");
+    },
+    pushPeerRevokeControl() {
+      if (state.session.kind === "active") {
+        state.session = {
+          ...state.session,
+          granted_scope: "view_only",
+          input_enabled: false,
+        };
+        emit("Host revoked remote control");
+      }
+    },
+    pushVideoFrame(frame) {
+      state.video_stats = {
+        ...state.video_stats,
+        width: frame.srcWidth,
+        height: frame.srcHeight,
+        fps: 20,
+      };
+      for (const listener of videoListeners) {
+        listener(frame);
+      }
+    },
+    pushOnlineState(online) {
+      state.online = online;
+      state.signal_state = online
+        ? { kind: "connected" }
+        : { kind: "disconnected" };
+      emit();
+    },
+  };
 }
 
 export function createClientBridge(): ClientBridge {
   if (!isTauriRuntime()) {
-    return createMockBridge(true);
+    return createTestBridge(true).bridge;
   }
   return {
     getSnapshot: () => invoke<ClientSnapshot>("get_snapshot"),
+    updateServerConfig: (signalUrl, localDeviceId) =>
+      invoke<ClientSnapshot>("update_server_config", {
+        signalUrl,
+        localDeviceId: localDeviceId ?? null,
+      }),
+    reconnectSignal: () => invoke<ClientSnapshot>("reconnect_signal"),
+    saveDevice: (deviceId, alias) =>
+      invoke<ClientSnapshot>("save_device", { deviceId, alias }),
+    removeDevice: (deviceId) =>
+      invoke<ClientSnapshot>("remove_device", { deviceId }),
     startCall: (peerId, scope) =>
       invoke<ClientSnapshot>("start_call", { peerId, scope }),
-    simulateIncomingCall: (callerId, scope) =>
-      invoke<ClientSnapshot>("simulate_incoming_call", { callerId, scope }),
     acceptCall: (sessionId, grantedScope) =>
       invoke<ClientSnapshot>("accept_call", { sessionId, grantedScope }),
     rejectCall: (sessionId) =>
@@ -417,24 +500,32 @@ export function createClientBridge(): ClientBridge {
     endSession: (reason = "user_ended") =>
       invoke<ClientSnapshot>("end_session", { reason }),
     resetSession: () => invoke<ClientSnapshot>("reset_session"),
-    simulateRemoteAccept: (grantedScope) =>
-      invoke<ClientSnapshot>("simulate_remote_accept", { grantedScope }),
-    simulateRemoteReject: () => invoke<ClientSnapshot>("simulate_remote_reject"),
-    setScaleMode: (mode) => invoke<ClientSnapshot>("set_scale_mode", { mode }),
-    sendMockInput: (x, y) => invoke<ClientSnapshot>("send_mock_input", { x, y }),
-    switchConnectionPath: (path, fallbackReason) =>
-      invoke<ClientSnapshot>("switch_connection_path", {
-        path,
-        fallbackReason: fallbackReason ?? null,
-      }),
-    simulateTransportFailure: (reason) =>
-      invoke<ClientSnapshot>("simulate_transport_failure", {
-        reason: reason ?? null,
-      }),
-    setViewportTransform: (orientation, zoom) =>
-      invoke<ClientSnapshot>("set_viewport_transform", { orientation, zoom }),
+    async attachVideoChannel(onFrame) {
+      const channel = new Channel<ArrayBuffer>();
+      let disposed = false;
+      channel.onmessage = (buf) => {
+        if (disposed || !(buf instanceof ArrayBuffer)) {
+          return;
+        }
+        const parsed = decodeVideoFrameBuffer(buf);
+        if (parsed) {
+          onFrame(parsed);
+        }
+      };
+      await invoke<void>("attach_video_channel", { channel });
+      return () => {
+        disposed = true;
+      };
+    },
+    sendRemoteInput: (event) => invoke<void>("send_remote_input", { event }),
     sendSoftKeyboardText: (text) =>
       invoke<ClientSnapshot>("send_soft_keyboard_text", { text }),
+    releaseAllInputs: () => invoke<void>("release_all_inputs"),
+    setScaleMode: (mode) => invoke<ClientSnapshot>("set_scale_mode", { mode }),
+    setVideoQuality: (quality) =>
+      invoke<ClientSnapshot>("set_video_quality", { quality }),
+    setViewportTransform: (orientation, zoom) =>
+      invoke<ClientSnapshot>("set_viewport_transform", { orientation, zoom }),
     triggerAppBackground: () =>
       invoke<ClientSnapshot>("trigger_app_background"),
     triggerAppResume: () => invoke<ClientSnapshot>("trigger_app_resume"),

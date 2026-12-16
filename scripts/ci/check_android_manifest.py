@@ -3,6 +3,7 @@
 
 import pathlib
 import sys
+import tomllib
 import xml.etree.ElementTree as ET
 
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
@@ -30,6 +31,22 @@ FORBIDDEN_CRATES = (
     "novadesk-platform-linux",
     "novadesk-platform-windows",
 )
+
+DESKTOP_ONLY_CFGS = {
+    'cfg(target_os = "linux")',
+    'cfg(target_os = "windows")',
+    'cfg(target_os = "macos")',
+    'cfg(not(target_os = "android"))',
+    'cfg(not(any(target_os = "android", target_os = "ios")))',
+}
+
+
+def _normalize_cfg(raw: str) -> str:
+    return " ".join(raw.replace("'", '"').split())
+
+
+def _is_desktop_only_cfg(raw: str) -> bool:
+    return _normalize_cfg(raw) in DESKTOP_ONLY_CFGS
 
 
 def audit_manifest_xml(xml_text: str) -> list[str]:
@@ -65,13 +82,43 @@ def audit_manifest_xml(xml_text: str) -> list[str]:
     return errors
 
 
+def audit_cargo_toml_text(toml_text: str, label: str) -> list[str]:
+    try:
+        data = tomllib.loads(toml_text)
+    except tomllib.TOMLDecodeError as exc:
+        return [f"{label}: invalid TOML: {exc}"]
+
+    errors: list[str] = []
+    dep_tables = ("dependencies", "build-dependencies", "dev-dependencies")
+
+    for section in dep_tables:
+        deps = data.get(section)
+        if isinstance(deps, dict):
+            for crate in FORBIDDEN_CRATES:
+                if crate in deps:
+                    errors.append(
+                        f"{label}: controller-only crate must not depend on {crate} in [{section}]"
+                    )
+
+    targets = data.get("target")
+    if isinstance(targets, dict):
+        for cfg_expr, tbl in targets.items():
+            if _is_desktop_only_cfg(cfg_expr) or not isinstance(tbl, dict):
+                continue
+            for section in dep_tables:
+                deps = tbl.get(section)
+                if isinstance(deps, dict):
+                    for crate in FORBIDDEN_CRATES:
+                        if crate in deps:
+                            errors.append(
+                                f"{label}: non-desktop target {cfg_expr!r} must not depend on {crate}"
+                            )
+
+    return errors
+
+
 def audit_cargo_toml(path: pathlib.Path) -> list[str]:
-    text = path.read_text(encoding="utf-8")
-    return [
-        f"{path}: controller-only crate must not depend on {crate}"
-        for crate in FORBIDDEN_CRATES
-        if crate in text
-    ]
+    return audit_cargo_toml_text(path.read_text(encoding="utf-8"), str(path))
 
 
 def main() -> int:
@@ -93,6 +140,7 @@ def main() -> int:
         errors.append(f"missing tauri.android.conf.json at {android_tauri_conf}")
     else:
         import json
+
         try:
             conf_data = json.loads(android_tauri_conf.read_text(encoding="utf-8"))
             if conf_data.get("identifier") != EXPECTED_ANDROID_PACKAGE:

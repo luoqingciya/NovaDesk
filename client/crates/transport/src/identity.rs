@@ -22,6 +22,10 @@ impl DeviceKeypair {
         }
     }
 
+    pub fn seed_bytes(&self) -> [u8; 32] {
+        self.signing.to_bytes()
+    }
+
     pub fn public_key_bytes(&self) -> Vec<u8> {
         self.signing.verifying_key().to_bytes().to_vec()
     }
