@@ -33,6 +33,7 @@ func main() {
 	voucherKeyFingerprint := config.KeyFingerprint(verifyKey)
 	hub := relayws.NewHub(verifyKey, cfg.PairWaitTimeout, cfg.RelayMaxBytesPerSec, logger)
 
+	tlsEnabled := cfg.TLSCertFile != "" && cfg.TLSKeyFile != ""
 	srv := httpserver.New(
 		"relay",
 		cfg.ListenAddr,
@@ -44,9 +45,10 @@ func main() {
 				"active_relays":           active,
 				"waiting_peers":           waiting,
 				"voucher_key_fingerprint": voucherKeyFingerprint,
+				"tls_enabled":             tlsEnabled,
 			}
 		},
-	)
+	).WithTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
 	srv.Handle("/ws/relay/v1", hub)
 
 	if err := httpserver.RunWithSignalsServer(srv, cfg.ShutdownTimeout); err != nil {

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	protocolv1 "github.com/luoqingciya/NovaDesk/server/internal/protocol/v1"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -58,5 +59,53 @@ func TestCheckedInFixtures(t *testing.T) {
 		if _, err := DecodeAndValidateEnvelope(raw); err == nil {
 			t.Fatalf("invalid fixture %s unexpectedly passed", f)
 		}
+	}
+}
+
+func TestCandidateOfferSupportsIPv6UdpAndReflexive(t *testing.T) {
+	valid := &protocolv1.Envelope{
+		ProtocolVersion: ProtocolVersionV1,
+		MessageId:       "msg-cand-v6-udp",
+		TimestampMs:     1765800073000,
+		Payload: &protocolv1.Envelope_CandidateOffer{
+			CandidateOffer: &protocolv1.CandidateOffer{
+				SessionId:      "sess-v6-udp",
+				SenderDeviceId: "ctrl-01",
+				Candidates: []*protocolv1.DirectCandidate{
+					{
+						Ip:        "2001:db8::42",
+						Port:      45123,
+						Transport: "udp",
+						Kind:      protocolv1.CandidateKind_CANDIDATE_KIND_REFLEXIVE,
+						Priority:  130,
+					},
+					{
+						Ip:        "2001:db8::42",
+						Port:      45124,
+						Transport: "tcp",
+						Kind:      protocolv1.CandidateKind_CANDIDATE_KIND_HOST,
+						Priority:  140,
+					},
+				},
+				DirectTimeoutMs: 2500,
+			},
+		},
+	}
+	raw, err := EncodeEnvelope(valid)
+	if err != nil {
+		t.Fatalf("expected IPv6/UDP candidate offer to encode, got error: %v", err)
+	}
+	decoded, err := DecodeAndValidateEnvelope(raw)
+	if err != nil {
+		t.Fatalf("expected IPv6/UDP candidate offer to decode, got error: %v", err)
+	}
+	if !proto.Equal(valid, decoded) {
+		t.Fatalf("round-trip mismatch for IPv6/UDP candidate offer")
+	}
+
+	invalidTransport := proto.Clone(valid).(*protocolv1.Envelope)
+	invalidTransport.GetCandidateOffer().Candidates[0].Transport = "sctp"
+	if _, err := EncodeEnvelope(invalidTransport); err == nil {
+		t.Fatal("expected unsupported transport 'sctp' to fail validation")
 	}
 }

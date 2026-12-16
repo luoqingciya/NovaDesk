@@ -19,6 +19,19 @@ interface AppProps {
   initialLocale?: Locale;
 }
 
+function formatGroupedDeviceId(id: string): string {
+  if (/^\d{9}$/.test(id)) {
+    return `${id.slice(0, 3)} ${id.slice(3, 6)} ${id.slice(6, 9)}`;
+  }
+  return id;
+}
+
+function formatSignalHost(signalUrl: string): string {
+  const withoutScheme = signalUrl.replace(/^wss?:\/\//, "");
+  const slashIdx = withoutScheme.indexOf("/");
+  return slashIdx >= 0 ? withoutScheme.slice(0, slashIdx) : withoutScheme;
+}
+
 export function App({ bridge: providedBridge, initialLocale }: AppProps) {
   const [bridge] = useState<ClientBridge>(() => providedBridge ?? createClientBridge());
   const [snapshot, setSnapshot] = useState<ClientSnapshot | null>(null);
@@ -192,6 +205,15 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
         ? "uu-dot is-connecting"
         : "uu-dot is-offline";
 
+  const pathPillClass =
+    snapshot.connection.path === "direct"
+      ? "uu-pill is-direct"
+      : snapshot.connection.path === "relay"
+        ? "uu-pill is-relay"
+        : "uu-pill";
+
+  const signalHostLabel = formatSignalHost(snapshot.signal_url);
+
   return (
     <div className="uu-shell">
       <aside className="uu-sidebar" aria-label={t.sidebarAria}>
@@ -200,8 +222,8 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
             <img
               src={appIcon}
               alt=""
-              width={34}
-              height={34}
+              width={36}
+              height={36}
               className="uu-brand-logo"
             />
           </div>
@@ -237,7 +259,11 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
             aria-current={activeTab === "devices" ? "page" : undefined}
             onClick={() => setActiveTab("devices")}
           >
-            {t.navDevices}
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="2" y="4" width="20" height="13" rx="2" stroke="currentColor" strokeWidth="2" />
+              <path d="M8 21h8" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+            <span>{t.navDevices}</span>
           </button>
           <button
             type="button"
@@ -245,7 +271,10 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
             aria-current={activeTab === "session" ? "page" : undefined}
             onClick={() => setActiveTab("session")}
           >
-            {t.navSession}
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M5 12h14M13 6l6 6-6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            <span>{t.navSession}</span>
           </button>
           <button
             type="button"
@@ -253,7 +282,11 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
             aria-current={activeTab === "settings" ? "page" : undefined}
             onClick={() => setActiveTab("settings")}
           >
-            {t.navSettings}
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="2" />
+              <path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1l2.1-2.1M17 7l2.1-2.1" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+            <span>{t.navSettings}</span>
           </button>
           <button
             type="button"
@@ -261,7 +294,10 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
             aria-current={activeTab === "logs" ? "page" : undefined}
             onClick={() => setActiveTab("logs")}
           >
-            {t.navLogs}
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+            <span>{t.navLogs}</span>
           </button>
         </nav>
 
@@ -316,11 +352,21 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
 
       <main className="uu-main">
         <header className="uu-header">
-          <h1>{viewTitle}</h1>
+          <div>
+            <h1>{viewTitle}</h1>
+          </div>
           <div className="uu-status-strip" aria-label={t.statusStripAria}>
-            <span className="uu-status-item">{t.platformBadge(capabilities.platform)}</span>
-            <span className="uu-status-item">{t.signalStatusBadge(snapshot.signal_state)}</span>
-            <span className="uu-status-item">{t.pathBadge(snapshot.connection.path)}</span>
+            <span className="uu-pill">
+              <span className={dotClass} aria-hidden="true" />
+              <span>{t.signalStatusBadge(snapshot.signal_state)}</span>
+            </span>
+            <span className="uu-pill tabular" title={snapshot.signal_url}>
+              {signalHostLabel}
+            </span>
+            <span className="uu-pill">{t.platformBadge(capabilities.platform)}</span>
+            <span className={pathPillClass}>
+              {t.pathBadge(snapshot.connection.path, snapshot.connection.endpoint)}
+            </span>
           </div>
         </header>
 
@@ -346,44 +392,91 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
 
         {activeTab === "devices" && (
           <>
-            <section className="card" aria-labelledby="connect-heading">
-              <h2 id="connect-heading">{t.connectHeading}</h2>
-              <form
-                className="uu-connect-bar"
-                onSubmit={(e) => handleCallSubmit(e, "view_only")}
-              >
-                <div className="uu-connect-field">
-                  <label htmlFor="peer-id-input">{t.remoteIdLabel}</label>
-                  <input
-                    id="peer-id-input"
-                    type="text"
-                    value={peerIdInput}
-                    onChange={(e) => setPeerIdInput(e.target.value)}
-                    placeholder={t.remoteIdPlaceholder}
-                    disabled={!isIdle}
-                  />
+            <section className="uu-hero-grid" aria-label={t.navDevices}>
+              <article className="card uu-identity-hero" aria-labelledby="this-device-heading">
+                <div className="uu-card-header-row">
+                  <h2 id="this-device-heading">{t.thisDeviceHeading}</h2>
+                  <span className="uu-pill">
+                    <span className={dotClass} aria-hidden="true" />
+                    <span>{t.signalStatusBadge(snapshot.signal_state)}</span>
+                  </span>
                 </div>
-                <div className="actions">
+
+                <div className="uu-device-code-row">
+                  <div className="uu-device-code tabular" aria-hidden="true">
+                    {formatGroupedDeviceId(snapshot.local_device_id)}
+                  </div>
                   <button
                     type="button"
-                    className="primary"
-                    disabled={!isIdle || !snapshot.online}
-                    onClick={() =>
-                      void runAction(() => bridge.startCall(peerIdInput, "control"))
-                    }
+                    onClick={() => void handleCopyLocalId(snapshot.local_device_id)}
                   >
-                    {t.requestControlBtn}
-                  </button>
-                  <button type="submit" disabled={!isIdle || !snapshot.online}>
-                    {t.requestViewOnlyBtn}
+                    {copiedId ? t.copiedIdBtn : t.copyIdBtn}
                   </button>
                 </div>
-              </form>
+
+                <div className="uu-chip-row tabular">
+                  <span className="uu-chip">
+                    {t.keyFingerprint} <code>{snapshot.device_fingerprint}</code>
+                  </span>
+                  <span className="uu-chip" title={snapshot.signal_url}>
+                    {signalHostLabel}
+                  </span>
+                </div>
+              </article>
+
+              <article className="card" aria-labelledby="connect-heading">
+                <h2 id="connect-heading">{t.connectHeading}</h2>
+                <form
+                  className="uu-connect-form"
+                  aria-labelledby="connect-heading"
+                  onSubmit={(e) => handleCallSubmit(e, "view_only")}
+                >
+                  <div className="uu-connect-field">
+                    <label htmlFor="peer-id-input">{t.remoteIdLabel}</label>
+                    <input
+                      id="peer-id-input"
+                      name="peer_id"
+                      type="text"
+                      inputMode="text"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      enterKeyHint="go"
+                      aria-describedby="peer-id-hint"
+                      value={peerIdInput}
+                      onChange={(e) => setPeerIdInput(e.target.value)}
+                      placeholder={t.remoteIdPlaceholder}
+                      disabled={!isIdle}
+                    />
+                    <span id="peer-id-hint" className="uu-field-hint">
+                      {t.remoteIdHint}
+                    </span>
+                  </div>
+                  <div className="actions">
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={!isIdle || !snapshot.online}
+                      onClick={() =>
+                        void runAction(() => bridge.startCall(peerIdInput, "control"))
+                      }
+                    >
+                      {t.requestControlBtn}
+                    </button>
+                    <button type="submit" disabled={!isIdle || !snapshot.online}>
+                      {t.requestViewOnlyBtn}
+                    </button>
+                  </div>
+                </form>
+              </article>
             </section>
 
             <section className="uu-device-container" aria-labelledby="device-cards-heading">
               <div className="card">
-                <h2 id="device-cards-heading">{t.savedDevicesHeading}</h2>
+                <div className="uu-card-header-row">
+                  <h2 id="device-cards-heading">{t.savedDevicesHeading}</h2>
+                  <span className="uu-pill tabular">{snapshot.saved_devices.length}</span>
+                </div>
                 {snapshot.saved_devices.length === 0 ? (
                   <p className="uu-device-sub">{t.emptySavedDevices}</p>
                 ) : (
@@ -415,19 +508,12 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
                                 />
                               </svg>
                             </div>
-                            <div>
+                            <div className="uu-device-meta">
                               <div className="uu-device-name">{dev.alias}</div>
                               <div className="uu-device-sub tabular">{dev.id}</div>
                             </div>
                           </div>
-                          <div className="actions">
-                            <button
-                              type="button"
-                              disabled={!isIdle}
-                              onClick={() => setPeerIdInput(dev.id)}
-                            >
-                              {t.selectDeviceBtn(dev.id)}
-                            </button>
+                          <div className="actions uu-device-actions">
                             <button
                               type="button"
                               className="primary"
@@ -438,6 +524,13 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
                               }}
                             >
                               {t.quickConnectBtn}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!isIdle}
+                              onClick={() => setPeerIdInput(dev.id)}
+                            >
+                              {t.selectDeviceBtn(dev.id)}
                             </button>
                             <button
                               type="button"
@@ -453,33 +546,45 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
                     })}
                   </div>
                 )}
-
-                <form className="uu-connect-bar" onSubmit={handleSaveDeviceSubmit}>
-                  <div className="uu-connect-field">
-                    <label htmlFor="add-device-id">{t.addDeviceIdLabel}</label>
-                    <input
-                      id="add-device-id"
-                      type="text"
-                      value={newDeviceId}
-                      onChange={(e) => setNewDeviceId(e.target.value)}
-                      placeholder={t.addDeviceIdPlaceholder}
-                    />
-                  </div>
-                  <div className="uu-connect-field">
-                    <label htmlFor="add-device-alias">{t.addDeviceAliasLabel}</label>
-                    <input
-                      id="add-device-alias"
-                      type="text"
-                      value={newDeviceAlias}
-                      onChange={(e) => setNewDeviceAlias(e.target.value)}
-                      placeholder={t.addDeviceAliasPlaceholder}
-                    />
-                  </div>
-                  <div className="actions">
-                    <button type="submit">{t.saveDeviceBtn}</button>
-                  </div>
-                </form>
               </div>
+            </section>
+
+            <section className="card" aria-labelledby="add-device-heading">
+              <h2 id="add-device-heading">{t.addDeviceHeading}</h2>
+              <form
+                className="uu-connect-bar"
+                aria-labelledby="add-device-heading"
+                onSubmit={handleSaveDeviceSubmit}
+              >
+                <div className="uu-connect-field">
+                  <label htmlFor="add-device-id">{t.addDeviceIdLabel}</label>
+                  <input
+                    id="add-device-id"
+                    name="new_device_id"
+                    type="text"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    value={newDeviceId}
+                    onChange={(e) => setNewDeviceId(e.target.value)}
+                    placeholder={t.addDeviceIdPlaceholder}
+                  />
+                </div>
+                <div className="uu-connect-field">
+                  <label htmlFor="add-device-alias">{t.addDeviceAliasLabel}</label>
+                  <input
+                    id="add-device-alias"
+                    name="new_device_alias"
+                    type="text"
+                    value={newDeviceAlias}
+                    onChange={(e) => setNewDeviceAlias(e.target.value)}
+                    placeholder={t.addDeviceAliasPlaceholder}
+                  />
+                </div>
+                <div className="actions">
+                  <button type="submit">{t.saveDeviceBtn}</button>
+                </div>
+              </form>
             </section>
           </>
         )}
@@ -495,7 +600,7 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
             {session.kind === "calling" && (
               <div className="uu-stage">
                 <div className="uu-stage-canvas">
-                  <div>
+                  <div className="uu-host-sharing-box">
                     <p>{t.callingText(session.peer_id, session.requested_scope)}</p>
                     <p className="uu-device-sub">{t.callingSubtext}</p>
                     <div className="actions" style={{ justifyContent: "center" }}>
@@ -520,12 +625,12 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
               <div className="uu-stage">
                 <div className="uu-stage-bar">
                   <div className="uu-stage-metrics tabular">
-                    <span>{t.metricSession(session.session_id)}</span>
-                    <span>{t.metricPeer(session.peer_id)}</span>
-                    <span>{t.metricRole(session.role)}</span>
-                    <span>{t.metricScope(session.granted_scope)}</span>
-                    <span>{t.metricInput(session.input_enabled)}</span>
-                    <span>
+                    <span className="uu-stage-chip">{t.metricSession(session.session_id)}</span>
+                    <span className="uu-stage-chip">{t.metricPeer(session.peer_id)}</span>
+                    <span className="uu-stage-chip">{t.metricRole(session.role)}</span>
+                    <span className="uu-stage-chip">{t.metricScope(session.granted_scope)}</span>
+                    <span className="uu-stage-chip">{t.metricInput(session.input_enabled)}</span>
+                    <span className="uu-stage-chip">
                       {t.metricResolution(
                         snapshot.video_stats.width,
                         snapshot.video_stats.height,
@@ -533,10 +638,10 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
                       )}
                     </span>
                     {snapshot.connection.short_auth_code && (
-                      <span>{t.metricSas(snapshot.connection.short_auth_code)}</span>
+                      <span className="uu-stage-chip">{t.metricSas(snapshot.connection.short_auth_code)}</span>
                     )}
                     {snapshot.connection.rtt_ms !== null && (
-                      <span>{t.metricRtt(snapshot.connection.rtt_ms)}</span>
+                      <span className="uu-stage-chip">{t.metricRtt(snapshot.connection.rtt_ms)}</span>
                     )}
                   </div>
                 </div>
@@ -574,34 +679,34 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
               <div className="uu-stage">
                 <div className="uu-stage-bar">
                   <div className="uu-stage-metrics tabular">
-                    <span>{t.metricSession(session.session_id)}</span>
-                    <span>{t.metricPeer(session.peer_id)}</span>
-                    <span>{t.metricRole(session.role)}</span>
-                    <span>{t.metricScope(session.granted_scope)}</span>
-                    <span>{t.metricInput(session.input_enabled)}</span>
-                    <span>
+                    <span className="uu-stage-chip">{t.metricSession(session.session_id)}</span>
+                    <span className="uu-stage-chip">{t.metricPeer(session.peer_id)}</span>
+                    <span className="uu-stage-chip">{t.metricRole(session.role)}</span>
+                    <span className="uu-stage-chip">{t.metricScope(session.granted_scope)}</span>
+                    <span className="uu-stage-chip">{t.metricInput(session.input_enabled)}</span>
+                    <span className="uu-stage-chip">
                       {t.metricResolution(
                         snapshot.video_stats.width,
                         snapshot.video_stats.height,
                         snapshot.video_stats.fps,
                       )}
                     </span>
-                    <span>{t.metricScale(snapshot.scale_mode)}</span>
+                    <span className="uu-stage-chip">{t.metricScale(snapshot.scale_mode)}</span>
                     {!isDesktop && (
                       <>
-                        <span>{t.metricOrientation(snapshot.mobile.orientation)}</span>
-                        <span>{t.metricZoom(snapshot.mobile.zoom)}</span>
-                        <span>{t.metricLifecycle(snapshot.mobile.lifecycle)}</span>
+                        <span className="uu-stage-chip">{t.metricOrientation(snapshot.mobile.orientation)}</span>
+                        <span className="uu-stage-chip">{t.metricZoom(snapshot.mobile.zoom)}</span>
+                        <span className="uu-stage-chip">{t.metricLifecycle(snapshot.mobile.lifecycle)}</span>
                       </>
                     )}
                     {snapshot.connection.endpoint && (
-                      <span>{t.metricEndpoint(snapshot.connection.endpoint)}</span>
+                      <span className="uu-stage-chip">{t.metricEndpoint(snapshot.connection.endpoint)}</span>
                     )}
                     {snapshot.connection.short_auth_code && (
-                      <span>{t.metricSas(snapshot.connection.short_auth_code)}</span>
+                      <span className="uu-stage-chip">{t.metricSas(snapshot.connection.short_auth_code)}</span>
                     )}
                     {snapshot.connection.rtt_ms !== null && (
-                      <span>{t.metricRtt(snapshot.connection.rtt_ms)}</span>
+                      <span className="uu-stage-chip">{t.metricRtt(snapshot.connection.rtt_ms)}</span>
                     )}
                   </div>
 
@@ -826,52 +931,90 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
         )}
 
         {activeTab === "settings" && (
-          <section className="card" aria-labelledby="server-settings-heading">
-            <h2 id="server-settings-heading">{t.serverHeading}</h2>
-            <p className="uu-device-sub">{t.serverGuideText}</p>
-            <form className="uu-settings-form" onSubmit={handleServerSaveSubmit}>
-              <div className="uu-connect-field">
-                <label htmlFor="signal-url-input">{t.serverUrlLabel}</label>
-                <input
-                  id="signal-url-input"
-                  type="text"
-                  value={serverUrlInput}
-                  onChange={(e) => setServerUrlInput(e.target.value)}
-                  placeholder={t.serverUrlPlaceholder}
-                />
+          <div className="uu-settings-grid">
+            <section className="card" aria-labelledby="server-settings-heading">
+              <h2 id="server-settings-heading">{t.serverHeading}</h2>
+              <p className="uu-device-sub">{t.serverGuideText}</p>
+              <form
+                className="uu-settings-form"
+                aria-labelledby="server-settings-heading"
+                onSubmit={handleServerSaveSubmit}
+              >
+                <div className="uu-connect-field">
+                  <label htmlFor="signal-url-input">{t.serverUrlLabel}</label>
+                  <input
+                    id="signal-url-input"
+                    name="signal_url"
+                    type="text"
+                    inputMode="url"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    aria-describedby="signal-url-hint"
+                    value={serverUrlInput}
+                    onChange={(e) => setServerUrlInput(e.target.value)}
+                    placeholder={t.serverUrlPlaceholder}
+                  />
+                  <span id="signal-url-hint" className="uu-field-hint">
+                    {t.serverUrlHint}
+                  </span>
+                </div>
+                <div className="uu-connect-field">
+                  <label htmlFor="local-id-input">{t.localIdEditLabel}</label>
+                  <input
+                    id="local-id-input"
+                    name="local_device_id"
+                    type="text"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    value={localIdInput}
+                    onChange={(e) => setLocalIdInput(e.target.value)}
+                  />
+                </div>
+                <div className="actions">
+                  <button type="submit" className="primary">
+                    {t.saveReconnectBtn}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void runAction(() => bridge.reconnectSignal())}
+                  >
+                    {t.reconnectBtn}
+                  </button>
+                </div>
+              </form>
+            </section>
+
+            <section className="card" aria-labelledby="network-overview-heading">
+              <h2 id="network-overview-heading">{t.networkOverviewHeading}</h2>
+              <div className="uu-meta-list tabular">
+                <div className="uu-meta-row">
+                  <span className="uu-device-sub">{t.currentEndpointLabel}</span>
+                  <code>{snapshot.signal_url}</code>
+                </div>
+                <div className="uu-meta-row">
+                  <span className="uu-device-sub">{t.keyFingerprint}</span>
+                  <code>{snapshot.device_fingerprint}</code>
+                </div>
               </div>
-              <div className="uu-connect-field">
-                <label htmlFor="local-id-input">{t.localIdEditLabel}</label>
-                <input
-                  id="local-id-input"
-                  type="text"
-                  value={localIdInput}
-                  onChange={(e) => setLocalIdInput(e.target.value)}
-                />
-              </div>
-              <div className="actions">
-                <button type="submit" className="primary">
-                  {t.saveReconnectBtn}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void runAction(() => bridge.reconnectSignal())}
-                >
-                  {t.reconnectBtn}
-                </button>
-              </div>
-            </form>
-          </section>
+              <p className="uu-device-sub">{t.p2pCapabilitiesText}</p>
+            </section>
+          </div>
         )}
 
         {activeTab === "logs" && (
           <section className="card" aria-labelledby="logs-heading">
             <h2 id="logs-heading">{t.logsHeading}</h2>
-            <ul className="log-list" aria-label={t.activityLogAria}>
-              {snapshot.activity_log.map((entry, idx) => (
-                <li key={`${idx}-${entry}`}>{entry}</li>
-              ))}
-            </ul>
+            {snapshot.activity_log.length === 0 ? (
+              <p className="uu-device-sub">{t.emptyLogsText}</p>
+            ) : (
+              <ul className="log-list tabular" aria-label={t.activityLogAria}>
+                {snapshot.activity_log.map((entry, idx) => (
+                  <li key={`${idx}-${entry}`}>{entry}</li>
+                ))}
+              </ul>
+            )}
           </section>
         )}
       </main>

@@ -46,18 +46,21 @@ compose_cmd() {
 }
 
 check_endpoints() {
-  python3 - "${SIGNAL_PORT}" "${RELAY_PORT}" <<'PY'
-import json, sys, time, urllib.request
+  python3 - "${SIGNAL_PORT}" "${RELAY_PORT}" "${TLS_MODE:-off}" <<'PY'
+import json, ssl, sys, time, urllib.request
 
 signal_port = int(sys.argv[1])
 relay_port = int(sys.argv[2])
+tls_mode = sys.argv[3].strip().lower()
+scheme = "https" if tls_mode == "custom" else "http"
+ctx = ssl._create_unverified_context() if scheme == "https" else None
 fps = {}
 
 for name, port in [("signal", signal_port), ("relay", relay_port)]:
     ready = False
     for _ in range(40):
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/readyz", timeout=2) as resp:
+            with urllib.request.urlopen(f"{scheme}://127.0.0.1:{port}/readyz", timeout=2, context=ctx) as resp:
                 if resp.status == 200:
                     ready = True
                     break
@@ -67,8 +70,8 @@ for name, port in [("signal", signal_port), ("relay", relay_port)]:
         raise SystemExit(f"ERROR: {name} on port {port} did not become ready")
 
     for path in ("/healthz", "/readyz", "/info"):
-        url = f"http://127.0.0.1:{port}{path}"
-        with urllib.request.urlopen(url, timeout=5) as resp:
+        url = f"{scheme}://127.0.0.1:{port}{path}"
+        with urllib.request.urlopen(url, timeout=5, context=ctx) as resp:
             body = resp.read().decode("utf-8").strip()
             if resp.status != 200:
                 raise SystemExit(f"ERROR: {url} returned HTTP {resp.status}")

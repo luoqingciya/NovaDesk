@@ -7,33 +7,52 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." 2>/dev/null && pwd || true)"
 RUNTIME="docker"
 DOMAIN=""
 TLS_MODE="off"
+TLS_CERT=""
+TLS_KEY=""
 SIGNAL_PORT="18081"
 RELAY_PORT="18082"
+STUN_PORT="3478"
 PUBLIC_HOST=""
-VERSION="v0.1.0-Alpha.2"
+RELAY_PUBLIC_URL_OVERRIDE=""
+BIND_IP="0.0.0.0"
+VERSION="v0.1.0-Alpha.4"
 INSTALL_DIR="/opt/novadesk"
 REPO="luoqingciya/NovaDesk"
 REGISTRY=""
 BUILD_LOCAL="false"
 NON_INTERACTIVE="false"
 
+format_url_host() {
+  local host="$1"
+  if [[ "${host}" == *:* && "${host}" != \[*\] ]]; then
+    echo "[${host}]"
+  else
+    echo "${host}"
+  fi
+}
+
 usage() {
   cat <<'EOF'
 NovaDesk Server Online Installer
 
 Usage: install.sh [OPTIONS]
-  --runtime docker|systemd   Deployment runtime (default: docker)
-  --domain <fqdn>            Public domain name (required for --tls auto)
-  --tls auto|off             Enable automatic HTTPS/WSS via Caddy (default: off)
-  --signal-port <port>       Signal host port (default: 18081)
-  --relay-port <port>        Relay host port (default: 18082)
-  --public-host <host>       Public IP or hostname advertised in RelayGrant URL
-  --version <tag>            Release tag/version (default: v0.1.0-Alpha.2)
-  --install-dir <dir>        Installation directory (default: /opt/novadesk)
-  --repo <owner/repo>        GitHub repository (default: luoqingciya/NovaDesk)
-  --registry <prefix>        Container registry prefix (default: ghcr.io/<repo>)
-  --build-local              Build images/binaries from local checkout instead of pulling
-  --non-interactive          Run without interactive prompts
+  --runtime docker|systemd       Deployment runtime (default: docker)
+  --domain <fqdn>                Public domain name (sets default --public-host; required for --tls auto)
+  --tls off|auto|custom          TLS mode (default: off; auto uses Caddy Let's Encrypt on docker; custom uses --tls-cert/--tls-key)
+  --tls-cert <path>              PEM certificate path for --tls custom
+  --tls-key <path>               PEM private key path for --tls custom
+  --signal-port <port>           Signal host port (default: 18081)
+  --relay-port <port>            Relay host port (default: 18082)
+  --stun-port <port>             STUN UDP port on signal for NAT hole punching, or 0 to disable (default: 3478)
+  --public-host <host>           Public IP (IPv4/IPv6) or domain advertised in RelayGrant URL
+  --relay-public-url <url>       Explicit ws:// or wss:// URL for RelayGrant (overrides host/port assembly)
+  --bind-ip <ip>                 Bind IP for host ports (default: 0.0.0.0, or 127.0.0.1 for --tls auto)
+  --version <tag>                Release tag/version (default: v0.1.0-Alpha.4)
+  --install-dir <dir>            Installation directory (default: /opt/novadesk)
+  --repo <owner/repo>            GitHub repository (default: luoqingciya/NovaDesk)
+  --registry <prefix>            Container registry prefix (default: ghcr.io/<repo>)
+  --build-local                  Build images/binaries from local checkout instead of pulling
+  --non-interactive              Run without interactive prompts
 EOF
 }
 
@@ -42,9 +61,14 @@ while [[ $# -gt 0 ]]; do
     --runtime) RUNTIME="$2"; shift 2 ;;
     --domain) DOMAIN="$2"; shift 2 ;;
     --tls) TLS_MODE="$2"; shift 2 ;;
+    --tls-cert) TLS_CERT="$2"; shift 2 ;;
+    --tls-key) TLS_KEY="$2"; shift 2 ;;
     --signal-port) SIGNAL_PORT="$2"; shift 2 ;;
     --relay-port) RELAY_PORT="$2"; shift 2 ;;
+    --stun-port) STUN_PORT="$2"; shift 2 ;;
     --public-host) PUBLIC_HOST="$2"; shift 2 ;;
+    --relay-public-url) RELAY_PUBLIC_URL_OVERRIDE="$2"; shift 2 ;;
+    --bind-ip) BIND_IP="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     --install-dir) INSTALL_DIR="$2"; shift 2 ;;
     --repo) REPO="$2"; shift 2 ;;
@@ -65,6 +89,11 @@ if [[ "${RUNTIME}" != "docker" && "${RUNTIME}" != "systemd" ]]; then
   exit 1
 fi
 
+if [[ "${TLS_MODE}" != "off" && "${TLS_MODE}" != "auto" && "${TLS_MODE}" != "custom" ]]; then
+  echo "ERROR: --tls must be 'off', 'auto', or 'custom'." >&2
+  exit 1
+fi
+
 if [[ "${TLS_MODE}" == "auto" ]]; then
   if [[ "${RUNTIME}" != "docker" ]]; then
     echo "ERROR: --tls auto is currently supported only with --runtime docker." >&2
@@ -72,6 +101,13 @@ if [[ "${TLS_MODE}" == "auto" ]]; then
   fi
   if [[ -z "${DOMAIN}" ]]; then
     echo "ERROR: --domain <fqdn> is required when --tls auto is set." >&2
+    exit 1
+  fi
+fi
+
+if [[ "${TLS_MODE}" == "custom" ]]; then
+  if [[ -z "${TLS_CERT}" || -z "${TLS_KEY}" || ! -f "${TLS_CERT}" || ! -f "${TLS_KEY}" ]]; then
+    echo "ERROR: --tls custom requires readable --tls-cert and --tls-key files." >&2
     exit 1
   fi
 fi
@@ -84,12 +120,21 @@ if [[ -z "${PUBLIC_HOST}" ]]; then
   fi
 fi
 
-if [[ "${TLS_MODE}" == "auto" ]]; then
+URL_HOST="$(format_url_host "${PUBLIC_HOST}")"
+if [[ -n "${RELAY_PUBLIC_URL_OVERRIDE}" ]]; then
+  RELAY_PUBLIC_URL="${RELAY_PUBLIC_URL_OVERRIDE}"
+elif [[ "${TLS_MODE}" == "auto" ]]; then
   RELAY_PUBLIC_URL="wss://${DOMAIN}/ws/relay/v1"
   BIND_IP="127.0.0.1"
+elif [[ "${TLS_MODE}" == "custom" ]]; then
+  RELAY_PUBLIC_URL="wss://${URL_HOST}:${RELAY_PORT}/ws/relay/v1"
 else
-  RELAY_PUBLIC_URL="ws://${PUBLIC_HOST}:${RELAY_PORT}/ws/relay/v1"
-  BIND_IP="0.0.0.0"
+  RELAY_PUBLIC_URL="ws://${URL_HOST}:${RELAY_PORT}/ws/relay/v1"
+fi
+
+STUN_LISTEN_ADDR=""
+if [[ "${STUN_PORT}" != "0" && -n "${STUN_PORT}" ]]; then
+  STUN_LISTEN_ADDR=":${STUN_PORT}"
 fi
 
 fetch_repo_file() {
@@ -149,11 +194,24 @@ if [[ "${RUNTIME}" == "docker" ]]; then
 
   TLS_COMPOSE_PATH=""
   CADDYFILE_PATH="${INSTALL_DIR}/Caddyfile"
+  TLS_CERT_DEST=""
+  TLS_KEY_DEST=""
   if [[ "${TLS_MODE}" == "auto" ]]; then
     fetch_repo_file "deploy/docker/compose.tls.yaml" "${INSTALL_DIR}/compose.tls.yaml"
     fetch_repo_file "deploy/docker/Caddyfile.template" "${INSTALL_DIR}/Caddyfile.template"
     sed "s/\${NOVADESK_DOMAIN}/${DOMAIN}/g" "${INSTALL_DIR}/Caddyfile.template" > "${CADDYFILE_PATH}"
     TLS_COMPOSE_PATH="${INSTALL_DIR}/compose.tls.yaml"
+  elif [[ "${TLS_MODE}" == "custom" ]]; then
+    mkdir -p "${INSTALL_DIR}/certs"
+    chmod 0700 "${INSTALL_DIR}/certs"
+    cp "${TLS_CERT}" "${INSTALL_DIR}/certs/server.crt"
+    cp "${TLS_KEY}" "${INSTALL_DIR}/certs/server.key"
+    chmod 0644 "${INSTALL_DIR}/certs/server.crt"
+    chmod 0600 "${INSTALL_DIR}/certs/server.key"
+    TLS_CERT_DEST="${INSTALL_DIR}/certs/server.crt"
+    TLS_KEY_DEST="${INSTALL_DIR}/certs/server.key"
+    fetch_repo_file "deploy/docker/compose.tls-custom.yaml" "${INSTALL_DIR}/compose.tls-custom.yaml"
+    TLS_COMPOSE_PATH="${INSTALL_DIR}/compose.tls-custom.yaml"
   fi
 
   ENV_FILE="${INSTALL_DIR}/.env"
@@ -169,11 +227,15 @@ NOVADESK_VOUCHER_TTL=30s
 NOVADESK_PAIR_WAIT_TIMEOUT=15s
 NOVADESK_RELAY_MAX_BYTES_PER_SEC=20971520
 NOVADESK_RELAY_PUBLIC_URL=${RELAY_PUBLIC_URL}
+NOVADESK_STUN_LISTEN_ADDR=${STUN_LISTEN_ADDR}
 NOVADESK_KEYS_DIR=${KEYS_DIR}
 NOVADESK_BIND_IP=${BIND_IP}
 SIGNAL_HOST_PORT=${SIGNAL_PORT}
 RELAY_HOST_PORT=${RELAY_PORT}
+STUN_HOST_PORT=${STUN_PORT}
 NOVADESK_CADDYFILE=${CADDYFILE_PATH}
+NOVADESK_TLS_CERT_PATH=${TLS_CERT_DEST}
+NOVADESK_TLS_KEY_PATH=${TLS_KEY_DEST}
 EOF
 
   cat > "${INSTALL_DIR}/install.conf" <<EOF
@@ -182,10 +244,12 @@ INSTALL_DIR=${INSTALL_DIR}
 COMPOSE_PROJECT=novadesk
 COMPOSE_FILE=${INSTALL_DIR}/compose.prod.yaml
 TLS_COMPOSE_FILE=${TLS_COMPOSE_PATH}
+TLS_MODE=${TLS_MODE}
 ENV_FILE=${ENV_FILE}
 KEYS_DIR=${KEYS_DIR}
 SIGNAL_PORT=${SIGNAL_PORT}
 RELAY_PORT=${RELAY_PORT}
+STUN_PORT=${STUN_PORT}
 SIGNAL_IMAGE=${SIGNAL_IMAGE}:${IMAGE_TAG}
 RELAY_IMAGE=${RELAY_IMAGE}:${IMAGE_TAG}
 EOF
@@ -249,6 +313,20 @@ mkdir -p /etc/novadesk/keys
 if [[ ! -f /etc/novadesk/keys/voucher_signing.key || ! -f /etc/novadesk/keys/voucher_verify.pub ]]; then
   /usr/local/bin/novadesk-signal -gen-keys /etc/novadesk/keys
 fi
+
+SYS_TLS_CERT=""
+SYS_TLS_KEY=""
+if [[ "${TLS_MODE}" == "custom" ]]; then
+  mkdir -p /etc/novadesk/certs
+  cp "${TLS_CERT}" /etc/novadesk/certs/server.crt
+  cp "${TLS_KEY}" /etc/novadesk/certs/server.key
+  chmod 0750 /etc/novadesk/certs
+  chmod 0644 /etc/novadesk/certs/server.crt
+  chmod 0600 /etc/novadesk/certs/server.key
+  SYS_TLS_CERT="/etc/novadesk/certs/server.crt"
+  SYS_TLS_KEY="/etc/novadesk/certs/server.key"
+fi
+
 chown -R novadesk:novadesk /etc/novadesk
 chmod 0750 /etc/novadesk /etc/novadesk/keys
 chmod 0600 /etc/novadesk/keys/voucher_signing.key
@@ -263,6 +341,9 @@ NOVADESK_VOUCHER_TTL=30s
 NOVADESK_PAIR_WAIT_TIMEOUT=15s
 NOVADESK_RELAY_MAX_BYTES_PER_SEC=20971520
 NOVADESK_RELAY_PUBLIC_URL=${RELAY_PUBLIC_URL}
+NOVADESK_STUN_LISTEN_ADDR=${STUN_LISTEN_ADDR}
+NOVADESK_TLS_CERT_FILE=${SYS_TLS_CERT}
+NOVADESK_TLS_KEY_FILE=${SYS_TLS_KEY}
 EOF
 
 fetch_repo_file "deploy/systemd/novadesk-signal.service" /etc/systemd/system/novadesk-signal.service
@@ -275,8 +356,10 @@ RUNTIME=systemd
 INSTALL_DIR=/etc/novadesk
 ENV_FILE=/etc/novadesk/server.env
 KEYS_DIR=/etc/novadesk/keys
+TLS_MODE=${TLS_MODE}
 SIGNAL_PORT=${SIGNAL_PORT}
 RELAY_PORT=${RELAY_PORT}
+STUN_PORT=${STUN_PORT}
 EOF
 
 systemctl daemon-reload

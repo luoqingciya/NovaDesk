@@ -14,6 +14,7 @@ import (
 	"github.com/luoqingciya/NovaDesk/server/internal/adapters/config"
 	"github.com/luoqingciya/NovaDesk/server/internal/adapters/httpserver"
 	"github.com/luoqingciya/NovaDesk/server/internal/adapters/memory"
+	"github.com/luoqingciya/NovaDesk/server/internal/adapters/stunserver"
 	"github.com/luoqingciya/NovaDesk/server/internal/adapters/wsserver"
 	"github.com/luoqingciya/NovaDesk/server/internal/application"
 )
@@ -70,6 +71,16 @@ func main() {
 
 	hub.StartSweeper(ctx, cfg.CallSweepInterval)
 
+	if cfg.StunListenAddr != "" {
+		stunSrv := stunserver.New(cfg.StunListenAddr, logger)
+		go func() {
+			if stunErr := stunSrv.Run(ctx); stunErr != nil {
+				logger.Error("stun responder exited with error", "error", stunErr)
+			}
+		}()
+	}
+
+	tlsEnabled := cfg.TLSCertFile != "" && cfg.TLSKeyFile != ""
 	srv := httpserver.New(
 		"signal",
 		cfg.ListenAddr,
@@ -84,9 +95,11 @@ func main() {
 				"active_leases":           leases,
 				"active_sessions":         sessions,
 				"voucher_key_fingerprint": voucherKeyFingerprint,
+				"stun_listen_addr":        cfg.StunListenAddr,
+				"tls_enabled":             tlsEnabled,
 			}
 		},
-	)
+	).WithTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
 	srv.Handle("/ws/v1", hub)
 
 	if err := srv.Run(ctx, cfg.ShutdownTimeout); err != nil {

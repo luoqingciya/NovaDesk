@@ -4,13 +4,18 @@ pub mod e2e_channel;
 pub mod identity;
 pub mod relay_client;
 pub mod signaling;
+pub mod stun;
+pub mod udp_punch;
 
 use novadesk_protocol::ProtocolError;
 use std::sync::Once;
 use thiserror::Error;
 
 pub use connector::{ConnectPolicy, EstablishedSession, SessionConnector};
-pub use direct::{connect_direct_candidates, discover_local_lan_ip, DirectListener};
+pub use direct::{
+    connect_direct_candidates, discover_local_ipv6_ips, discover_local_lan_ip,
+    is_global_unicast_v6, DirectListener,
+};
 pub use e2e_channel::{
     ControlPacket, E2EPacket, EncryptedRelayChannel, EncryptedSessionChannel,
     EncryptedSessionReceiver, EncryptedSessionSender, InputPacket, PeerEndpoint, PeerIdentityStore,
@@ -19,6 +24,8 @@ pub use e2e_channel::{
 pub use identity::DeviceKeypair;
 pub use relay_client::RelayClient;
 pub use signaling::SignalingClient;
+pub use stun::{discover_reflexive_addr, discover_reflexive_from_any};
+pub use udp_punch::{punch_udp_socket, UdpFrameChannel, UdpFrameReader, UdpFrameWriter};
 
 static TLS_INIT: Once = Once::new();
 

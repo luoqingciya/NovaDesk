@@ -253,10 +253,10 @@ pub fn validate_envelope(env: &pb::Envelope) -> Result<(), ProtocolError> {
                         reason: "must be in 1..=65535",
                     });
                 }
-                if c.transport != "tcp" {
+                if !matches!(c.transport.as_str(), "tcp" | "udp") {
                     return Err(ProtocolError::InvalidField {
                         field: "candidate_offer.candidates.transport",
-                        reason: "must be tcp",
+                        reason: "must be tcp or udp",
                     });
                 }
                 if !matches!(
@@ -753,5 +753,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn candidate_offer_accepts_ipv6_udp_and_reflexive() {
+        let valid = pb::Envelope {
+            protocol_version: PROTOCOL_VERSION_V1,
+            message_id: "msg-cand-v6-udp".to_string(),
+            timestamp_ms: 1_765_800_073_000,
+            payload: Some(pb::envelope::Payload::CandidateOffer(pb::CandidateOffer {
+                session_id: "sess-v6-udp".to_string(),
+                sender_device_id: "ctrl-01".to_string(),
+                candidates: vec![
+                    pb::DirectCandidate {
+                        ip: "2001:db8::42".to_string(),
+                        port: 45123,
+                        transport: "udp".to_string(),
+                        kind: pb::CandidateKind::Reflexive as i32,
+                        priority: 130,
+                    },
+                    pb::DirectCandidate {
+                        ip: "2001:db8::42".to_string(),
+                        port: 45124,
+                        transport: "tcp".to_string(),
+                        kind: pb::CandidateKind::Host as i32,
+                        priority: 140,
+                    },
+                ],
+                direct_timeout_ms: 2500,
+            })),
+        };
+        let wire = encode_envelope(&valid);
+        let decoded = decode_and_validate_envelope(&wire).unwrap();
+        assert_eq!(decoded, valid);
+
+        let mut bad = valid;
+        if let Some(pb::envelope::Payload::CandidateOffer(ref mut offer)) = bad.payload {
+            offer.candidates[0].transport = "sctp".to_string();
+        }
+        assert!(decode_and_validate_envelope(&encode_envelope(&bad)).is_err());
     }
 }

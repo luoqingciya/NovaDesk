@@ -1,17 +1,19 @@
 # NovaDesk 服务端部署指南（在线 + 离线）
 
-NovaDesk 服务端由 `signal`（设备注册租约与会话撮合）和 `relay`（签名凭证校验与加密数据中继）两个独立无状态服务组成。本文档对比所有**在线部署**与**离线部署**模式，并给出标准化运维操作指引。
+NovaDesk 服务端由 `signal`（设备注册租约、会话撮合与内置 RFC 5389 STUN 打洞探测）和 `relay`（签名凭证校验与加密数据中继）两个独立无状态服务组成。**在线部署与离线部署交付完全同源的 Go 服务端能力（含 IPv6、域名直连、`wss://` TLS、内置 UDP STUN 打洞辅助及 `novadesk-ctl` 运维工具）**，唯一区别在于是否能联网申请 Let's Encrypt 证书。
 
-## 部署模式对比与选型
+## 部署模式对比与功能对等性
 
-| 模式 | 网络要求 | 权限要求 | 适用场景 | 入口命令 |
+| 模式 | 网络要求 | 权限要求 | 域名 / TLS / STUN 能力 | 入口命令 |
 | --- | --- | --- | --- | --- |
-| **在线 Docker（无 TLS）** | 需访问 GHCR | Docker | 前置已有 Nginx/SLB 反代或内测 | `deploy/online/install.sh --runtime docker` |
-| **在线 Docker + 自动 TLS（推荐）** | 需访问 GHCR + 公网 80/443 | Docker + 域名 | 公网生产开箱启用 `https://` 与 `wss://` | `deploy/online/install.sh --runtime docker --tls auto --domain <fqdn>` |
-| **在线 Systemd 原生服务** | 需访问 GitHub Release | Root + systemd | 无 Docker 的传统 Linux 云主机 | `deploy/online/install.sh --runtime systemd` |
-| **离线 Docker（`pull_policy: never`）** | **完全断网** | Docker | 内网隔离环境容器化交付 | `./install-offline.sh --runtime docker` |
-| **离线 Systemd 原生服务** | **完全断网** | Root + systemd | 内网裸机/虚拟机系统级托管 | `./install-offline.sh --runtime systemd` |
-| **离线便携二进制模式** | **完全断网** | **无需 Root** | 受限账号或快速验证环境 | `./install-offline.sh --runtime binary` |
+| **在线 Docker（无 TLS）** | 需访问 GHCR | Docker | 支持 `--domain` / `--public-host` / `--stun-port 3478` | `deploy/online/install.sh --runtime docker` |
+| **在线 Docker + 自动 TLS** | 需访问 GHCR + 公网 80/443 | Docker + 域名 | Caddy 自动签发 Let's Encrypt `wss://`（`/ws/v1` 与 `/ws/relay/v1`） | `deploy/online/install.sh --runtime docker --tls auto --domain <fqdn>` |
+| **在线 Systemd / 自定义 TLS** | 需访问 GitHub Release | Root + systemd | 支持 `--domain`、`--tls custom --tls-cert --tls-key` 与内置 STUN | `deploy/online/install.sh --runtime systemd` |
+| **离线 Docker（`pull_policy: never`）** | **完全断网** | Docker | 与在线等权，支持 `--domain`、`--tls custom`（自建/内网证书）、`--relay-public-url`、STUN | `./install-offline.sh --runtime docker` |
+| **离线 Systemd 原生服务** | **完全断网** | Root + systemd | 与在线等权，支持 `--domain`、`--tls custom`、`--relay-public-url`、STUN | `./install-offline.sh --runtime systemd` |
+| **离线便携二进制模式** | **完全断网** | **无需 Root** | 与在线等权，支持 `--domain`、`--tls custom`、`--relay-public-url`、STUN | `./install-offline.sh --runtime binary` |
+
+> **说明**：纯断网环境下无法连接 Let's Encrypt CA 申请公网 ACME 证书（即在线独有 `--tls auto`）；若离线内网需要域名 `wss://` 加密，可使用 `--tls custom --tls-cert ... --tls-key ...` 或前置 Nginx/HAProxy 配合 `--relay-public-url wss://desk.internal/ws/relay/v1`，功能与在线完全对等。
 
 ---
 
@@ -20,26 +22,26 @@ NovaDesk 服务端由 `signal`（设备注册租约与会话撮合）和 `relay`
 ### 1. Docker 在线部署（推荐，支持 Caddy 自动 HTTPS/WSS）
 
 ```bash
-# 不启用 TLS（暴露 :18081 与 :18082）：
-./deploy/online/install.sh \
-  --runtime docker \
-  --public-host <你的服务器公网IP> \
-  --version v0.1.0-Alpha.2 \
-  --non-interactive
-
-# 启用 Caddy 自动申请 Let's Encrypt HTTPS/WSS 证书（暴露 :80/:443）：
+# 启用 Caddy 自动申请 Let's Encrypt HTTPS/WSS 证书（暴露 :80/:443 与 UDP :3478 STUN）：
 ./deploy/online/install.sh \
   --runtime docker \
   --domain desk.example.com \
   --tls auto \
-  --version v0.1.0-Alpha.2 \
+  --version v0.1.0-Alpha.4 \
+  --non-interactive
+
+# 不启用 Caddy（暴露 :18081/:18082 TCP 与 :3478 UDP，可传入域名或公网 IPv4/IPv6）：
+./deploy/online/install.sh \
+  --runtime docker \
+  --domain desk.example.com \
+  --version v0.1.0-Alpha.4 \
   --non-interactive
 ```
 
 如通过远程一键脚本安装：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/luoqingciya/NovaDesk/v0.1.0-Alpha.2/deploy/online/install.sh | \
+curl -fsSL https://raw.githubusercontent.com/luoqingciya/NovaDesk/v0.1.0-Alpha.4/deploy/online/install.sh | \
   sudo bash -s -- --runtime docker --domain desk.example.com --tls auto
 ```
 
@@ -52,8 +54,9 @@ curl -fsSL https://raw.githubusercontent.com/luoqingciya/NovaDesk/v0.1.0-Alpha.2
 ```bash
 sudo ./deploy/online/install.sh \
   --runtime systemd \
-  --public-host <你的服务器IP> \
-  --version v0.1.0-Alpha.2
+  --domain desk.example.com \
+  --tls custom --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem \
+  --version v0.1.0-Alpha.4
 ```
 
 ---
@@ -67,29 +70,40 @@ sudo ./deploy/online/install.sh \
 ```bash
 # 包含静态 Go 二进制、Systemd 单元、Compose 离线清单与完整 Docker 镜像包：
 ./scripts/deploy/build-offline-bundle.sh \
-  --version v0.1.0-Alpha.2 \
+  --version v0.1.0-Alpha.4 \
   --arch amd64 \
   --with-docker-images \
   --output-dir ./dist-server
 ```
 
-脚本会在 `./dist-server` 下生成 `NovaDesk-server-offline-0.1.0-Alpha.2-linux-amd64.tar.gz` 及其 `.sha256` 校验文件。
+脚本会在 `./dist-server` 下生成 `NovaDesk-server-offline-0.1.0-Alpha.4-linux-amd64.tar.gz` 及其 `.sha256` 校验文件。
 
 ### 2. 在目标离线服务器校验并部署
 
 先将压缩包拷贝至内网服务器，核验 SHA-256（对照 Release `SHA256SUMS.txt` 或同目录 `.sha256` 文件）后解压：
 
 ```bash
-tar -xzf NovaDesk-server-offline-0.1.0-Alpha.2-linux-amd64.tar.gz
-cd NovaDesk-server-offline-0.1.0-Alpha.2-linux-amd64
+tar -xzf NovaDesk-server-offline-0.1.0-Alpha.4-linux-amd64.tar.gz
+cd NovaDesk-server-offline-0.1.0-Alpha.4-linux-amd64
 ```
 
-随后按目标服务器环境任选一种离线模式（安装脚本会自动校验内部 `SHA256SUMS.txt`、生成独立密钥并执行 `doctor` 健康检查）：
+随后按目标服务器环境任选一种离线模式（均支持 `--domain`、`--public-host`（含 IPv6）、`--tls custom` 与 `--relay-public-url`）：
 
 - **离线 Docker 模式（加载本地镜像包，`pull_policy: never`）**：
 
 ```bash
-sudo ./install-offline.sh --runtime docker --public-host 10.0.1.10
+sudo ./install-offline.sh --runtime docker --domain desk.internal
+```
+
+- **离线 Docker + 自备内网 TLS 证书（启用 `wss://`）**：
+
+```bash
+sudo ./install-offline.sh \
+  --runtime docker \
+  --domain desk.internal \
+  --tls custom \
+  --tls-cert /path/to/internal.crt \
+  --tls-key /path/to/internal.key
 ```
 
 - **离线 Systemd 模式（无 Docker，原生系统服务）**：
@@ -110,8 +124,9 @@ sudo ./install-offline.sh --runtime systemd --public-host 10.0.1.10
 
 | 服务 | 默认端口 | 协议 | 用途 |
 | --- | --- | --- | --- |
-| `signal` | `18081` | HTTP / WS (`/ws/v1`, `/healthz`, `/readyz`, `/info`) | 设备注册与呼叫撮合 |
-| `relay` | `18082` | HTTP / WS (`/ws/relay/v1`, `/healthz`, `/readyz`, `/info`) | 签名凭证校验与密文中继 |
+| `signal` | `18081` | HTTP/HTTPS · WS/WSS (`/ws/v1`, `/healthz`, `/readyz`, `/info`) | 设备注册与呼叫撮合 |
+| `signal (STUN)` | `3478` | **UDP（IPv4 + IPv6）** | 客户端公网反射端点探测与 NAT 打洞辅助（可用 `--stun-port 0` 关闭） |
+| `relay` | `18082` | HTTP/HTTPS · WS/WSS (`/ws/relay/v1`, `/healthz`, `/readyz`, `/info`) | 签名凭证校验与密文中继 |
 | `caddy`（仅 `--tls auto`） | `80`, `443` | HTTPS / WSS | 自动 TLS 终止与反代路由 |
 
 ## `novadesk-ctl` 运维管理 CLI
