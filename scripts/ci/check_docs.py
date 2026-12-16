@@ -9,7 +9,12 @@ LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 
 def check_markdown_links() -> list[str]:
     errors: list[str] = []
-    files = [ROOT / "README.md"]
+    files = [
+        ROOT / "README.md",
+        ROOT / "CHANGELOG.md",
+        ROOT / "deploy" / "README.md",
+        ROOT / "deploy" / "docker" / "README.md",
+    ]
     docs_dir = ROOT / "docs"
     if docs_dir.exists():
         files.extend(sorted(docs_dir.rglob("*.md")))

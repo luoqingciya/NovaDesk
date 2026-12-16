@@ -2,7 +2,9 @@
 
 **NovaDesk** 是一个可自托管的开源跨平台一对一远程桌面项目，客户端基于 **Rust + Tauri 2 + React 19** 构建，服务端基于 **Go** 实现，客户端、服务端与跨语言 Protobuf 契约均在同一单仓内协同维护。
 
-**当前版本定位：`v0.1.0-Alpha.1` 抢先体验准备就绪** — 已完成 M0–M6 全里程碑研发、全平台包名规范化（`cn.luoqingciya.NovaDesk.<平台>`）、类 UU 远程双栏桌面与触控交互界面重构、端到端身份鉴权加密（Ed25519 + X25519 + ChaCha20-Poly1305）、局域网直连优先与受限网络中继自动回退、持久密钥运维、完整 E2E/CI 发布流水线与校验体系，待合并 `main` 并打上 `v0.1.0-Alpha.1` 标签发布后即可供实机下载体验。
+> **快速导航**：[核心特性](#核心特性与安全边界) · [平台矩阵与包名](#平台支持与包名规范) · [发行产物命名](#发行产物命名规范与镜像地址) · [服务端部署（在线/离线）](#1-部署自托管-signal-与-relay-服务端在线--离线) · [客户端体验](#2-本地源码运行或下载体验客户端) · [更新日志](CHANGELOG.md)
+
+**当前基线：`v0.1.0-Alpha.2`**：已完成 M0–M6 核心能力、中英文双语完整本地化、桌面系统托盘驻留、全新品牌图标、Android 已签名 APK 构建流水线以及**在线 / 离线双模式**服务端生产部署套件。
 
 ## 核心特性与安全边界
 
@@ -14,26 +16,38 @@
   - 所有会话遵循一对一人工显式同意原则：被控端可拒绝、降级为 `ViewOnly`（仅查看）或在通话期间随时点击“撤权”。
   - 只读模式下阻断全部输入事件；降权、路径切换（直连 ↔ 中继）、切后台或断线均立即释放所有按下的键盘修饰键与鼠标按键。
 - **中英文双语无缝切换（纯正简体中文 / 纯正英文）**：
-  - 界面内所有导航、按钮、状态标签、弹窗及桌面托盘菜单均严格按所选语言完整本地化，绝不混杂中英文文案；支持偏好持久化与系统语言自动识别。
-- **桌面端系统托盘常驻与最小化驻留**：
-  - Windows 与 Linux 桌面端默认在系统托盘创建常驻图标，提供“显示主窗口 / 隐藏到托盘 / 退出”右键菜单（并随语言切换实时更新菜单文案）；支持“关闭窗口时驻留托盘”开关与显式退出控制。
-- **Android 严格仅主控端与真实 APK 构建**：
-  - Android 端编译期与服务端双重禁止作为被控端或共享屏幕；`AndroidManifest.xml` 仅申请 `INTERNET` 与 `ACCESS_NETWORK_STATE`，并通过 [build_android_apk.sh](scripts/release/build_android_apk.sh) 在发布流水线中输出已签名的 `.apk` 安装包。
+  - 界面内所有导航、按钮、状态指标、弹窗及桌面托盘菜单均严格按所选语言完整本地化，绝不混杂中英文文案；支持偏好持久化与系统语言自动识别。
+- **桌面端系统托盘驻留**：
+  - Windows 与 Linux 桌面端默认在系统托盘创建常驻图标，提供“显示主窗口 / 隐藏到托盘 / 退出”右键菜单（随界面语言实时更新），并支持“关闭窗口时驻留托盘”开关。
+- **Android 严格仅主控端与已签名 APK 构建**：
+  - Android 端编译期与服务端双重禁止作为被控端或共享屏幕；`AndroidManifest.xml` 仅申请 `INTERNET` 与 `ACCESS_NETWORK_STATE`，并通过 [build_android_apk.sh](scripts/release/build_android_apk.sh) 在发布流水线中输出已签名的 `arm64` APK。
 - **在线 + 离线双模式生产级服务端部署**：
   - 支持在线部署（GHCR 预构建镜像 + 可选 Caddy 自动 HTTPS/WSS 或 Systemd 原生服务）与空气隔离离线部署（自带静态二进制 + Docker 离线镜像包 + `SHA256SUMS` 校验 + 无 Root 便携进程模式），配套 `novadesk-ctl` 运维工具。
-- **类 UU 远程简洁工作台 UI**：
-  - 采用清晰的左侧导航栏、常用设备快捷卡片、沉浸式暗色远程操作台以及自适应桌面与移动端响应布局。
 
 ## 平台支持与包名规范
 
 | 平台 | 主控能力 | 被控能力 | 包名 / 产物标识 | 交付格式 |
 | --- | --- | --- | --- | --- |
-| **Windows** | 查看、多屏键鼠控制、缩放切换 | 屏幕采集、虚拟桌面 `SendInput` | `cn.luoqingciya.NovaDesk.windows` | NSIS (`.exe`)、MSI (`.msi`) |
-| **Linux X11 / Wayland** | 查看、多屏键鼠控制、缩放切换 | X11（`X11InputBackend`）、Wayland Portal + 恢复令牌（GNOME/KDE） | `cn.luoqingciya.NovaDesk.linux` | Debian `.deb`、Fedora/RHEL `.rpm` |
-| **Android** | 720p/1080p 解码、触控/手势映射、横竖屏与捏合缩放、软键盘 | **不支持**（编译期与协议层双重禁用） | `cn.luoqingciya.NovaDesk.android` | 已签名 `.apk` 安装包（`aarch64`） |
-| **Go 服务端** | — | — | `signal` + `relay` 容器 / 静态二进制 | 在线镜像（GHCR + Caddy TLS）& 离线部署 `.tar.gz` 包 |
+| **Windows (`x64`)** | 查看、多屏键鼠控制、缩放切换 | 屏幕采集、虚拟桌面 `SendInput` | `cn.luoqingciya.NovaDesk.windows` | NSIS (`.exe`)、MSI (`.msi`) |
+| **Linux (`amd64`)** | 查看、多屏键鼠控制、缩放切换 | X11（`X11InputBackend`）、Wayland Portal + 恢复令牌（GNOME/KDE） | `cn.luoqingciya.NovaDesk.linux` | Debian `.deb`、Fedora/RHEL `.rpm` |
+| **Android (`arm64`)** | 720p/1080p 解码、触控/手势映射、横竖屏与捏合缩放、软键盘 | **不支持**（编译期与协议层双重禁用） | `cn.luoqingciya.NovaDesk.android` | 已签名 `.apk` |
+| **Go 服务端** | — | — | `ghcr.io/luoqingciya/novadesk/{signal,relay}` | GHCR 镜像 & 离线 `.tar.gz` 部署包 |
 
 > 注：Tauri 基础配置文件 [tauri.conf.json](client/app/src-tauri/tauri.conf.json) 使用默认标识 `cn.luoqingciya.NovaDesk.client`，并分别通过 [tauri.windows.conf.json](client/app/src-tauri/tauri.windows.conf.json)、[tauri.linux.conf.json](client/app/src-tauri/tauri.linux.conf.json) 与 [tauri.android.conf.json](client/app/src-tauri/tauri.android.conf.json) 注入各平台包名。
+
+## 发行产物命名规范与镜像地址
+
+自后续版本起，GitHub Release 与 GHCR 产物统一采用如下命名（其中 `<version>` 为去掉前缀 `v` 的 SemVer 版本号，例如 `0.1.0-Alpha.2`）：
+
+| 平台 / 组件 | 标准产物文件名 / 镜像地址 | 校验说明 |
+| --- | --- | --- |
+| **Linux DEB** | `NovaDesk-<version>-linux-amd64.deb` | 见 `SHA256SUMS.txt` |
+| **Linux RPM** | `NovaDesk-<version>-linux-amd64.rpm` | 见 `SHA256SUMS.txt` |
+| **Windows 安装器 (NSIS)** | `NovaDesk-<version>-windows-x64-setup.exe` | 见 `SHA256SUMS.txt` |
+| **Windows 安装器 (MSI)** | `NovaDesk-<version>-windows-x64.msi` | 产品版本号遵循 Windows 数值段规范 |
+| **Android APK** | `NovaDesk-<version>-android-arm64.apk` | 已签名，支持直接实机安装 |
+| **服务端离线交付包** | `NovaDesk-server-offline-<version>-linux-amd64.tar.gz` | 含静态二进制 + Docker 镜像 + 安装器 |
+| **服务端容器镜像 (GHCR)** | `ghcr.io/luoqingciya/novadesk/signal:v<version>`<br>`ghcr.io/luoqingciya/novadesk/relay:v<version>` | Digest 记录于 `release-manifest.json` |
 
 ## 系统架构
 
@@ -57,7 +71,7 @@ flowchart LR
 NovaDesk/
 ├── client/
 │   ├── Cargo.toml                   # Rust 工作区
-│   ├── app/                         # React 19 + Vite UI 与 Tauri 2 入口
+│   ├── app/                         # React 19 + Vite UI 与 Tauri 2 入口（含双语 i18n、托盘与图标）
 │   ├── crates/
 │   │   ├── domain/                  # 设备身份、会话状态机、多屏缩放、连接路径
 │   │   ├── application/             # 主控/被控用例编排与端口接口
@@ -72,23 +86,29 @@ NovaDesk/
 ├── server/                          # Go 单模块（cmd/signal、cmd/relay、cmd/protointerop）
 ├── protocol/                        # 唯一来源 signaling.proto 与双向编解码固定样例
 ├── deploy/                          # 在线/离线服务端部署脚本、Systemd、Docker Compose 与运维 CLI
-├── scripts/                         # 协议生成/检查、CI 选择器与清单审计、E2E、发版校验
+├── scripts/                         # 协议生成/检查、CI 选择器、Android/离线构建与发版校验
 ├── tests/e2e/                       # 跨进程 E2E 测试说明文档
 ├── .github/workflows/               # PR Quick、PR Review、Main、Nightly、RC 与 Release 工作流
+├── CHANGELOG.md                     # 版本更新日志
 └── docs/                            # 架构、计划、运维手册与各阶段验收报告
 ```
 
-## 快速体验指南（`v0.1.0-Alpha.1`）
+## 快速体验指南
 
 ### 1. 部署自托管 `signal` 与 `relay` 服务端（在线 / 离线）
 
-- **在线部署（Docker + 可选自动 TLS 或 Systemd）**：
+- **在线部署（推荐：Docker + 可选自动 HTTPS/WSS，或 Systemd）**：
 
 ```bash
-# 带自动 HTTPS/WSS 证书的 Docker 在线部署：
-./deploy/online/install.sh --runtime docker --domain desk.example.com --tls auto --non-interactive
+# 带 Caddy 自动申请 Let's Encrypt HTTPS/WSS 证书（暴露 :80/:443）：
+./deploy/online/install.sh \
+  --runtime docker \
+  --domain desk.example.com \
+  --tls auto \
+  --version v0.1.0-Alpha.2 \
+  --non-interactive
 
-# 本地 Docker Compose 快速起服（开发/验证）：
+# 本地源码 Compose 快速验证（开发/测试）：
 ./scripts/deploy/gen-keys.sh ./deploy/docker/keys
 cp deploy/docker/.env.example deploy/docker/.env
 docker compose -f deploy/docker/compose.yaml --env-file deploy/docker/.env up -d --build
@@ -97,18 +117,18 @@ docker compose -f deploy/docker/compose.yaml --env-file deploy/docker/.env up -d
 - **离线部署（内网 / 断网环境）**：
 
 ```bash
-# 联网机制作完整离线交付包（含静态 Go 二进制 + Docker 镜像包）：
-./scripts/deploy/build-offline-bundle.sh --version v0.1.0-Alpha.1 --with-docker-images
+# 联网机打包完整离线包（或直接从 GitHub Release 下载 NovaDesk-server-offline-<version>-linux-amd64.tar.gz）：
+./scripts/deploy/build-offline-bundle.sh --version v0.1.0-Alpha.2 --with-docker-images
 
-# 离线服务器校验并部署（支持 --runtime docker | systemd | binary）：
-tar -xzf novadesk-server-offline-v0.1.0-Alpha.1-linux-amd64.tar.gz
-cd novadesk-server-offline-v0.1.0-Alpha.1-linux-amd64
+# 离线服务器解压并一键安装（支持 --runtime docker | systemd | binary）：
+tar -xzf NovaDesk-server-offline-0.1.0-Alpha.2-linux-amd64.tar.gz
+cd NovaDesk-server-offline-0.1.0-Alpha.2-linux-amd64
 sudo ./install-offline.sh --runtime docker --public-host <内网IP>
 ```
 
-详细操作与 `novadesk-ctl` 日常管理命令请参见 [服务端部署指南（在线 + 离线）](deploy/README.md)、[Docker Compose 说明](deploy/docker/README.md) 与 [运维手册](docs/operations.md)。
+详细配置对比、端口要求与 `novadesk-ctl` 日常管理命令请参见 [服务端部署指南（在线 + 离线）](deploy/README.md)、[Docker Compose 说明](deploy/docker/README.md) 与 [运维手册](docs/operations.md)。
 
-### 2. 本地源码运行或构建桌面客户端
+### 2. 本地源码运行或下载体验客户端
 
 > 前置条件：Rust `stable`、Node.js `24`、`pnpm 11`；Linux 另需 GTK/WebKit2GTK 系统开发库（`libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev pkg-config`）。
 
@@ -123,9 +143,9 @@ cd .. && cargo run -p novadesk-app
 cd app && pnpm dlx @tauri-apps/cli@^2 build
 ```
 
-### 3. 校验下载产物与触发 `v0.1.0-Alpha.1` 发布
+### 3. 校验下载产物与触发正式预发布
 
-从 GitHub Release 下载桌面端安装包与 `SHA256SUMS.txt`、`release-manifest.json` 后可执行本地完整性校验：
+从 GitHub Release 下载桌面端/Android/服务端安装包与 `SHA256SUMS.txt`、`release-manifest.json` 后可执行本地完整性校验：
 
 ```bash
 sha256sum -c SHA256SUMS.txt
@@ -133,21 +153,25 @@ python3 scripts/release/verify_release.py \
   --manifest release-manifest.json \
   --checksums SHA256SUMS.txt \
   --artifacts-dir ./artifacts \
-  --expected-version v0.1.0-Alpha.1
+  --expected-version v0.1.0-Alpha.2
 ```
 
-仓库维护者在 PR 合并进 `main` 后，可通过推送受保护标签触发 [Release 工作流](.github/workflows/release.yml) 自动构建并发布 `v0.1.0-Alpha.1` 预发布版本（含 Linux `.deb`/`.rpm`、Windows `.exe`/`.msi` 与摘要清单）：
+仓库维护者在 PR 合并进 `main` 后，可通过推送受保护标签触发 [Release 工作流](.github/workflows/release.yml)（自动从 [CHANGELOG.md](CHANGELOG.md) 提取更新说明并发布全平台产物与 `SHA256SUMS.txt`）：
 
 ```bash
-git checkout main && git pull --ff-only origin main
-git tag -a v0.1.0-Alpha.1 -m "NovaDesk v0.1.0-Alpha.1"
-git push origin v0.1.0-Alpha.1
+git checkout main && git pull --ff-only git@github.com:luoqingciya/NovaDesk.git main
+git tag -a v0.1.0-Alpha.3 -m "NovaDesk v0.1.0-Alpha.3"
+git push git@github.com:luoqingciya/NovaDesk.git refs/tags/v0.1.0-Alpha.3
 ```
 
-## 里程碑与文档索引
+## 文档与验收报告索引
 
 | 阶段 / 文档 | 内容摘要 |
 | --- | --- |
+| [更新日志 (CHANGELOG)](CHANGELOG.md) | 各版本功能增量、修复记录与产物变更历史 |
+| [服务端部署指南（在线 + 离线）](deploy/README.md) | 6 种部署模式对比、在线 TLS、离线包制作与 `novadesk-ctl` 运维 |
+| [Docker Compose 说明](deploy/docker/README.md) | 本地开发、`prod`、`tls` 与 `offline` 四套 Compose 清单说明 |
+| [运维、升级与故障排查手册](docs/operations.md) | 持久密钥、升级回滚、安装包校验与常见问题排查 |
 | [目录结构与架构](docs/architecture.md) | 单仓分层约束、协议契约与会话安全流 |
 | [首发开发计划](docs/roadmap.md) | 平台矩阵、M0–M6 验收门槛与发布策略 |
 | [测试与发布流水线](docs/ci.md) | 变更范围选择器与分级 CI/CD 规范 |
@@ -159,7 +183,6 @@ git push origin v0.1.0-Alpha.1
 | [M4 直连与回退报告](docs/m4-direct-fallback-report.md) | `CandidateOffer` 协商、TCP 直连竞速与自动回退 |
 | [M5 Android 集成报告](docs/m5-android-integration-report.md) | 仅主控插件、触控/软键盘映射、清单权限零越界审计 |
 | [M6 发布候选验收报告](docs/m6-release-candidate-report.md) | 重启指纹一致性、发布清单校验与待签署真机矩阵 |
-| [运维、升级与故障排查手册](docs/operations.md) | 持久密钥、Compose 升级回滚、安装包核验与排障 |
 | [端到端测试文档](tests/e2e/README.md) | 全部 6 组跨进程 Rust ↔ Go E2E 用例说明 |
 
 ## 本地开发与全量验证命令
@@ -169,6 +192,7 @@ git push origin v0.1.0-Alpha.1
 python3 -B -m unittest discover -s scripts/ci
 python3 scripts/ci/check_android_manifest.py
 python3 scripts/ci/check_docs.py
+node --test scripts/release/msi_version.test.mjs
 
 # 2. 协议漂移检查与 Rust <-> Go 双向互通验证
 ./scripts/protocol/check.sh
@@ -196,11 +220,11 @@ cd client && cargo fmt --all -- --check && cargo clippy --workspace --all-target
 ./scripts/deploy/offline-bundle-smoke.sh
 ```
 
-## `v0.1.0-Alpha.1` 已知范围与限制
+## 当前已知范围与限制
 
 1. 首版采用单节点内存态维护在线租约与等待配对记录，服务端重启后客户端需重新发起注册。
 2. 暂不包含 macOS 构建、文件传输、远程音频、剪贴板同步与无人值守访问。
 3. 局域网直连基于 TCP 候选协商，暂不包含跨 NAT UDP/STUN/TURN 打洞穿透；无法直连时自动回退签名凭证中继。
-4. 发布流水线自动构建并签名 `aarch64` 测试版 APK；后续将配置受保护正式签名密钥并持续完善物理多机（Windows ↔ Linux ↔ Android）真机兼容性验证。
+4. 真机长时间多网络切换与各厂商桌面 Wayland Portal 兼容性仍在随 Alpha 版本持续验证中。
 
 许可证见 [AGPLv3](LICENSE)。

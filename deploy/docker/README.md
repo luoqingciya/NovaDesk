@@ -6,18 +6,18 @@
 
 ## Compose 清单说明
 
-| 文件 | 适用场景 | 密钥方式 |
-| --- | --- | --- |
-| [compose.yaml](compose.yaml) | 本地源码构建与 CI 冒烟验证（`compose-smoke.sh`） | 支持 Hex 环境变量或文件挂载 |
-| [compose.prod.yaml](compose.prod.yaml) | 在线生产环境（拉取 `ghcr.io` 预构建镜像） | 强制只读挂载 `keys/voucher_*` 文件 |
-| [compose.tls.yaml](compose.tls.yaml) | 与 `compose.prod.yaml` 叠加启用 Caddy 自动 HTTPS/WSS | 复用 `compose.prod.yaml` |
-| [compose.offline.yaml](compose.offline.yaml) | 离线环境加载本地镜像包（`pull_policy: never`） | 强制只读挂载 `keys/voucher_*` 文件 |
+| 文件 | 适用场景 | 镜像来源 | 密钥方式 |
+| --- | --- | --- | --- |
+| [compose.yaml](compose.yaml) | 本地源码构建与 CI 冒烟验证（`compose-smoke.sh`） | 本地 `Dockerfile` 构建 | 支持 Hex 环境变量或文件挂载 |
+| [compose.prod.yaml](compose.prod.yaml) | 在线生产环境 | `ghcr.io/luoqingciya/novadesk/{signal,relay}` | 强制只读挂载 `keys/voucher_*` 文件 |
+| [compose.tls.yaml](compose.tls.yaml) | 与 `compose.prod.yaml` 叠加启用 Caddy 自动 HTTPS/WSS | `caddy:2-alpine` | 复用 `compose.prod.yaml` |
+| [compose.offline.yaml](compose.offline.yaml) | 离线环境容器部署（`pull_policy: never`） | 本地 `docker load` 导入 | 强制只读挂载 `keys/voucher_*` 文件 |
 
 ## 环境变量配置
 
 | 变量 | 作用 | 默认值 / 说明 |
 | --- | --- | --- |
-| `NOVADESK_VERSION` | `/info` 返回的服务版本标签 | `0.1.0-Alpha.1` |
+| `NOVADESK_VERSION` | `/info` 返回的服务版本标签 | `0.1.0-Alpha.2` |
 | `SIGNAL_HOST_PORT` | `signal` 宿主机映射端口 | `18081` |
 | `RELAY_HOST_PORT` | `relay` 宿主机映射端口 | `18082` |
 | `NOVADESK_LEASE_TTL` | 设备注册租约有效期 | `60s` |

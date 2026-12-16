@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="0.1.0-Alpha.1"
+VERSION="0.1.0-Alpha.2"
 HOST_ARCH="$(uname -m)"
 case "${HOST_ARCH}" in
   x86_64|amd64) ARCH="amd64" ;;
@@ -23,7 +23,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 CLEAN_VERSION="${VERSION#v}"
-BUNDLE_NAME="novadesk-server-offline-${VERSION}-linux-${ARCH}"
+BUNDLE_NAME="NovaDesk-server-offline-${CLEAN_VERSION}-linux-${ARCH}"
 STAGE_PARENT="$(mktemp -d)"
 STAGE_DIR="${STAGE_PARENT}/${BUNDLE_NAME}"
 trap 'rm -rf "${STAGE_PARENT}"' EXIT
