@@ -3,7 +3,9 @@ name: Release on PR Merge
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, labeled, closed]
+    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -11,7 +13,7 @@ permissions:
 jobs:
   validate-release-pr:
     if: >-
-      github.event.action != 'closed' &&
+      github.event_name == 'pull_request' &&
       (startsWith(github.head_ref, 'release/') || contains(github.event.pull_request.labels.*.name, 'release'))
     runs-on: ubuntu-latest
     steps:
@@ -30,42 +32,48 @@ jobs:
           echo "Validated pending release PR for tag: ${TAG}"
 
   prepare-release:
-    if: >-
-      github.event.action == 'closed' &&
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      (startsWith(github.head_ref, 'release/') || contains(github.event.pull_request.labels.*.name, 'release'))
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: read
     outputs:
+      should_release: ${{ steps.tag.outputs.should_release }}
       tag: ${{ steps.tag.outputs.tag }}
       commit_sha: ${{ steps.tag.outputs.commit_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
           fetch-depth: 0
-      - name: Resolve version and push annotated release tag
+      - name: Check merged PR and push annotated release tag
         id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/pulls" > /tmp/commit_pulls.json
           git fetch --tags origin
-          HAS_LABEL="${{ contains(github.event.pull_request.labels.*.name, 'release') }}"
-          MERGE_SHA="${{ github.event.pull_request.merge_commit_sha }}"
           TAG="$(python3 scripts/release/resolve_pr_release.py \
             --changelog CHANGELOG.md \
-            --branch "${{ github.head_ref }}" \
-            --has-release-label "${HAS_LABEL}")"
+            --pulls-json-file /tmp/commit_pulls.json \
+            --repo "${{ github.repository }}" \
+            --commit-sha "${{ github.sha }}")"
+          if [ -z "${TAG}" ]; then
+            echo "Commit ${{ github.sha }} is not a merged release PR; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "${TAG}" "${MERGE_SHA}" -m "NovaDesk ${TAG}"
+          git tag -a "${TAG}" "${{ github.sha }}" -m "NovaDesk ${TAG}"
           git push origin "refs/tags/${TAG}"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "commit_sha=${MERGE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=${{ github.sha }}" >> "$GITHUB_OUTPUT"
 
   release:
     needs: prepare-release
+    if: needs.prepare-release.outputs.should_release == 'true'
     permissions:
       contents: write
       packages: write
