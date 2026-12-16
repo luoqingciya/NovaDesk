@@ -43,9 +43,12 @@ APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
 
 TMP_DIR="$(mktemp -d)"
 VER_OVERRIDE="${TAURI_DIR}/tauri.android-ver.tmp.conf.json"
+GRADLE_INIT_DIR="${GRADLE_USER_HOME:-${HOME}/.gradle}/init.d"
+GRADLE_INIT_SCRIPT="${GRADLE_INIT_DIR}/novadesk-maven-mirror.gradle"
 cleanup() {
   rm -rf "${TMP_DIR}"
   rm -f "${VER_OVERRIDE}"
+  rm -f "${GRADLE_INIT_SCRIPT}"
 }
 trap cleanup EXIT
 
@@ -93,6 +96,84 @@ fi
 if [[ ! -f "${GRADLE_FILE}" ]] || ! grep -q "cn.luoqingciya.NovaDesk.android" "${GRADLE_FILE}"; then
   echo "ERROR: expected applicationId 'cn.luoqingciya.NovaDesk.android' missing in ${GRADLE_FILE}" >&2
   exit 1
+fi
+
+MAVEN_CENTRAL_MIRROR="${NOVADESK_MAVEN_CENTRAL_MIRROR:-https://maven-central.storage-download.googleapis.com/maven2}"
+if [[ "${MAVEN_CENTRAL_MIRROR}" != "none" ]]; then
+  mkdir -p "${GRADLE_INIT_DIR}"
+  cat > "${GRADLE_INIT_SCRIPT}" <<EOF
+def mirrorUrl = "${MAVEN_CENTRAL_MIRROR}"
+def mirrorUri = java.net.URI.create(mirrorUrl)
+def failOnProjectRepos = java.util.Collections.synchronizedMap(new java.util.WeakHashMap())
+
+def rewriteRepoUrl = { repo ->
+    if (repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository) {
+        def u = repo.url.toString()
+        if (u.startsWith("https://repo.maven.apache.org/maven2") || u.startsWith("https://repo1.maven.org/maven2")) {
+            repo.url = mirrorUri
+        }
+    }
+}
+
+def rewriteAndPrependMirror = { repos ->
+    if (repos.isEmpty()) {
+        return
+    }
+    repos.each { rewriteRepoUrl(it) }
+    def firstRepo = repos.iterator().next()
+    def firstIsMirror = (firstRepo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository) &&
+        firstRepo.url.toString().startsWith(mirrorUrl)
+    if (!firstIsMirror) {
+        def existing = new ArrayList(repos)
+        repos.clear()
+        repos.maven {
+            name = "GoogleMavenCentralMirror"
+            url = mirrorUri
+        }
+        existing.each { r ->
+            if (!(r instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository && r.name == "GoogleMavenCentralMirror")) {
+                repos.add(r)
+            }
+        }
+    }
+}
+
+gradle.settingsEvaluated { settings ->
+    def pmRepos = settings.pluginManagement.repositories
+    if (pmRepos.isEmpty()) {
+        pmRepos.maven {
+            name = "GoogleMavenCentralMirror"
+            url = mirrorUri
+        }
+        pmRepos.gradlePluginPortal()
+    } else {
+        rewriteAndPrependMirror(pmRepos)
+    }
+
+    def drm = settings.dependencyResolutionManagement
+    def mode = drm.repositoriesMode.getOrNull()
+    failOnProjectRepos.put(settings.gradle, mode == org.gradle.api.initialization.resolve.RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    if (!drm.repositories.isEmpty()) {
+        rewriteAndPrependMirror(drm.repositories)
+    }
+}
+
+gradle.beforeProject { project ->
+    project.buildscript.repositories.maven {
+        name = "GoogleMavenCentralMirror"
+        url = mirrorUri
+    }
+    project.buildscript.repositories.all { rewriteRepoUrl(it) }
+    project.repositories.all { rewriteRepoUrl(it) }
+}
+
+gradle.afterProject { project ->
+    if (!Boolean.TRUE.equals(failOnProjectRepos.get(project.gradle)) && !project.repositories.isEmpty()) {
+        rewriteAndPrependMirror(project.repositories)
+    }
+}
+EOF
+  echo "Configured Gradle Maven Central mirror init script: ${GRADLE_INIT_SCRIPT} -> ${MAVEN_CENTRAL_MIRROR}"
 fi
 
 export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.workers.max=2"

@@ -6,10 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [v0.1.0-Alpha.3] - 2026-12-16
+
 ### Changed
 - Standardized all GitHub Release asset filenames to `NovaDesk-<version>-<platform>-<arch>.<ext>` (`NovaDesk-<version>-linux-amd64.deb`/`.rpm`, `NovaDesk-<version>-windows-x64-setup.exe`/`.msi`, `NovaDesk-<version>-android-arm64.apk`, `NovaDesk-server-offline-<version>-linux-amd64.tar.gz`) and removed duplicate `.tar.gz.sha256` asset uploads in favor of `SHA256SUMS.txt`.
 - Injected the release tag version dynamically into Vite (`__APP_VERSION__`), Tauri desktop/Android bundles, and `release-manifest.json` so build artifacts always match the Git tag.
 - Added automated GitHub Release Notes extraction via [extract_changelog.py](scripts/release/extract_changelog.py) and expanded `CHANGELOG.md`, [README.md](README.md), [deploy/README.md](deploy/README.md), [deploy/docker/README.md](deploy/docker/README.md), and [docs/operations.md](docs/operations.md).
+
+### Fixed
+- Routed Android Gradle Maven Central resolution (including `:buildSrc` and plugin repositories) through Google's Maven Central mirror (`https://maven-central.storage-download.googleapis.com/maven2`) via a temporary Gradle init script in [build_android_apk.sh](scripts/release/build_android_apk.sh) to avoid `repo.maven.apache.org` HTTP 429 rate limits on CI runners.
 
 ## [v0.1.0-Alpha.2] - 2026-12-15
 
