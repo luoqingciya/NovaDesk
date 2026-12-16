@@ -12,6 +12,7 @@ import type {
 export type Locale = "zh-CN" | "en-US";
 
 export const LOCALE_STORAGE_KEY = "novadesk.locale";
+const APP_VERSION_LABEL = `v${typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.1.0-Alpha.2"}`;
 
 export function detectInitialLocale(explicit?: Locale): Locale {
   if (explicit === "zh-CN" || explicit === "en-US") {
@@ -286,7 +287,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     appTitle: "NovaDesk 远程桌面",
     loading: "正在加载 NovaDesk 客户端...",
     sidebarAria: "主导航",
-    brandSubtitle: "v0.1.0-Alpha.1",
+    brandSubtitle: APP_VERSION_LABEL,
     langGroupAria: "界面语言切换",
     langZh: "简体中文",
     langEn: "English",
@@ -407,7 +408,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     appTitle: "NovaDesk Remote Desktop",
     loading: "Loading NovaDesk client...",
     sidebarAria: "Primary navigation",
-    brandSubtitle: "v0.1.0-Alpha.1",
+    brandSubtitle: APP_VERSION_LABEL,
     langGroupAria: "Interface language switcher",
     langZh: "简体中文",
     langEn: "English",

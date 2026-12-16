@@ -27,9 +27,9 @@ for s in sockets:
 PY
 )
 
-"${ROOT_DIR}/scripts/deploy/build-offline-bundle.sh" --version "v0.1.0-Alpha.1" --output-dir "${TMP_DIR}/out"
+"${ROOT_DIR}/scripts/deploy/build-offline-bundle.sh" --version "v0.1.0-Alpha.2" --output-dir "${TMP_DIR}/out"
 
-TARBALL="$(find "${TMP_DIR}/out" -name '*.tar.gz' | head -n 1)"
+TARBALL="$(find "${TMP_DIR}/out" -name 'NovaDesk-server-offline-0.1.0-Alpha.2-linux-*.tar.gz' | head -n 1)"
 test -f "${TARBALL}"
 (cd "${TMP_DIR}/out" && sha256sum -c "$(basename "${TARBALL}.sha256")")
 

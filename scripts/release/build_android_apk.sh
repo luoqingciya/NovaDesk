@@ -42,8 +42,10 @@ ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
 APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
 
 TMP_DIR="$(mktemp -d)"
+VER_OVERRIDE="${TAURI_DIR}/tauri.android-ver.tmp.conf.json"
 cleanup() {
   rm -rf "${TMP_DIR}"
+  rm -f "${VER_OVERRIDE}"
 }
 trap cleanup EXIT
 
@@ -51,6 +53,7 @@ cd "${ROOT_DIR}"
 python3 scripts/ci/check_android_manifest.py
 
 cd "${APP_DIR}"
+export NOVADESK_APP_VERSION="${VERSION}"
 pnpm install --frozen-lockfile
 pnpm build
 
@@ -94,10 +97,12 @@ fi
 
 export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.workers.max=2"
 
+python3 -c 'import json, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps({"version": sys.argv[2]}) + "\n")' "${VER_OVERRIDE}" "${VERSION}"
+
 APK_BUILD_OK=false
 for attempt in 1 2 3; do
   echo "Building Android APK (attempt ${attempt}/3)..."
-  if pnpm dlx @tauri-apps/cli@^2 android build --apk --target "${ANDROID_TARGET}" --ci; then
+  if pnpm dlx @tauri-apps/cli@^2 android build --apk --target "${ANDROID_TARGET}" --config "${VER_OVERRIDE}" --ci; then
     APK_BUILD_OK=true
     break
   fi
@@ -155,8 +160,16 @@ else
   echo "Signing APK with ephemeral Alpha debug/testing keystore..."
 fi
 
+case "${ANDROID_TARGET}" in
+  aarch64) ABI_LABEL="arm64" ;;
+  armv7) ABI_LABEL="armv7" ;;
+  x86_64) ABI_LABEL="x86_64" ;;
+  i686) ABI_LABEL="x86" ;;
+  *) ABI_LABEL="${ANDROID_TARGET}" ;;
+esac
+
 mkdir -p "${OUT_DIR}"
-FINAL_APK="${OUT_DIR}/NovaDesk_${VERSION}_android-${ANDROID_TARGET}.apk"
+FINAL_APK="${OUT_DIR}/NovaDesk-${VERSION}-android-${ABI_LABEL}.apk"
 "${APKSIGNER}" sign \
   --ks "${KEYSTORE_PATH}" \
   --ks-pass "pass:${KS_PASS}" \

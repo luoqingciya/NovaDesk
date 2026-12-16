@@ -1,21 +1,30 @@
 # NovaDesk 服务端部署指南（在线 + 离线）
 
-NovaDesk 服务端由 `signal`（设备注册租约与会话撮合）和 `relay`（签名凭证校验与加密数据中继）两个独立无状态服务组成。本文档涵盖**在线一键部署**与**完全离线部署**两种方式，以及 `novadesk-ctl` 日常运维指令。
+NovaDesk 服务端由 `signal`（设备注册租约与会话撮合）和 `relay`（签名凭证校验与加密数据中继）两个独立无状态服务组成。本文档对比所有**在线部署**与**离线部署**模式，并给出标准化运维操作指引。
+
+## 部署模式对比与选型
+
+| 模式 | 网络要求 | 权限要求 | 适用场景 | 入口命令 |
+| --- | --- | --- | --- | --- |
+| **在线 Docker（无 TLS）** | 需访问 GHCR | Docker | 前置已有 Nginx/SLB 反代或内测 | `deploy/online/install.sh --runtime docker` |
+| **在线 Docker + 自动 TLS（推荐）** | 需访问 GHCR + 公网 80/443 | Docker + 域名 | 公网生产开箱启用 `https://` 与 `wss://` | `deploy/online/install.sh --runtime docker --tls auto --domain <fqdn>` |
+| **在线 Systemd 原生服务** | 需访问 GitHub Release | Root + systemd | 无 Docker 的传统 Linux 云主机 | `deploy/online/install.sh --runtime systemd` |
+| **离线 Docker（`pull_policy: never`）** | **完全断网** | Docker | 内网隔离环境容器化交付 | `./install-offline.sh --runtime docker` |
+| **离线 Systemd 原生服务** | **完全断网** | Root + systemd | 内网裸机/虚拟机系统级托管 | `./install-offline.sh --runtime systemd` |
+| **离线便携二进制模式** | **完全断网** | **无需 Root** | 受限账号或快速验证环境 | `./install-offline.sh --runtime binary` |
+
+---
 
 ## 方式一：在线部署（有公网环境）
 
-支持 Docker Compose（推荐，可选 Caddy 自动 HTTPS/WSS）与 Systemd 原生二进制两种运行时。
-
-### 1. Docker 在线部署（推荐，带可选自动 TLS）
-
-适合绝大多数云服务器（Ubuntu / Debian / RHEL）：
+### 1. Docker 在线部署（推荐，支持 Caddy 自动 HTTPS/WSS）
 
 ```bash
-# 不启用 TLS（测试或前置已有负载均衡时，暴露 :18081 与 :18082）：
+# 不启用 TLS（暴露 :18081 与 :18082）：
 ./deploy/online/install.sh \
   --runtime docker \
   --public-host <你的服务器公网IP> \
-  --version v0.1.0-Alpha.1 \
+  --version v0.1.0-Alpha.2 \
   --non-interactive
 
 # 启用 Caddy 自动申请 Let's Encrypt HTTPS/WSS 证书（暴露 :80/:443）：
@@ -23,14 +32,14 @@ NovaDesk 服务端由 `signal`（设备注册租约与会话撮合）和 `relay`
   --runtime docker \
   --domain desk.example.com \
   --tls auto \
-  --version v0.1.0-Alpha.1 \
+  --version v0.1.0-Alpha.2 \
   --non-interactive
 ```
 
 如通过远程一键脚本安装：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/luoqingciya/NovaDesk/v0.1.0-Alpha.1/deploy/online/install.sh | \
+curl -fsSL https://raw.githubusercontent.com/luoqingciya/NovaDesk/v0.1.0-Alpha.2/deploy/online/install.sh | \
   sudo bash -s -- --runtime docker --domain desk.example.com --tls auto
 ```
 
@@ -44,41 +53,38 @@ curl -fsSL https://raw.githubusercontent.com/luoqingciya/NovaDesk/v0.1.0-Alpha.1
 sudo ./deploy/online/install.sh \
   --runtime systemd \
   --public-host <你的服务器IP> \
-  --version v0.1.0-Alpha.1
+  --version v0.1.0-Alpha.2
 ```
 
 ---
 
 ## 方式二：离线部署（内网 / 空气隔离 / 断网环境）
 
-### 1. 在联网机器制作离线部署包
+### 1. 准备离线部署包
+
+可直接从 GitHub Release 下载 `NovaDesk-server-offline-<version>-linux-amd64.tar.gz`，或在联网机器自行构建（支持 `amd64` / `arm64`）：
 
 ```bash
 # 包含静态 Go 二进制、Systemd 单元、Compose 离线清单与完整 Docker 镜像包：
 ./scripts/deploy/build-offline-bundle.sh \
-  --version v0.1.0-Alpha.1 \
+  --version v0.1.0-Alpha.2 \
   --arch amd64 \
   --with-docker-images \
   --output-dir ./dist-server
 ```
 
-如需构建 ARM64（`arm64`），设置 `--arch arm64`。脚本会在 `./dist-server` 下生成：
-- `novadesk-server-offline-<version>-linux-<arch>.tar.gz`
-- `novadesk-server-offline-<version>-linux-<arch>.tar.gz.sha256`
-
-GitHub Release 也会自动附带完整离线服务器部署包。
+脚本会在 `./dist-server` 下生成 `NovaDesk-server-offline-0.1.0-Alpha.2-linux-amd64.tar.gz` 及其 `.sha256` 校验文件。
 
 ### 2. 在目标离线服务器校验并部署
 
-先将 `.tar.gz` 与 `.sha256` 拷贝至内网服务器，校验并解压：
+先将压缩包拷贝至内网服务器，核验 SHA-256（对照 Release `SHA256SUMS.txt` 或同目录 `.sha256` 文件）后解压：
 
 ```bash
-sha256sum -c novadesk-server-offline-v0.1.0-Alpha.1-linux-amd64.tar.gz.sha256
-tar -xzf novadesk-server-offline-v0.1.0-Alpha.1-linux-amd64.tar.gz
-cd novadesk-server-offline-v0.1.0-Alpha.1-linux-amd64
+tar -xzf NovaDesk-server-offline-0.1.0-Alpha.2-linux-amd64.tar.gz
+cd NovaDesk-server-offline-0.1.0-Alpha.2-linux-amd64
 ```
 
-随后按目标服务器环境任选一种离线模式（安装脚本会自动校验内部 `SHA256SUMS.txt`、生成密钥并执行 `doctor` 健康检查）：
+随后按目标服务器环境任选一种离线模式（安装脚本会自动校验内部 `SHA256SUMS.txt`、生成独立密钥并执行 `doctor` 健康检查）：
 
 - **离线 Docker 模式（加载本地镜像包，`pull_policy: never`）**：
 

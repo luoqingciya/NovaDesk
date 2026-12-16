@@ -9,6 +9,7 @@ if str(RELEASE_DIR) not in sys.path:
     sys.path.insert(0, str(RELEASE_DIR))
 
 from build_manifest import generate_manifest, parse_image_spec  # noqa: E402
+from extract_changelog import extract_notes  # noqa: E402
 from verify_release import verify_release  # noqa: E402
 
 
@@ -84,6 +85,27 @@ class ReleaseManifestTests(unittest.TestCase):
         data["images"][0]["digest"] = "sha256:bad"
         manifest_path.write_text(json.dumps(data), encoding="utf-8")
         self.assertTrue(verify_release(manifest_path, checksums_path, self.artifacts))
+
+    def test_extract_changelog_matches_version_and_falls_back(self):
+        sample = (
+            "# Changelog\n\n"
+            "## [Unreleased]\n\n"
+            "## [v0.1.0-Alpha.2] - 2026-12-15\n\n"
+            "### Added\n"
+            "- Bilingual zh-CN and en-US UI\n\n"
+            "## [v0.1.0-Alpha.1] - 2026-12-15\n\n"
+            "### Added\n"
+            "- Initial release\n"
+        )
+        notes = extract_notes(sample, "v0.1.0-Alpha.2", "abcdef1234567890")
+        self.assertIn("NovaDesk v0.1.0-Alpha.2 (commit `abcdef1`).", notes)
+        self.assertIn("Bilingual zh-CN and en-US UI", notes)
+        self.assertNotIn("Initial release", notes)
+        self.assertIn("SHA256SUMS.txt", notes)
+
+        fallback = extract_notes(sample, "v9.9.9", "abcdef1234567890")
+        self.assertIn("NovaDesk v9.9.9 (commit `abcdef1`).", fallback)
+        self.assertNotIn("Bilingual zh-CN and en-US UI", fallback)
 
 
 if __name__ == "__main__":

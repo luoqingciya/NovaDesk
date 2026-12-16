@@ -10,7 +10,7 @@ TLS_MODE="off"
 SIGNAL_PORT="18081"
 RELAY_PORT="18082"
 PUBLIC_HOST=""
-VERSION="v0.1.0-Alpha.1"
+VERSION="v0.1.0-Alpha.2"
 INSTALL_DIR="/opt/novadesk"
 REPO="luoqingciya/NovaDesk"
 REGISTRY=""
@@ -28,7 +28,7 @@ Usage: install.sh [OPTIONS]
   --signal-port <port>       Signal host port (default: 18081)
   --relay-port <port>        Relay host port (default: 18082)
   --public-host <host>       Public IP or hostname advertised in RelayGrant URL
-  --version <tag>            Release tag/version (default: v0.1.0-Alpha.1)
+  --version <tag>            Release tag/version (default: v0.1.0-Alpha.2)
   --install-dir <dir>        Installation directory (default: /opt/novadesk)
   --repo <owner/repo>        GitHub repository (default: luoqingciya/NovaDesk)
   --registry <prefix>        Container registry prefix (default: ghcr.io/<repo>)
@@ -226,7 +226,7 @@ if [[ "${BUILD_LOCAL}" == "true" ]]; then
     CGO_ENABLED=0 GOOS=linux GOARCH="${GOARCH}" go build -trimpath -ldflags="-s -w" -o "${TMP_DL}/relay" ./cmd/relay
   )
 else
-  TARBALL="novadesk-server-offline-${VERSION}-linux-${GOARCH}.tar.gz"
+  TARBALL="NovaDesk-server-offline-${CLEAN_VERSION}-linux-${GOARCH}.tar.gz"
   curl -fsSL "https://github.com/${REPO}/releases/download/${VERSION}/${TARBALL}" -o "${TMP_DL}/${TARBALL}"
   tar -xzf "${TMP_DL}/${TARBALL}" -C "${TMP_DL}"
   BUNDLE_ROOT="$(find "${TMP_DL}" -maxdepth 2 -type f -name 'install-offline.sh' -exec dirname {} \; | head -n 1)"

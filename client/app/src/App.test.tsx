@@ -144,7 +144,7 @@ describe("NovaDesk UI", () => {
     const user = userEvent.setup();
     render(<App bridge={createMockBridge(true)} initialLocale="en-US" />);
 
-    expect(await screen.findByText(/v0\.1\.0-Alpha\.1/)).toBeInTheDocument();
+    expect(await screen.findByText(/v0\.1\.0-Alpha\.\d+/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Select linux-desk-02" }));
     expect(screen.getByLabelText("Remote Device ID")).toHaveValue("linux-desk-02");
 

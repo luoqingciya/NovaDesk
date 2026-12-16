@@ -44,14 +44,20 @@ export function resolveMsiVersion(appVersion) {
 }
 
 function runCli(args) {
-  const [confPath, overrideOutPath] = args;
+  const [confPath, overrideOutPath, explicitVersion] = args;
   if (!confPath) {
-    console.error("Usage: node msi_version.mjs <tauri-conf-path> [override-out-path]");
+    console.error(
+      "Usage: node msi_version.mjs <tauri-conf-path> [override-out-path] [version-override]",
+    );
     process.exit(1);
   }
 
   const conf = JSON.parse(fs.readFileSync(path.resolve(confPath), "utf8"));
-  const { compatible, msiVersion } = resolveMsiVersion(conf.version);
+  const rawVersion = (explicitVersion || process.env.APP_VERSION || conf.version || "").replace(
+    /^v/,
+    "",
+  );
+  const { compatible, msiVersion } = resolveMsiVersion(rawVersion);
   if (compatible) {
     console.log("compatible");
     return;
