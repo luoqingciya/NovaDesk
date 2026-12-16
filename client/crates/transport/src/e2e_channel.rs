@@ -4,6 +4,7 @@ use crate::signaling::WsStream;
 use crate::TransportError;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use hkdf::Hkdf;
 use novadesk_domain::{
@@ -15,6 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::{
     error::ProtocolError as WsProtocolError, Error as WsError, Message,
@@ -109,6 +111,14 @@ pub struct PeerIdentityStore {
 impl PeerIdentityStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn entries(&self) -> &HashMap<String, Vec<u8>> {
+        &self.pinned
+    }
+
+    pub fn from_entries(pinned: HashMap<String, Vec<u8>>) -> Self {
+        Self { pinned }
     }
 
     /// Pins a peer's Ed25519 public key on first sight, or returns `PeerIdentityMismatch`
@@ -229,6 +239,93 @@ impl SessionCipherState {
         Ok(frame)
     }
 
+    pub fn decrypt_frame(&mut self, frame: &[u8]) -> Result<Vec<u8>, TransportError> {
+        let mut rx = SessionRxCipher {
+            session_id: self.session_id.clone(),
+            role: self.role,
+            rx_key: self.rx_key,
+            rx_seq: self.rx_seq,
+        };
+        let out = rx.decrypt_frame(frame)?;
+        self.rx_seq = rx.rx_seq;
+        Ok(out)
+    }
+
+    pub fn into_split(self) -> (SessionTxCipher, SessionRxCipher) {
+        (
+            SessionTxCipher {
+                session_id: self.session_id.clone(),
+                role: self.role,
+                tx_key: self.tx_key,
+                tx_seq: self.tx_seq,
+                short_auth_code: self.short_auth_code,
+            },
+            SessionRxCipher {
+                session_id: self.session_id,
+                role: self.role,
+                rx_key: self.rx_key,
+                rx_seq: self.rx_seq,
+            },
+        )
+    }
+}
+
+#[derive(Clone)]
+pub struct SessionTxCipher {
+    session_id: String,
+    role: SessionRole,
+    tx_key: [u8; 32],
+    tx_seq: u64,
+    short_auth_code: String,
+}
+
+impl SessionTxCipher {
+    pub fn short_auth_code(&self) -> &str {
+        &self.short_auth_code
+    }
+
+    pub fn encrypt_frame(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, TransportError> {
+        let seq = self.tx_seq;
+        self.tx_seq = self
+            .tx_seq
+            .checked_add(1)
+            .ok_or_else(|| TransportError::AeadError("sequence overflow".to_string()))?;
+
+        let dir_byte: u8 = match self.role {
+            SessionRole::Controller => 1,
+            SessionRole::Host => 2,
+        };
+        let nonce_bytes = seq_nonce(seq);
+        let aad = build_aad(&self.session_id, dir_byte, seq);
+        let cipher = ChaCha20Poly1305::new_from_slice(&self.tx_key)
+            .map_err(|e| TransportError::AeadError(e.to_string()))?;
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|e| TransportError::AeadError(e.to_string()))?;
+
+        let mut frame = Vec::with_capacity(4 + 8 + ciphertext.len());
+        frame.extend_from_slice(DATA_MAGIC);
+        frame.extend_from_slice(&seq.to_be_bytes());
+        frame.extend_from_slice(&ciphertext);
+        Ok(frame)
+    }
+}
+
+#[derive(Clone)]
+pub struct SessionRxCipher {
+    session_id: String,
+    role: SessionRole,
+    rx_key: [u8; 32],
+    rx_seq: u64,
+}
+
+impl SessionRxCipher {
     pub fn decrypt_frame(&mut self, frame: &[u8]) -> Result<Vec<u8>, TransportError> {
         if frame.len() < 12 || &frame[..4] != DATA_MAGIC {
             return Err(TransportError::AeadError(
@@ -476,6 +573,142 @@ impl EncryptedSessionChannel {
 
     pub async fn close(self) -> Result<(), TransportError> {
         self.stream.close().await
+    }
+
+    pub fn split(self) -> (EncryptedSessionSender, EncryptedSessionReceiver) {
+        let (tx_cipher, rx_cipher) = self.cipher.into_split();
+        let (writer, reader) = match self.stream {
+            ChannelStream::WebSocket(ws) => {
+                let (sink, stream) = (*ws).split();
+                (
+                    ChannelWriter::WebSocket(Box::new(sink)),
+                    ChannelReader::WebSocket(Box::new(stream)),
+                )
+            }
+            ChannelStream::DirectTcp(tcp) => {
+                let (read_half, write_half) = tcp.into_split();
+                (
+                    ChannelWriter::DirectTcp(write_half),
+                    ChannelReader::DirectTcp(read_half),
+                )
+            }
+        };
+        (
+            EncryptedSessionSender {
+                writer,
+                cipher: tx_cipher,
+                path: self.path,
+                remote_endpoint: self.remote_endpoint,
+            },
+            EncryptedSessionReceiver {
+                reader,
+                cipher: rx_cipher,
+            },
+        )
+    }
+}
+
+enum ChannelWriter {
+    WebSocket(Box<SplitSink<WsStream, Message>>),
+    DirectTcp(OwnedWriteHalf),
+}
+
+enum ChannelReader {
+    WebSocket(Box<SplitStream<WsStream>>),
+    DirectTcp(OwnedReadHalf),
+}
+
+pub struct EncryptedSessionSender {
+    writer: ChannelWriter,
+    cipher: SessionTxCipher,
+    path: ConnectionPath,
+    remote_endpoint: String,
+}
+
+impl EncryptedSessionSender {
+    pub fn path(&self) -> ConnectionPath {
+        self.path
+    }
+
+    pub fn remote_endpoint(&self) -> &str {
+        &self.remote_endpoint
+    }
+
+    pub fn short_auth_code(&self) -> &str {
+        self.cipher.short_auth_code()
+    }
+
+    pub async fn send_encrypted(&mut self, plaintext: &[u8]) -> Result<(), TransportError> {
+        let frame = self.cipher.encrypt_frame(plaintext)?;
+        match &mut self.writer {
+            ChannelWriter::WebSocket(sink) => sink
+                .send(Message::Binary(frame.into()))
+                .await
+                .map_err(|e| TransportError::WebSocket(e.to_string())),
+            ChannelWriter::DirectTcp(tcp) => write_framed(tcp, &frame).await,
+        }
+    }
+
+    pub async fn send_packet(&mut self, packet: &E2EPacket) -> Result<(), TransportError> {
+        let payload = packet.encode_payload()?;
+        self.send_encrypted(&payload).await
+    }
+
+    pub async fn close(self) -> Result<(), TransportError> {
+        match self.writer {
+            ChannelWriter::WebSocket(mut sink) => sink
+                .close()
+                .await
+                .map_err(|e| TransportError::WebSocket(e.to_string())),
+            ChannelWriter::DirectTcp(mut tcp) => {
+                let _ = tcp.shutdown().await;
+                Ok(())
+            }
+        }
+    }
+}
+
+pub struct EncryptedSessionReceiver {
+    reader: ChannelReader,
+    cipher: SessionRxCipher,
+}
+
+impl EncryptedSessionReceiver {
+    pub async fn recv_decrypted(&mut self) -> Result<Vec<u8>, TransportError> {
+        let raw = match &mut self.reader {
+            ChannelReader::WebSocket(stream) => {
+                let mut got = None;
+                while let Some(item) = stream.next().await {
+                    let msg = item.map_err(map_ws_error)?;
+                    match msg {
+                        Message::Binary(data) => {
+                            got = Some(data.to_vec());
+                            break;
+                        }
+                        Message::Close(_) => return Err(TransportError::Closed),
+                        Message::Ping(_) | Message::Pong(_) => continue,
+                        _ => continue,
+                    }
+                }
+                got.ok_or(TransportError::Closed)?
+            }
+            ChannelReader::DirectTcp(tcp) => read_framed(tcp).await?,
+        };
+        self.cipher.decrypt_frame(&raw)
+    }
+
+    pub async fn recv_packet(&mut self) -> Result<E2EPacket, TransportError> {
+        let raw = self.recv_decrypted().await?;
+        E2EPacket::decode_payload(&raw)
+    }
+
+    pub async fn recv_packet_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<E2EPacket, TransportError> {
+        tokio::time::timeout(timeout, self.recv_packet())
+            .await
+            .map_err(|_| TransportError::Timeout)?
     }
 }
 

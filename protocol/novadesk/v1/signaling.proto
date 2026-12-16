@@ -82,6 +82,7 @@ message CallResponse {
   CallDecision decision = 2;
   SessionScope granted_scope = 3;
   string reason = 4;
+  bytes callee_public_key = 5;
 }
 
 message SessionEnd {

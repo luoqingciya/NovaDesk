@@ -18,6 +18,7 @@ impl RelayClient {
         voucher: &str,
         timeout: Duration,
     ) -> Result<WsStream, TransportError> {
+        crate::ensure_tls_provider();
         let (mut ws, _) = connect_async(relay_url)
             .await
             .map_err(|e| TransportError::WebSocket(e.to_string()))?;

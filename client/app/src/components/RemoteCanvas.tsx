@@ -1,0 +1,425 @@
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type WheelEvent as ReactWheelEvent,
+} from "react";
+import type { ClientBridge } from "../api/clientBridge";
+import type {
+  PointerButton,
+  RemoteInputEvent,
+  ScaleMode,
+  VideoFrameMessage,
+} from "../types/session";
+import { keyboardEventToVk } from "../utils/keyMap";
+
+interface RemoteCanvasProps {
+  bridge: ClientBridge;
+  inputEnabled: boolean;
+  scaleMode: ScaleMode;
+  zoom: number;
+  waitingText: string;
+  readOnlyHint: string;
+  controlHint: string;
+  fullscreenBtnLabel: string;
+  exitFullscreenBtnLabel: string;
+}
+
+interface DrawRect {
+  dx: number;
+  dy: number;
+  dw: number;
+  dh: number;
+  srcW: number;
+  srcH: number;
+}
+
+function computeDrawRect(
+  cw: number,
+  ch: number,
+  srcW: number,
+  srcH: number,
+  mode: ScaleMode,
+  zoom: number,
+): DrawRect {
+  if (cw <= 0 || ch <= 0 || srcW <= 0 || srcH <= 0) {
+    return { dx: 0, dy: 0, dw: cw, dh: ch, srcW: 1, srcH: 1 };
+  }
+  let baseW = cw;
+  let baseH = ch;
+  if (mode === "fit") {
+    const ratio = Math.min(cw / srcW, ch / srcH);
+    baseW = srcW * ratio;
+    baseH = srcH * ratio;
+  } else if (mode === "actual") {
+    baseW = srcW;
+    baseH = srcH;
+  }
+  const dw = baseW * Math.max(1.0, zoom);
+  const dh = baseH * Math.max(1.0, zoom);
+  const dx = (cw - dw) * 0.5;
+  const dy = (ch - dh) * 0.5;
+  return { dx, dy, dw, dh, srcW, srcH };
+}
+
+function mapPointerButton(button: number): PointerButton | null {
+  switch (button) {
+    case 0:
+      return "left";
+    case 1:
+      return "middle";
+    case 2:
+      return "right";
+    default:
+      return null;
+  }
+}
+
+export function RemoteCanvas({
+  bridge,
+  inputEnabled,
+  scaleMode,
+  zoom,
+  waitingText,
+  readOnlyHint,
+  controlHint,
+  fullscreenBtnLabel,
+  exitFullscreenBtnLabel,
+}: RemoteCanvasProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const drawRectRef = useRef<DrawRect>({
+    dx: 0,
+    dy: 0,
+    dw: 1,
+    dh: 1,
+    srcW: 1920,
+    srcH: 1080,
+  });
+  const latestBitmapRef = useRef<ImageBitmap | null>(null);
+  const decodingRef = useRef(false);
+  const queuedFrameRef = useRef<VideoFrameMessage | null>(null);
+  const pendingMoveRef = useRef<{ nx: number; ny: number } | null>(null);
+  const moveRafRef = useRef<number | null>(null);
+
+  const [hasFrame, setHasFrame] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const drawCurrentBitmap = useCallback(() => {
+    const canvas = canvasRef.current;
+    const bmp = latestBitmapRef.current;
+    if (!canvas || !bmp) {
+      return;
+    }
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = canvas.clientWidth || bmp.width;
+    const cssH = canvas.clientHeight || bmp.height;
+    const targetW = Math.max(1, Math.round(cssW * dpr));
+    const targetH = Math.max(1, Math.round(cssH * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      return;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#080d16";
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const rect = computeDrawRect(
+      cssW,
+      cssH,
+      bmp.width,
+      bmp.height,
+      scaleMode,
+      zoom,
+    );
+    drawRectRef.current = {
+      ...rect,
+      srcW: bmp.width,
+      srcH: bmp.height,
+    };
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(bmp, rect.dx, rect.dy, rect.dw, rect.dh);
+  }, [scaleMode, zoom]);
+
+  useEffect(() => {
+    drawCurrentBitmap();
+  }, [drawCurrentBitmap]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      drawCurrentBitmap();
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [drawCurrentBitmap]);
+
+  useEffect(() => {
+    let mounted = true;
+    let detach: (() => void) | undefined;
+
+    const processFrame = async (frame: VideoFrameMessage) => {
+      if (!mounted) {
+        return;
+      }
+      if (decodingRef.current) {
+        queuedFrameRef.current = frame;
+        return;
+      }
+      decodingRef.current = true;
+      try {
+        let current: VideoFrameMessage | null = frame;
+        while (current && mounted) {
+          queuedFrameRef.current = null;
+          const copy = new Uint8Array(current.jpegBytes.byteLength);
+          copy.set(current.jpegBytes);
+          const blob = new Blob([copy], { type: "image/jpeg" });
+          if (typeof createImageBitmap === "function") {
+            const bitmap = await createImageBitmap(blob);
+            if (!mounted) {
+              bitmap.close();
+              break;
+            }
+            latestBitmapRef.current?.close();
+            latestBitmapRef.current = bitmap;
+            setHasFrame(true);
+            drawCurrentBitmap();
+          }
+          current = queuedFrameRef.current;
+        }
+      } catch {
+        // Skip malformed frame
+      } finally {
+        decodingRef.current = false;
+      }
+    };
+
+    bridge
+      .attachVideoChannel((frame) => {
+        void processFrame(frame);
+      })
+      .then((unsub) => {
+        if (mounted) {
+          detach = unsub;
+        } else {
+          unsub();
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      mounted = false;
+      detach?.();
+      latestBitmapRef.current?.close();
+      latestBitmapRef.current = null;
+    };
+  }, [bridge, drawCurrentBitmap]);
+
+  useEffect(() => {
+    const handleBlurOrHidden = () => {
+      if (inputEnabled) {
+        void bridge.releaseAllInputs().catch(() => {});
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        handleBlurOrHidden();
+      }
+    };
+    const onFsChange = () => {
+      setIsFullscreen(document.fullscreenElement === containerRef.current);
+    };
+    window.addEventListener("blur", handleBlurOrHidden);
+    document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => {
+      window.removeEventListener("blur", handleBlurOrHidden);
+      document.removeEventListener("visibilitychange", onVisibility);
+      document.removeEventListener("fullscreenchange", onFsChange);
+      if (moveRafRef.current !== null) {
+        cancelAnimationFrame(moveRafRef.current);
+      }
+    };
+  }, [bridge, inputEnabled]);
+
+  const sendInput = useCallback(
+    (ev: RemoteInputEvent) => {
+      if (!inputEnabled) {
+        return;
+      }
+      void bridge.sendRemoteInput(ev).catch(() => {});
+    },
+    [bridge, inputEnabled],
+  );
+
+  const clientToNorm = (e: ReactPointerEvent<HTMLCanvasElement>): [number, number] | null => {
+    const canvas = canvasRef.current;
+    if (!canvas) {
+      return null;
+    }
+    const bounds = canvas.getBoundingClientRect();
+    const cx = e.clientX - bounds.left;
+    const cy = e.clientY - bounds.top;
+    const { dx, dy, dw, dh } = drawRectRef.current;
+    if (dw <= 0 || dh <= 0) {
+      return null;
+    }
+    const nx = Math.min(1, Math.max(0, (cx - dx) / dw));
+    const ny = Math.min(1, Math.max(0, (cy - dy) / dh));
+    return [nx, ny];
+  };
+
+  const handlePointerMove = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!inputEnabled) {
+      return;
+    }
+    const coords = clientToNorm(e);
+    if (!coords) {
+      return;
+    }
+    pendingMoveRef.current = { nx: coords[0], ny: coords[1] };
+    if (moveRafRef.current === null) {
+      moveRafRef.current = requestAnimationFrame(() => {
+        moveRafRef.current = null;
+        const p = pendingMoveRef.current;
+        if (p) {
+          pendingMoveRef.current = null;
+          sendInput({
+            kind: "pointer_move",
+            norm_x: p.nx,
+            norm_y: p.ny,
+            monitor_id: 1,
+          });
+        }
+      });
+    }
+  };
+
+  const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    canvasRef.current?.focus();
+    if (!inputEnabled) {
+      return;
+    }
+    const coords = clientToNorm(e);
+    if (coords) {
+      sendInput({
+        kind: "pointer_move",
+        norm_x: coords[0],
+        norm_y: coords[1],
+        monitor_id: 1,
+      });
+    }
+    const btn =
+      e.pointerType === "touch" ? "left" : mapPointerButton(e.button);
+    if (btn) {
+      sendInput({ kind: "pointer_button", button: btn, pressed: true });
+    }
+  };
+
+  const handlePointerUp = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!inputEnabled) {
+      return;
+    }
+    const btn =
+      e.pointerType === "touch" ? "left" : mapPointerButton(e.button);
+    if (btn) {
+      sendInput({ kind: "pointer_button", button: btn, pressed: false });
+    }
+  };
+
+  const handleWheel = (e: ReactWheelEvent<HTMLCanvasElement>) => {
+    if (!inputEnabled) {
+      return;
+    }
+    e.preventDefault();
+    const dy = e.deltaY === 0 ? 0 : e.deltaY < 0 ? 1 : -1;
+    const dx = e.deltaX === 0 ? 0 : e.deltaX > 0 ? 1 : -1;
+    if (dx !== 0 || dy !== 0) {
+      sendInput({ kind: "pointer_scroll", dx, dy });
+    }
+  };
+
+  const handleKeyDown = (e: ReactKeyboardEvent<HTMLCanvasElement>) => {
+    if (!inputEnabled) {
+      return;
+    }
+    const vk = keyboardEventToVk(e.code, e.key);
+    if (vk !== null) {
+      e.preventDefault();
+      if (!e.repeat) {
+        sendInput({ kind: "key", code: vk, pressed: true });
+      }
+    }
+  };
+
+  const handleKeyUp = (e: ReactKeyboardEvent<HTMLCanvasElement>) => {
+    if (!inputEnabled) {
+      return;
+    }
+    const vk = keyboardEventToVk(e.code, e.key);
+    if (vk !== null) {
+      e.preventDefault();
+      sendInput({ kind: "key", code: vk, pressed: false });
+    }
+  };
+
+  const toggleFullscreen = async () => {
+    const el = containerRef.current;
+    if (!el) {
+      return;
+    }
+    try {
+      if (document.fullscreenElement === el) {
+        await document.exitFullscreen();
+      } else {
+        await el.requestFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen denial
+    }
+  };
+
+  return (
+    <div ref={containerRef} className="uu-remote-stage-wrap">
+      <div className="uu-canvas-toolbar">
+        <span className="uu-canvas-hint">
+          {inputEnabled ? controlHint : readOnlyHint}
+        </span>
+        <button type="button" onClick={() => void toggleFullscreen()}>
+          {isFullscreen ? exitFullscreenBtnLabel : fullscreenBtnLabel}
+        </button>
+      </div>
+      <div className="uu-canvas-frame">
+        <canvas
+          ref={canvasRef}
+          tabIndex={0}
+          aria-label={inputEnabled ? controlHint : readOnlyHint}
+          className={`uu-remote-canvas${inputEnabled ? " is-interactive" : ""}`}
+          onPointerMove={handlePointerMove}
+          onPointerDown={handlePointerDown}
+          onPointerUp={handlePointerUp}
+          onWheel={handleWheel}
+          onKeyDown={handleKeyDown}
+          onKeyUp={handleKeyUp}
+          onContextMenu={(e) => e.preventDefault()}
+        />
+        {!hasFrame && (
+          <div className="uu-canvas-overlay">
+            <span>{waitingText}</span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

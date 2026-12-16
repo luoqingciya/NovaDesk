@@ -23,6 +23,7 @@ pub struct SignalingClient {
 
 impl SignalingClient {
     pub async fn connect_raw(url: &str, keypair: DeviceKeypair) -> Result<Self, TransportError> {
+        crate::ensure_tls_provider();
         let (ws, _) = connect_async(url)
             .await
             .map_err(|e| TransportError::WebSocket(e.to_string()))?;
@@ -103,6 +104,10 @@ impl SignalingClient {
         self.device_id.as_ref()
     }
 
+    pub fn public_key_bytes(&self) -> Vec<u8> {
+        self.keypair.public_key_bytes()
+    }
+
     pub fn next_message_id(&self, prefix: &str) -> String {
         let seq = self.msg_seq.fetch_add(1, Ordering::Relaxed);
         let dev = self
@@ -162,6 +167,22 @@ impl SignalingClient {
         }
     }
 
+    /// Sends a HeartbeatRequest without waiting for the response so concurrent
+    /// incoming signaling frames (e.g., CallRequest, SessionEnd) are handled cleanly
+    /// by the main receiver loop.
+    pub async fn send_heartbeat(&mut self) -> Result<(), TransportError> {
+        let dev = self
+            .device_id
+            .as_ref()
+            .ok_or(TransportError::NotRegistered)?
+            .as_str()
+            .to_string();
+        let env = self.build_envelope(pb::envelope::Payload::HeartbeatRequest(
+            pb::HeartbeatRequest { device_id: dev },
+        ));
+        self.send_raw_envelope(&env).await
+    }
+
     pub async fn send_call(
         &mut self,
         session_id: &str,
@@ -219,6 +240,7 @@ impl SignalingClient {
             decision: to_pb_decision(decision),
             granted_scope: granted,
             reason: reason.to_string(),
+            callee_public_key: Vec::new(),
         }));
         self.send_raw_envelope(&env).await
     }
@@ -258,25 +280,26 @@ impl SignalingClient {
         self.send_raw_envelope(&env).await
     }
 
+    pub async fn next_envelope(&mut self) -> Result<pb::Envelope, TransportError> {
+        while let Some(item) = self.ws.next().await {
+            let msg = item.map_err(|e| TransportError::WebSocket(e.to_string()))?;
+            match msg {
+                Message::Binary(data) => {
+                    return decode_and_validate_envelope(&data).map_err(TransportError::from);
+                }
+                Message::Close(_) => return Err(TransportError::Closed),
+                Message::Ping(_) | Message::Pong(_) => continue,
+                Message::Text(_) | Message::Frame(_) => continue,
+            }
+        }
+        Err(TransportError::Closed)
+    }
+
     pub async fn recv_envelope(
         &mut self,
         timeout: Duration,
     ) -> Result<pb::Envelope, TransportError> {
-        let fut = async {
-            while let Some(item) = self.ws.next().await {
-                let msg = item.map_err(|e| TransportError::WebSocket(e.to_string()))?;
-                match msg {
-                    Message::Binary(data) => {
-                        return decode_and_validate_envelope(&data).map_err(TransportError::from);
-                    }
-                    Message::Close(_) => return Err(TransportError::Closed),
-                    Message::Ping(_) | Message::Pong(_) => continue,
-                    Message::Text(_) | Message::Frame(_) => continue,
-                }
-            }
-            Err(TransportError::Closed)
-        };
-        tokio::time::timeout(timeout, fut)
+        tokio::time::timeout(timeout, self.next_envelope())
             .await
             .map_err(|_| TransportError::Timeout)?
     }

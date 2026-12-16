@@ -7,12 +7,14 @@ import type {
   ScaleMode,
   SessionRole,
   SessionScope,
+  SignalConnectionState,
+  VideoQuality,
 } from "../types/session";
 
 export type Locale = "zh-CN" | "en-US";
 
 export const LOCALE_STORAGE_KEY = "novadesk.locale";
-const APP_VERSION_LABEL = `v${typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.1.0-Alpha.2"}`;
+const APP_VERSION_LABEL = `v${typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.1.0-Alpha.3"}`;
 
 export function detectInitialLocale(explicit?: Locale): Locale {
   if (explicit === "zh-CN" || explicit === "en-US") {
@@ -46,13 +48,6 @@ export function persistLocale(locale: Locale): void {
   }
 }
 
-export interface SavedDeviceCopy {
-  id: string;
-  label: string;
-  platform: PlatformKind;
-  hint: string;
-}
-
 export interface Messages {
   htmlLang: string;
   appTitle: string;
@@ -64,40 +59,46 @@ export interface Messages {
   langEn: string;
   navDevices: string;
   navSession: string;
-  navHost: string;
+  navSettings: string;
   navLogs: string;
   titleDevices: string;
   titleSession: string;
-  titleHost: string;
+  titleSettings: string;
   titleLogs: string;
   trayTitle: string;
   trayCloseToggle: string;
   trayHideBtn: string;
-  trayQuitBtn: string;
   localCardAria: string;
   localDevice: (id: string) => string;
+  copyIdBtn: string;
+  copiedIdBtn: string;
   keyFingerprint: string;
   controllerState: (enabled: boolean) => string;
   hostState: (canHost: boolean) => string;
   statusStripAria: string;
   platformBadge: (p: PlatformKind) => string;
-  onlineBadge: (online: boolean) => string;
+  signalStatusBadge: (s: SignalConnectionState) => string;
   pathBadge: (path: ConnectionPath) => string;
   connectHeading: string;
   remoteIdLabel: string;
   remoteIdPlaceholder: string;
   requestControlBtn: string;
   requestViewOnlyBtn: string;
-  deviceCardsHeading: string;
-  savedDevices: SavedDeviceCopy[];
+  offlineHintBanner: string;
+  savedDevicesHeading: string;
+  addDeviceIdLabel: string;
+  addDeviceIdPlaceholder: string;
+  addDeviceAliasLabel: string;
+  addDeviceAliasPlaceholder: string;
+  saveDeviceBtn: string;
+  emptySavedDevices: string;
   selectDeviceBtn: (id: string) => string;
   quickConnectBtn: string;
+  removeDeviceBtn: string;
   sessionHeading: string;
   idleStageText: string;
   callingText: (peerId: string, scope: SessionScope) => string;
-  simRemoteAcceptViewBtn: string;
-  simRemoteAcceptControlBtn: string;
-  simRemoteRejectBtn: string;
+  callingSubtext: string;
   cancelCallBtn: string;
   incomingStageText: (peerId: string) => string;
   metricSession: (id: string) => string;
@@ -105,6 +106,7 @@ export interface Messages {
   metricRole: (role: SessionRole) => string;
   metricScope: (scope: SessionScope) => string;
   metricInput: (enabled: boolean) => string;
+  metricResolution: (w: number, h: number, fps: number) => string;
   metricScale: (mode: ScaleMode) => string;
   metricOrientation: (o: Orientation) => string;
   metricZoom: (zoom: number) => string;
@@ -116,18 +118,23 @@ export interface Messages {
   scaleFitBtn: string;
   scaleActualBtn: string;
   scaleStretchBtn: string;
+  qualityGroupAria: string;
+  qualitySmoothBtn: string;
+  qualityBalancedBtn: string;
+  qualitySharpBtn: string;
   fallbackReasonBanner: (reason: string) => string;
-  activeControlViewport: (mode: ScaleMode) => string;
-  readOnlyViewport: (mode: ScaleMode) => string;
-  connectionPathAria: string;
-  useDirectBtn: string;
-  simRelayBtn: string;
-  simFailureBtn: string;
+  canvasControlHint: string;
+  canvasReadOnlyHint: string;
+  canvasWaitingFrame: string;
+  fullscreenBtn: string;
+  exitFullscreenBtn: string;
+  hostSharingHeading: (peerId: string) => string;
+  hostSharingDesc: (enabled: boolean) => string;
+  quickKeysAria: string;
   softKeyboardAria: string;
   softKeyboardInputAria: string;
   softKeyboardPlaceholder: string;
   sendSoftKeyboardBtn: string;
-  sendPointerBtn: string;
   toggleOrientationBtn: string;
   zoomInBtn: string;
   zoomOutBtn: string;
@@ -138,11 +145,14 @@ export interface Messages {
   endSessionBtn: string;
   endedStageText: (sid: string, reason: EndReason) => string;
   returnIdleBtn: string;
-  hostSimHeading: string;
-  controllerLogsHeading: string;
-  simCallerAria: string;
-  simIncomingViewBtn: string;
-  simIncomingControlBtn: string;
+  serverHeading: string;
+  serverUrlLabel: string;
+  serverUrlPlaceholder: string;
+  localIdEditLabel: string;
+  saveReconnectBtn: string;
+  reconnectBtn: string;
+  serverGuideText: string;
+  logsHeading: string;
   activityLogAria: string;
   incomingDialogTitle: string;
   incomingDialogBody: (
@@ -175,17 +185,17 @@ const PLATFORM_NAMES: Record<Locale, Record<PlatformKind, string>> = {
 const CONNECTION_PATH_NAMES: Record<Locale, Record<ConnectionPath, string>> = {
   "zh-CN": {
     disconnected: "未连接",
-    negotiating_direct: "直连协商中",
+    negotiating_direct: "正在协商通道",
     direct: "局域网直连",
     fallback_to_relay: "切换至中继",
-    relay: "中继转发",
+    relay: "加密中继",
   },
   "en-US": {
     disconnected: "Disconnected",
-    negotiating_direct: "Negotiating Direct",
+    negotiating_direct: "Negotiating Path",
     direct: "Direct (LAN)",
     fallback_to_relay: "Falling Back to Relay",
-    relay: "Relay",
+    relay: "Encrypted Relay",
   },
 };
 
@@ -267,15 +277,37 @@ const END_REASON_NAMES: Record<Locale, Record<EndReason, string>> = {
   },
 };
 
+function formatSignalState(locale: Locale, s: SignalConnectionState): string {
+  switch (s.kind) {
+    case "connected":
+      return locale === "zh-CN" ? "在线" : "Online";
+    case "connecting":
+      return locale === "zh-CN" ? "连接中..." : "Connecting...";
+    case "error":
+      return locale === "zh-CN" ? `离线（${s.message}）` : `Offline (${s.message})`;
+    case "disconnected":
+      return locale === "zh-CN" ? "离线" : "Offline";
+  }
+}
+
+export function formatQualityLabel(locale: Locale, q: VideoQuality): string {
+  const map: Record<VideoQuality, Record<Locale, string>> = {
+    smooth: { "zh-CN": "流畅", "en-US": "Smooth" },
+    balanced: { "zh-CN": "均衡", "en-US": "Balanced" },
+    sharp: { "zh-CN": "高清", "en-US": "Sharp" },
+  };
+  return map[q][locale];
+}
+
 function formatFallbackReason(locale: Locale, reason: string): string {
   const known: Record<string, Record<Locale, string>> = {
     direct_timeout: {
       "zh-CN": "直连打洞超时，已回落至加密中继",
-      "en-US": "Direct P2P timed out; using encrypted relay",
+      "en-US": "Direct LAN timed out; using encrypted relay",
     },
-    direct_and_relay_failed: {
-      "zh-CN": "直连与中继均失败",
-      "en-US": "Direct and relay paths both failed",
+    no_direct_candidates: {
+      "zh-CN": "未收到直连地址，已通过加密中继建连",
+      "en-US": "No direct candidates; connected via encrypted relay",
     },
   };
   return known[reason]?.[locale] ?? reason;
@@ -285,7 +317,7 @@ export const MESSAGES: Record<Locale, Messages> = {
   "zh-CN": {
     htmlLang: "zh-CN",
     appTitle: "NovaDesk 远程桌面",
-    loading: "正在加载 NovaDesk 客户端...",
+    loading: "正在初始化 NovaDesk...",
     sidebarAria: "主导航",
     brandSubtitle: APP_VERSION_LABEL,
     langGroupAria: "界面语言切换",
@@ -293,104 +325,110 @@ export const MESSAGES: Record<Locale, Messages> = {
     langEn: "English",
     navDevices: "我的设备",
     navSession: "远程桌面",
-    navHost: "本机共享",
+    navSettings: "服务器与设置",
     navLogs: "运行日志",
     titleDevices: "我的设备与快速连接",
     titleSession: "远程桌面控制台",
-    titleHost: "本机被控与共享管理",
+    titleSettings: "服务器与设备设置",
     titleLogs: "运行与安全审计日志",
     trayTitle: "系统托盘",
     trayCloseToggle: "关闭窗口时驻留托盘",
     trayHideBtn: "隐藏到托盘",
-    trayQuitBtn: "退出客户端",
     localCardAria: "本机设备身份",
-    localDevice: (id) => `本机设备：${id}`,
-    keyFingerprint: "密钥指纹：",
+    localDevice: (id) => `本机识别码：${id}`,
+    copyIdBtn: "复制识别码",
+    copiedIdBtn: "已复制",
+    keyFingerprint: "公钥指纹：",
     controllerState: (enabled) => `控制能力：${enabled ? "已启用" : "已禁用"}`,
     hostState: (canHost) => `被控能力：${canHost ? "允许被控" : "仅控制端"}`,
-    statusStripAria: "设备运行状态",
+    statusStripAria: "设备状态",
     platformBadge: (p) => `平台：${PLATFORM_NAMES["zh-CN"][p]}`,
-    onlineBadge: (online) => `状态：${online ? "在线" : "离线"}`,
+    signalStatusBadge: (s) => `信令：${formatSignalState("zh-CN", s)}`,
     pathBadge: (path) => `链路：${CONNECTION_PATH_NAMES["zh-CN"][path]}`,
     connectHeading: "连接远程设备",
-    remoteIdLabel: "远程设备识别码",
-    remoteIdPlaceholder: "例如 win-host-01",
+    remoteIdLabel: "输入对端设备识别码",
+    remoteIdPlaceholder: "例如 482910374",
     requestControlBtn: "请求远程控制",
     requestViewOnlyBtn: "仅观看模式",
-    deviceCardsHeading: "常用远程设备",
-    savedDevices: [
-      {
-        id: "win-host-01",
-        label: "Windows 办公主机",
-        platform: "windows",
-        hint: "局域网直连 / 中继 · 双屏 1080p",
-      },
-      {
-        id: "linux-desk-02",
-        label: "Linux 工作站",
-        platform: "linux",
-        hint: "X11 / Wayland 桌面捕获",
-      },
-    ],
+    offlineHintBanner:
+      "当前尚未连接到信令服务器，请先在「服务器与设置」中填写并连接可用的信令地址（ws:// 或 wss://）。",
+    savedDevicesHeading: "设备列表",
+    addDeviceIdLabel: "设备识别码",
+    addDeviceIdPlaceholder: "输入 4-64 位设备码",
+    addDeviceAliasLabel: "设备备注名",
+    addDeviceAliasPlaceholder: "例如 办公室电脑",
+    saveDeviceBtn: "保存设备",
+    emptySavedDevices: "暂无保存的设备，可在下方添加或直接发起连接后自动记录。",
     selectDeviceBtn: (id) => `选中 ${id}`,
-    quickConnectBtn: "立即连接",
-    sessionHeading: "会话控制台",
-    idleStageText: "空闲中 — 随时准备发起或接收 1:1 加密远程会话。",
+    quickConnectBtn: "立即控制",
+    removeDeviceBtn: "移除",
+    sessionHeading: "远程会话",
+    idleStageText: "空闲中 — 输入对端识别码发起连接，或等待其他设备请求接入本机。",
     callingText: (peerId, scope) =>
       `正在呼叫 ${peerId}（请求权限：${SCOPE_NAMES["zh-CN"][scope]}）...`,
-    simRemoteAcceptViewBtn: "模拟对端同意（仅观看）",
-    simRemoteAcceptControlBtn: "模拟对端同意（完整控制）",
-    simRemoteRejectBtn: "模拟对端拒绝",
+    callingSubtext: "等待对方在安全授权弹窗中点击同意（如对端运行在 Wayland 下还会弹出系统共享确认）。",
     cancelCallBtn: "取消呼叫",
-    incomingStageText: (peerId) => `收到来自 ${peerId} 的连接请求，等待确认...`,
+    incomingStageText: (peerId) => `收到来自 ${peerId} 的连接请求，请在弹窗中确认授权...`,
     metricSession: (id) => `会话：${id}`,
     metricPeer: (id) => `对端：${id}`,
     metricRole: (role) => `角色：${ROLE_NAMES["zh-CN"][role]}`,
     metricScope: (scope) => `权限：${SCOPE_NAMES["zh-CN"][scope]}`,
     metricInput: (enabled) => `输入控制：${enabled ? "已授权" : "已阻止"}`,
-    metricScale: (mode) => `画面比例：${SCALE_NAMES["zh-CN"][mode]}`,
-    metricOrientation: (o) => `屏幕方向：${ORIENTATION_NAMES["zh-CN"][o]}`,
+    metricResolution: (w, h, fps) =>
+      w > 0 && h > 0 ? `画面：${w}×${h} · ${fps} FPS` : `帧率：${fps} FPS`,
+    metricScale: (mode) => `比例：${SCALE_NAMES["zh-CN"][mode]}`,
+    metricOrientation: (o) => `方向：${ORIENTATION_NAMES["zh-CN"][o]}`,
     metricZoom: (zoom) => `缩放：${zoom.toFixed(1)}x`,
-    metricLifecycle: (lc) => `运行状态：${LIFECYCLE_NAMES["zh-CN"][lc]}`,
+    metricLifecycle: (lc) => `状态：${LIFECYCLE_NAMES["zh-CN"][lc]}`,
     metricEndpoint: (ep) => `节点：${ep}`,
-    metricSas: (sas) => `安全校验码：${sas}`,
+    metricSas: (sas) => `校验码：${sas}`,
     metricRtt: (ms) => `延迟：${ms}ms`,
     scaleGroupAria: "画面缩放模式",
-    scaleFitBtn: "比例：适应窗口",
-    scaleActualBtn: "比例：100% 原尺寸",
-    scaleStretchBtn: "比例：拉伸填充",
+    scaleFitBtn: "适应窗口",
+    scaleActualBtn: "100% 原始",
+    scaleStretchBtn: "拉伸铺满",
+    qualityGroupAria: "画质与帧率预设",
+    qualitySmoothBtn: "流畅",
+    qualityBalancedBtn: "均衡",
+    qualitySharpBtn: "高清",
     fallbackReasonBanner: (reason) =>
-      `回落原因：${formatFallbackReason("zh-CN", reason)}`,
-    activeControlViewport: (mode) =>
-      `远程控制画面（${SCALE_NAMES["zh-CN"][mode]}）`,
-    readOnlyViewport: (mode) =>
-      `只读观看画面（${SCALE_NAMES["zh-CN"][mode]}）— 已禁止远程输入`,
-    connectionPathAria: "连接链路切换",
-    useDirectBtn: "使用局域网直连",
-    simRelayBtn: "模拟回落至中继",
-    simFailureBtn: "模拟链路中断",
-    softKeyboardAria: "软键盘输入控制",
-    softKeyboardInputAria: "软键盘文本输入框",
-    softKeyboardPlaceholder: "输入需要发送到远端的文本",
-    sendSoftKeyboardBtn: "发送软键盘文本",
-    sendPointerBtn: "发送测试指针输入",
-    toggleOrientationBtn: "切换横竖屏",
+      `链路说明：${formatFallbackReason("zh-CN", reason)}`,
+    canvasControlHint: "点击画面即可实时发送鼠标与键盘控制",
+    canvasReadOnlyHint: "当前为只读观看模式 — 已禁止一切远端输入",
+    canvasWaitingFrame: "端到端加密通道已建立，正在等待首帧画面传输...",
+    fullscreenBtn: "全屏画面",
+    exitFullscreenBtn: "退出全屏",
+    hostSharingHeading: (peerId) => `正在向 ${peerId} 共享本机屏幕`,
+    hostSharingDesc: (enabled) =>
+      enabled
+        ? "对端当前拥有桌面鼠标与键盘控制权限，您可以随时一键降级为仅观看或立即停止共享。"
+        : "对端当前仅可观看屏幕，远程鼠标和键盘输入已被本机拦截。",
+    quickKeysAria: "快捷组合键",
+    softKeyboardAria: "文本与软键盘输入",
+    softKeyboardInputAria: "远端输入文本",
+    softKeyboardPlaceholder: "输入文本并一键发送到远端",
+    sendSoftKeyboardBtn: "发送文本",
+    toggleOrientationBtn: "横竖屏",
     zoomInBtn: "放大 +",
     zoomOutBtn: "缩小 -",
-    resetZoomBtn: "重置缩放",
-    backgroundBtn: "切入后台（释放按键）",
-    resumeBtn: "恢复前台运行",
-    revokeControlBtn: "撤销控制权限",
+    resetZoomBtn: "1.0x",
+    backgroundBtn: "释放所有按键",
+    resumeBtn: "恢复前台",
+    revokeControlBtn: "降级为仅观看",
     endSessionBtn: "结束会话",
     endedStageText: (sid, reason) =>
-      `会话 ${sid} 已结束（${END_REASON_NAMES["zh-CN"][reason]}）。重新连接需再次获得授权。`,
-    returnIdleBtn: "返回空闲状态",
-    hostSimHeading: "来电请求模拟与运行日志",
-    controllerLogsHeading: "控制端运行日志",
-    simCallerAria: "模拟主叫设备 ID",
-    simIncomingViewBtn: "模拟呼入（仅观看）",
-    simIncomingControlBtn: "模拟呼入（完整控制）",
-    activityLogAria: "活动审计日志",
+      `会话 ${sid} 已结束（${END_REASON_NAMES["zh-CN"][reason]}）。所有媒体采集与输入通道已安全释放。`,
+    returnIdleBtn: "返回空闲",
+    serverHeading: "信令服务器与本机标识",
+    serverUrlLabel: "信令服务器地址（ws:// 或 wss://）",
+    serverUrlPlaceholder: "例如 wss://your-server.example.com/ws/v1",
+    localIdEditLabel: "本机设备识别码（4-64 位字母数字/下划线/短横线）",
+    saveReconnectBtn: "保存并重新连接",
+    reconnectBtn: "立即重连",
+    serverGuideText:
+      "两端设备需连接到同一台 NovaDesk Signal 服务器。本机启动后会自动使用同一对 Ed25519 密钥对与服务端绑定并校验对端指纹。",
+    logsHeading: "运行与安全审计日志",
+    activityLogAria: "运行日志列表",
     incomingDialogTitle: "收到远程桌面连接请求",
     incomingDialogBody: (scope) => ({
       prefix: "设备 ",
@@ -406,7 +444,7 @@ export const MESSAGES: Record<Locale, Messages> = {
   "en-US": {
     htmlLang: "en-US",
     appTitle: "NovaDesk Remote Desktop",
-    loading: "Loading NovaDesk client...",
+    loading: "Initializing NovaDesk...",
     sidebarAria: "Primary navigation",
     brandSubtitle: APP_VERSION_LABEL,
     langGroupAria: "Interface language switcher",
@@ -414,54 +452,49 @@ export const MESSAGES: Record<Locale, Messages> = {
     langEn: "English",
     navDevices: "My Devices",
     navSession: "Remote Desktop",
-    navHost: "Host Sharing",
+    navSettings: "Server & Settings",
     navLogs: "Activity Log",
     titleDevices: "My Devices & Quick Connect",
     titleSession: "Remote Desktop Console",
-    titleHost: "Host Sharing & Access Control",
+    titleSettings: "Server & Device Settings",
     titleLogs: "Runtime & Security Audit Log",
     trayTitle: "System Tray",
     trayCloseToggle: "Minimize to tray on close",
     trayHideBtn: "Hide to Tray",
-    trayQuitBtn: "Quit Client",
     localCardAria: "Local device identity",
-    localDevice: (id) => `Local Device: ${id}`,
+    localDevice: (id) => `Device ID: ${id}`,
+    copyIdBtn: "Copy ID",
+    copiedIdBtn: "Copied",
     keyFingerprint: "Key Fingerprint:",
     controllerState: (enabled) => `Controller: ${enabled ? "Enabled" : "Disabled"}`,
     hostState: (canHost) => `Host: ${canHost ? "Enabled" : "Controller-Only"}`,
-    statusStripAria: "Device capabilities",
+    statusStripAria: "Device status",
     platformBadge: (p) => `Platform: ${PLATFORM_NAMES["en-US"][p]}`,
-    onlineBadge: (online) => `Status: ${online ? "Online" : "Offline"}`,
+    signalStatusBadge: (s) => `Signaling: ${formatSignalState("en-US", s)}`,
     pathBadge: (path) => `Path: ${CONNECTION_PATH_NAMES["en-US"][path]}`,
     connectHeading: "Connect to Remote Device",
     remoteIdLabel: "Remote Device ID",
-    remoteIdPlaceholder: "e.g. win-host-01",
+    remoteIdPlaceholder: "e.g. 482910374",
     requestControlBtn: "Request Control",
-    requestViewOnlyBtn: "Request View-Only",
-    deviceCardsHeading: "Saved Remote Devices",
-    savedDevices: [
-      {
-        id: "win-host-01",
-        label: "Windows Desktop",
-        platform: "windows",
-        hint: "Direct LAN / Relay · Dual 1080p",
-      },
-      {
-        id: "linux-desk-02",
-        label: "Linux Workstation",
-        platform: "linux",
-        hint: "X11 / Wayland Portal",
-      },
-    ],
+    requestViewOnlyBtn: "View-Only",
+    offlineHintBanner:
+      "Not connected to signaling server. Configure and connect your signal URL (ws:// or wss://) under Server & Settings.",
+    savedDevicesHeading: "Saved Devices",
+    addDeviceIdLabel: "Device ID",
+    addDeviceIdPlaceholder: "4-64 char ID",
+    addDeviceAliasLabel: "Alias",
+    addDeviceAliasPlaceholder: "e.g. Office Workstation",
+    saveDeviceBtn: "Save Device",
+    emptySavedDevices: "No saved devices yet. Add one below or connect to a peer to save it automatically.",
     selectDeviceBtn: (id) => `Select ${id}`,
-    quickConnectBtn: "Quick Connect",
-    sessionHeading: "Session Status",
-    idleStageText: "Idle — ready to initiate or receive an encrypted 1:1 session.",
+    quickConnectBtn: "Connect",
+    removeDeviceBtn: "Remove",
+    sessionHeading: "Remote Session",
+    idleStageText: "Idle — enter a peer Device ID to connect, or wait for an incoming request.",
     callingText: (peerId, scope) =>
       `Calling ${peerId} (${SCOPE_NAMES["en-US"][scope]})...`,
-    simRemoteAcceptViewBtn: "Simulate Peer Accept (View)",
-    simRemoteAcceptControlBtn: "Simulate Peer Accept (Control)",
-    simRemoteRejectBtn: "Simulate Peer Reject",
+    callingSubtext:
+      "Waiting for peer authorization in their prompt (Wayland hosts may also show a system screen-share dialog).",
     cancelCallBtn: "Cancel Call",
     incomingStageText: (peerId) =>
       `Incoming request from ${peerId} awaiting decision...`,
@@ -470,6 +503,8 @@ export const MESSAGES: Record<Locale, Messages> = {
     metricRole: (role) => `Role: ${ROLE_NAMES["en-US"][role]}`,
     metricScope: (scope) => `Scope: ${SCOPE_NAMES["en-US"][scope]}`,
     metricInput: (enabled) => `Input: ${enabled ? "Authorized" : "Blocked"}`,
+    metricResolution: (w, h, fps) =>
+      w > 0 && h > 0 ? `Video: ${w}×${h} · ${fps} FPS` : `Video: ${fps} FPS`,
     metricScale: (mode) => `Scale: ${SCALE_NAMES["en-US"][mode]}`,
     metricOrientation: (o) => `Orientation: ${ORIENTATION_NAMES["en-US"][o]}`,
     metricZoom: (zoom) => `Zoom: ${zoom.toFixed(1)}x`,
@@ -478,40 +513,50 @@ export const MESSAGES: Record<Locale, Messages> = {
     metricSas: (sas) => `SAS: ${sas}`,
     metricRtt: (ms) => `RTT: ${ms}ms`,
     scaleGroupAria: "Scale mode",
-    scaleFitBtn: "Scale: Fit",
-    scaleActualBtn: "Scale: 100% Actual",
-    scaleStretchBtn: "Scale: Stretch",
+    scaleFitBtn: "Fit",
+    scaleActualBtn: "100% Actual",
+    scaleStretchBtn: "Stretch",
+    qualityGroupAria: "Stream quality",
+    qualitySmoothBtn: "Smooth",
+    qualityBalancedBtn: "Balanced",
+    qualitySharpBtn: "Sharp",
     fallbackReasonBanner: (reason) =>
-      `Fallback Reason: ${formatFallbackReason("en-US", reason)}`,
-    activeControlViewport: (mode) =>
-      `Active Control Viewport (${SCALE_NAMES["en-US"][mode]})`,
-    readOnlyViewport: (mode) =>
-      `Read-Only Viewport (${SCALE_NAMES["en-US"][mode]}) — remote input blocked`,
-    connectionPathAria: "Connection path",
-    useDirectBtn: "Use Direct (LAN)",
-    simRelayBtn: "Simulate Relay Fallback",
-    simFailureBtn: "Simulate Transport Failure",
-    softKeyboardAria: "Soft keyboard controls",
-    softKeyboardInputAria: "Soft keyboard input",
-    softKeyboardPlaceholder: "Type text for soft keyboard",
-    sendSoftKeyboardBtn: "Send Soft Keyboard",
-    sendPointerBtn: "Send Test Pointer Input",
-    toggleOrientationBtn: "Toggle Orientation",
+      `Path note: ${formatFallbackReason("en-US", reason)}`,
+    canvasControlHint: "Click the viewport to send live mouse & keyboard input",
+    canvasReadOnlyHint: "Read-Only mode — remote input is blocked",
+    canvasWaitingFrame: "E2E encrypted channel established, waiting for first video frame...",
+    fullscreenBtn: "Fullscreen",
+    exitFullscreenBtn: "Exit Fullscreen",
+    hostSharingHeading: (peerId) => `Sharing Local Screen with ${peerId}`,
+    hostSharingDesc: (enabled) =>
+      enabled
+        ? "The controller currently has mouse and keyboard access. You can revoke control to view-only or stop sharing anytime."
+        : "The controller is currently limited to view-only mode. Remote mouse and keyboard input are blocked.",
+    quickKeysAria: "Shortcut keys",
+    softKeyboardAria: "Soft keyboard & text input",
+    softKeyboardInputAria: "Remote text input",
+    softKeyboardPlaceholder: "Type text to send to remote host",
+    sendSoftKeyboardBtn: "Send Text",
+    toggleOrientationBtn: "Rotate",
     zoomInBtn: "Zoom +",
     zoomOutBtn: "Zoom -",
-    resetZoomBtn: "Reset Zoom",
-    backgroundBtn: "Background (Release Keys)",
-    resumeBtn: "Resume Foreground",
+    resetZoomBtn: "1.0x",
+    backgroundBtn: "Release Keys",
+    resumeBtn: "Resume",
     revokeControlBtn: "Revoke Control",
     endSessionBtn: "End Session",
     endedStageText: (sid, reason) =>
-      `Session ${sid} ended (${END_REASON_NAMES["en-US"][reason]}). Fresh approval required to reconnect.`,
+      `Session ${sid} ended (${END_REASON_NAMES["en-US"][reason]}). Capture and input channels released.`,
     returnIdleBtn: "Return to Idle",
-    hostSimHeading: "Incoming Request Simulator & Activity Log",
-    controllerLogsHeading: "Controller Activity Log",
-    simCallerAria: "Simulated caller ID",
-    simIncomingViewBtn: "Simulate Incoming (View-Only)",
-    simIncomingControlBtn: "Simulate Incoming (Control)",
+    serverHeading: "Signaling Server & Local Identity",
+    serverUrlLabel: "Signaling Server URL (ws:// or wss://)",
+    serverUrlPlaceholder: "e.g. wss://your-server.example.com/ws/v1",
+    localIdEditLabel: "Local Device ID (4-64 chars: A-Za-z0-9_-)",
+    saveReconnectBtn: "Save & Reconnect",
+    reconnectBtn: "Reconnect",
+    serverGuideText:
+      "Both devices must connect to the same NovaDesk Signal server. Identity keys persist automatically on disk and pin peers with TOFU verification.",
+    logsHeading: "Runtime & Security Audit Log",
     activityLogAria: "Activity log",
     incomingDialogTitle: "Incoming Remote Session Request",
     incomingDialogBody: (scope) => ({

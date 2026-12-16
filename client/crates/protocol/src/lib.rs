@@ -472,6 +472,7 @@ pub fn canonical_valid_samples() -> Vec<(&'static str, pb::Envelope)> {
                     decision: pb::CallDecision::AcceptViewOnly as i32,
                     granted_scope: pb::SessionScope::ViewOnly as i32,
                     reason: "host downgraded to view-only".to_string(),
+                    callee_public_key: Vec::new(),
                 })),
             },
         ),
@@ -650,6 +651,7 @@ pub fn canonical_invalid_samples() -> Vec<(&'static str, Vec<u8>)> {
             decision: pb::CallDecision::AcceptViewOnly as i32,
             granted_scope: pb::SessionScope::Control as i32,
             reason: "invalid escalation".to_string(),
+            callee_public_key: Vec::new(),
         })),
     });
 

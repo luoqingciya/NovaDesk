@@ -3,7 +3,11 @@ use serde::Serialize;
 pub mod portal;
 pub mod probe;
 pub mod wayland;
+#[cfg(target_os = "linux")]
+pub mod wayland_live;
 pub mod x11;
+#[cfg(target_os = "linux")]
+pub mod x11_live;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

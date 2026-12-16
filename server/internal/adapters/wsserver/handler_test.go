@@ -238,8 +238,12 @@ func TestWebSocketSignalingFlows(t *testing.T) {
 			},
 		},
 	})
-	if resp := recvEnv(t, ctrl).GetCallResponse(); resp == nil || resp.Decision != protocolv1.CallDecision_CALL_DECISION_ACCEPT_CONTROL {
+	resp := recvEnv(t, ctrl).GetCallResponse()
+	if resp == nil || resp.Decision != protocolv1.CallDecision_CALL_DECISION_ACCEPT_CONTROL {
 		t.Fatalf("expected accept control response, got %+v", resp)
+	}
+	if len(resp.CalleePublicKey) != ed25519.PublicKeySize {
+		t.Fatalf("expected callee public key attached on call response, got %d bytes", len(resp.CalleePublicKey))
 	}
 
 	_ = host.Close()

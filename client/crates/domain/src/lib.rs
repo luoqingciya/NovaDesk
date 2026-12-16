@@ -1,9 +1,11 @@
 pub mod input;
+pub mod keycode;
 
 pub use input::{
     map_normalized_to_virtual_desktop, viewport_to_normalized, DisplayTopology, MonitorGeometry,
     PointerButton, RemoteInputEvent, ScaleMode,
 };
+pub use keycode::{vk_to_evdev_keycode, vk_to_x11_keysym};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

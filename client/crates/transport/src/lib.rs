@@ -6,17 +6,29 @@ pub mod relay_client;
 pub mod signaling;
 
 use novadesk_protocol::ProtocolError;
+use std::sync::Once;
 use thiserror::Error;
 
 pub use connector::{ConnectPolicy, EstablishedSession, SessionConnector};
 pub use direct::{connect_direct_candidates, discover_local_lan_ip, DirectListener};
 pub use e2e_channel::{
-    ControlPacket, E2EPacket, EncryptedRelayChannel, EncryptedSessionChannel, InputPacket,
-    PeerEndpoint, PeerIdentityStore, SessionCipherState,
+    ControlPacket, E2EPacket, EncryptedRelayChannel, EncryptedSessionChannel,
+    EncryptedSessionReceiver, EncryptedSessionSender, InputPacket, PeerEndpoint, PeerIdentityStore,
+    SessionCipherState, SessionRxCipher, SessionTxCipher,
 };
 pub use identity::DeviceKeypair;
 pub use relay_client::RelayClient;
 pub use signaling::SignalingClient;
+
+static TLS_INIT: Once = Once::new();
+
+/// Ensures the pure-Rust `ring` CryptoProvider is installed for `rustls` / `wss://` connections.
+#[allow(deprecated)]
+pub fn ensure_tls_provider() {
+    TLS_INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
 
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -330,5 +342,108 @@ mod tests {
         .err()
         .unwrap();
         assert!(matches!(err, TransportError::PeerIdentityMismatch { .. }));
+    }
+
+    #[tokio::test]
+    async fn split_channel_supports_concurrent_full_duplex_io() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+
+        let listener = DirectListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().port();
+
+        let host_kp = DeviceKeypair::from_seed([41u8; 32]);
+        let ctrl_kp = DeviceKeypair::from_seed([42u8; 32]);
+        let host_id = DeviceId::new("split-host-01").unwrap();
+        let ctrl_id = DeviceId::new("split-ctrl-01").unwrap();
+        let host_pk = host_kp.public_key_bytes();
+        let ctrl_pk = ctrl_kp.public_key_bytes();
+
+        let host_task = tokio::spawn({
+            let host_kp = host_kp.clone();
+            let ctrl_id = ctrl_id.clone();
+            async move {
+                let (tcp, addr) = listener
+                    .accept_with_timeout(Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                let mut store = PeerIdentityStore::new();
+                let ch = EncryptedSessionChannel::establish_over_tcp(
+                    tcp,
+                    addr.to_string(),
+                    "sess-split-1",
+                    SessionRole::Host,
+                    &host_kp,
+                    PeerEndpoint {
+                        id: &ctrl_id,
+                        ed25519_pub: &ctrl_pk,
+                    },
+                    &mut store,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+                let (mut tx, mut rx) = ch.split();
+                let send_fut = tokio::spawn(async move {
+                    tx.send_packet(&E2EPacket::Video(vec![10, 20, 30]))
+                        .await
+                        .unwrap();
+                });
+                let pkt = rx
+                    .recv_packet_timeout(Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                send_fut.await.unwrap();
+                pkt
+            }
+        });
+
+        let (tcp, addr) = connect_direct_candidates(
+            &[pb::DirectCandidate {
+                ip: "127.0.0.1".to_string(),
+                port: u32::from(port),
+                transport: "tcp".to_string(),
+                kind: pb::CandidateKind::Host as i32,
+                priority: 100,
+            }],
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let mut store = PeerIdentityStore::new();
+        let ch = EncryptedSessionChannel::establish_over_tcp(
+            tcp,
+            addr.to_string(),
+            "sess-split-1",
+            SessionRole::Controller,
+            &ctrl_kp,
+            PeerEndpoint {
+                id: &host_id,
+                ed25519_pub: &host_pk,
+            },
+            &mut store,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let (mut tx, mut rx) = ch.split();
+        tx.send_packet(&E2EPacket::Input(InputPacket {
+            seq: 1,
+            event: novadesk_domain::RemoteInputEvent::ReleaseAll,
+        }))
+        .await
+        .unwrap();
+        let vid = rx
+            .recv_packet_timeout(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(vid, E2EPacket::Video(vec![10, 20, 30]));
+        let got_in = host_task.await.unwrap();
+        assert!(matches!(
+            got_in,
+            E2EPacket::Input(InputPacket { seq: 1, .. })
+        ));
     }
 }
