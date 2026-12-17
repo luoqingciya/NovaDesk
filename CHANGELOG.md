@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [v0.1.0-Alpha.7] - 2026-12-17
+
+### Added
+- **Bilingual Activity & Audit Logs**: Added `formatLogEntry` in [i18n/index.ts](client/app/src/i18n/index.ts) so connection, password-auth, transport, capture, and lifecycle log entries render in Simplified Chinese (`zh-CN`) or English (`en-US`) alongside semantic severity accents in [App.tsx](client/app/src/App.tsx) and [app.css](client/app/src/styles/app.css).
+- **Smooth UI Transitions**: Added directional tab transitions (`View Transitions API` with compositor `@keyframes` fallback), top-layer `<dialog>` `@starting-style` + `allow-discrete` animations in [IncomingCallModal.tsx](client/app/src/components/IncomingCallModal.tsx), dismissible error banners, and `prefers-reduced-motion` support.
+
+### Changed
+- **Desktop & Mobile UI Modernization**: Redesigned [App.tsx](client/app/src/App.tsx) and [app.css](client/app/src/styles/app.css) with frosted-glass navigation surfaces, animated `.uu-switch` toggle switches, pill-tray segmented controls, mobile-first connection card ordering (`order: -1` on `<=860px`), active bottom-dock icon pills, and horizontally scrollable mobile remote-control touch bars.
+- **Streamlined Interface Copy**: Removed redundant page subtitles and verbose field-hint paragraphs across desktop and mobile forms ([App.tsx](client/app/src/App.tsx), [i18n/index.ts](client/app/src/i18n/index.ts)).
+
+### Fixed
+- **Linux Wayland Portal Capture (`ScreenCast.SelectSources` InvalidArgument)**: Separated `RemoteDesktop` vs `ScreenCast` session creation interfaces, omitted `persist_mode`/`restore_token` from `SelectSources` on control sessions (`RemoteDesktop` owns persistence in `SelectDevices`), added atomic `handle_token` uniqueness, and added automatic fallback retries on `InvalidArgument`/stale restore tokens in [wayland_live.rs](client/crates/platform-linux/src/wayland_live.rs).
+- **Incoming Call Acceptance Race**: Transitioned `SessionState::Active` (`Host` role) immediately upon sending `Accept*` / auto-accepting via password in [engine.rs](client/app/src-tauri/src/engine.rs), preventing stale modal clicks (`"No incoming call waiting for authorization"`).
+
 ## [v0.1.0-Alpha.6] - 2026-12-17
 
 ### Added

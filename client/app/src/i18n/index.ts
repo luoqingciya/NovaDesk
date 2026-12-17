@@ -66,6 +66,7 @@ export interface Messages {
   tabSettings: string;
   tabLogs: string;
   mobileNavAria: string;
+  dismissErrorAria: string;
   authorizingShareText: string;
   titleDevices: string;
   titleSession: string;
@@ -374,6 +375,233 @@ function formatFallbackReason(locale: Locale, reason: string): string {
   return known[reason]?.[locale] ?? reason;
 }
 
+const LOG_SCOPE_ZH: Record<string, string> = {
+  Control: "完整控制",
+  control: "完整控制",
+  ViewOnly: "仅观看",
+  view_only: "仅观看",
+};
+
+const LOG_SCALE_ZH: Record<string, string> = {
+  Fit: "适应窗口",
+  fit: "适应窗口",
+  Actual: "100% 原尺寸",
+  actual: "100% 原尺寸",
+  Stretch: "拉伸填充",
+  stretch: "拉伸填充",
+};
+
+const LOG_QUALITY_ZH: Record<string, string> = {
+  Smooth: "流畅",
+  smooth: "流畅",
+  Balanced: "均衡",
+  balanced: "均衡",
+  Sharp: "高清",
+  sharp: "高清",
+};
+
+const LOG_PATH_ZH: Record<string, string> = {
+  Direct: "直连",
+  direct: "直连",
+  Relay: "加密中继",
+  relay: "加密中继",
+  NegotiatingDirect: "正在协商通道",
+  negotiating_direct: "正在协商通道",
+  FallbackToRelay: "切换至中继",
+  fallback_to_relay: "切换至中继",
+  Disconnected: "未连接",
+  disconnected: "未连接",
+};
+
+const LOG_END_REASON_ZH: Record<string, string> = {
+  UserEnded: "用户主动结束",
+  user_ended: "用户主动结束",
+  Revoked: "权限已撤销或拒绝",
+  revoked: "权限已撤销或拒绝",
+  Timeout: "连接超时",
+  timeout: "连接超时",
+  PeerOffline: "对端离线",
+  peer_offline: "对端离线",
+  ProtocolError: "协议异常",
+  protocol_error: "协议异常",
+};
+
+const LOG_REJECT_REASON_ZH: Record<string, string> = {
+  invalid_password: "访问密码错误",
+  password_required: "需要访问密码",
+  too_many_password_attempts: "密码尝试次数过多",
+  device_busy_or_controller_only: "对方正忙或仅支持控制端",
+  user_rejected: "对方手动拒绝",
+  revoked: "已拒绝",
+};
+
+function translateLogToken(token: string, map: Record<string, string>): string {
+  return map[token] ?? token;
+}
+
+export function formatLogEntry(entry: string, locale: Locale): string {
+  if (locale === "en-US") {
+    return entry;
+  }
+
+  switch (entry) {
+    case "Client initialized":
+      return "客户端已初始化";
+    case "Refreshed one-time access password":
+      return "已刷新一次性访问密码";
+    case "Updated host access password policy":
+      return "已更新本机访问密码策略";
+    case "App backgrounded -> released all held inputs":
+      return "应用进入后台，已释放所有按键";
+    case "App foregrounded -> resumed session viewport":
+      return "应用回到前台，已恢复画面";
+    case "Window hidden to system tray":
+      return "窗口已隐藏至系统托盘";
+    case "Quit requested":
+      return "正在退出程序";
+    case "Peer rejected remote session":
+      return "对方已拒绝远程连接";
+    case "CallResponse missing callee public key":
+      return "协议异常：对方应答缺少公钥";
+    case "Rejected incoming call":
+      return "已拒绝远程连接请求";
+    case "Control revoked -> downgraded to view_only, inputs released":
+      return "已撤销控制权，降级为仅观看并释放按键";
+    case "Host revoked remote control":
+      return "被控端已撤销远程控制权限";
+    case "Reset session to idle":
+      return "会话已重置为空闲";
+    default:
+      break;
+  }
+
+  let m: RegExpMatchArray | null;
+
+  if ((m = entry.match(/^Device (.+) ready \(([^)]+)\)$/))) {
+    return `设备 ${m[1]} 已就绪（指纹 ${m[2]}）`;
+  }
+  if ((m = entry.match(/^Server config updated -> (.+)$/))) {
+    return `信令地址已更新：${m[1]}`;
+  }
+  if ((m = entry.match(/^Connected & registered at (.+)$/))) {
+    return `已连接并注册到信令服务器：${m[1]}`;
+  }
+  if ((m = entry.match(/^Signaling connect error: (.+)$/))) {
+    return `信令连接失败：${m[1]}`;
+  }
+  if ((m = entry.match(/^Heartbeat failed: (.+)$/))) {
+    return `心跳检测失败：${m[1]}`;
+  }
+  if ((m = entry.match(/^Signaling disconnected: (.+)$/))) {
+    return `信令连接已断开：${m[1]}`;
+  }
+  if ((m = entry.match(/^Saved device (.+)$/))) {
+    return `已保存常用设备：${m[1]}`;
+  }
+  if ((m = entry.match(/^Scale mode -> (.+)$/))) {
+    return `画面缩放已切换：${translateLogToken(m[1], LOG_SCALE_ZH)}`;
+  }
+  if ((m = entry.match(/^Video quality -> (.+)$/))) {
+    return `画质预设已切换：${translateLogToken(m[1], LOG_QUALITY_ZH)}`;
+  }
+  if ((m = entry.match(/^Close to tray -> (true|false)$/))) {
+    return `关闭窗口驻留托盘：${m[1] === "true" ? "开启" : "关闭"}`;
+  }
+  if ((m = entry.match(/^Locale -> (.+)$/))) {
+    const label = m[1] === "zh-CN" ? "简体中文" : m[1] === "en-US" ? "English" : m[1];
+    return `界面语言已切换：${label}`;
+  }
+  if ((m = entry.match(/^Sent soft keyboard batch \((\d+) key events\)$/))) {
+    return `已发送软键盘输入（共 ${m[1]} 个按键事件）`;
+  }
+  if ((m = entry.match(/^Viewport transform -> ([^,]+),\s*(.+)$/))) {
+    const orient =
+      m[1].toLowerCase() === "portrait"
+        ? "竖屏"
+        : m[1].toLowerCase() === "landscape"
+          ? "横屏"
+          : m[1];
+    return `视图已调整：${orient}，${m[2]}`;
+  }
+  if ((m = entry.match(/^Calling (.+) \(([^)]+)\)$/))) {
+    return `正在呼叫 ${m[1]}（${translateLogToken(m[2], LOG_SCOPE_ZH)}）`;
+  }
+  if ((m = entry.match(/^Incoming call from (.+)$/))) {
+    return `收到来自 ${m[1]} 的连接请求`;
+  }
+  if ((m = entry.match(/^Rejected (.+): too many failed password attempts$/))) {
+    return `已拒绝 ${m[1]}：密码尝试次数过多`;
+  }
+  if ((m = entry.match(/^Rejected (.+): invalid access password$/))) {
+    return `已拒绝 ${m[1]}：访问密码错误`;
+  }
+  if ((m = entry.match(/^Rejected (.+): access password required$/))) {
+    return `已拒绝 ${m[1]}：需要提供访问密码`;
+  }
+  if ((m = entry.match(/^Rejected ([^:]+)$/))) {
+    return `已拒绝会话 ${m[1]}`;
+  }
+  if ((m = entry.match(/^Auto-accepted (.+) via one-time password \(OTP rotated\) \(([^)]+)\)$/))) {
+    return `已通过一次性密码自动放行 ${m[1]}（${translateLogToken(m[2], LOG_SCOPE_ZH)}，临时密码已轮换）`;
+  }
+  if ((m = entry.match(/^Auto-accepted (.+) via permanent password \(([^)]+)\)$/))) {
+    return `已通过长期密码自动放行 ${m[1]}（${translateLogToken(m[2], LOG_SCOPE_ZH)}）`;
+  }
+  if ((m = entry.match(/^Accepted (.+) \(([^)]+)\); negotiating transport\.\.\.$/))) {
+    return `已同意 ${m[1]}（${translateLogToken(m[2], LOG_SCOPE_ZH)}），正在协商传输通道...`;
+  }
+  if ((m = entry.match(/^Accepted (.+) as ([^ ]+)$/))) {
+    return `已接受会话 ${m[1]}（${translateLogToken(m[2], LOG_SCOPE_ZH)}）`;
+  }
+  if ((m = entry.match(/^Peer accepted \(([^)]+)\); negotiating E2E transport\.\.\.$/))) {
+    return `对方已同意（${translateLogToken(m[1], LOG_SCOPE_ZH)}），正在建立端到端通道...`;
+  }
+  if ((m = entry.match(/^Peer rejected (?:remote )?session \(([^)]+)\)$/))) {
+    return `对方已拒绝连接（${translateLogToken(m[1], LOG_REJECT_REASON_ZH)}）`;
+  }
+  if ((m = entry.match(/^Host capture failed to start: (.+)$/))) {
+    return `本机画面采集启动失败：${m[1]}`;
+  }
+  if ((m = entry.match(/^Host transport setup failed: (.+)$/))) {
+    return `被控端传输通道建立失败：${m[1]}`;
+  }
+  if ((m = entry.match(/^Controller transport setup failed: (.+)$/))) {
+    return `控制端传输通道建立失败：${m[1]}`;
+  }
+  if ((m = entry.match(/^Host streaming live \(([^,]+),\s*SAS ([^)]+)\)$/))) {
+    return `本机画面已开始推送（${translateLogToken(m[1], LOG_PATH_ZH)}，校验码 ${m[2]}）`;
+  }
+  if ((m = entry.match(/^Connected to (.+) \(([^,]+),\s*SAS ([^)]+)\)$/))) {
+    return `已连接到 ${m[1]}（${translateLogToken(m[2], LOG_PATH_ZH)}，校验码 ${m[3]}）`;
+  }
+  if ((m = entry.match(/^Connected \(([^)]+)\)$/))) {
+    return `已建立连接（${translateLogToken(m[1], LOG_PATH_ZH)}）`;
+  }
+  if ((m = entry.match(/^Screen capture error: (.+)$/))) {
+    return `屏幕采集异常：${m[1]}`;
+  }
+  if ((m = entry.match(/^Host changed permission -> (.+)$/))) {
+    return `被控端已调整权限：${translateLogToken(m[1], LOG_SCOPE_ZH)}`;
+  }
+  if ((m = entry.match(/^Session ended by peer \(([^)]+)\)$/))) {
+    return `对方已结束会话（${translateLogToken(m[1], LOG_END_REASON_ZH)}）`;
+  }
+  if ((m = entry.match(/^Session ended \(([^)]+)\)$/))) {
+    return `会话已结束（${translateLogToken(m[1], LOG_END_REASON_ZH)}）`;
+  }
+  if ((m = entry.match(/^Ended (.+) \(([^)]+)\)$/))) {
+    return `会话 ${m[1]} 已结束（${translateLogToken(m[2], LOG_END_REASON_ZH)}）`;
+  }
+  if ((m = entry.match(/^Session disconnected: (.+)$/))) {
+    return `会话连接断开：${m[1]}`;
+  }
+  if ((m = entry.match(/^Server notice \(([^)]+)\): (.+)$/))) {
+    return `服务器提示（${m[1]}）：${m[2]}`;
+  }
+
+  return entry;
+}
+
 export const MESSAGES: Record<Locale, Messages> = {
   "zh-CN": {
     htmlLang: "zh-CN",
@@ -393,6 +621,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     tabSettings: "设置",
     tabLogs: "日志",
     mobileNavAria: "移动端分页导航",
+    dismissErrorAria: "关闭错误提示",
     authorizingShareText: "正在等待系统屏幕共享授权…",
     titleDevices: "我的设备与快速连接",
     titleSession: "远程桌面控制台",
@@ -425,7 +654,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     requestControlBtn: "请求远程控制",
     requestViewOnlyBtn: "仅观看模式",
     offlineHintBanner:
-      "当前尚未连接到信令服务器，请先在「服务器与设置」中填写可用的域名或 ws:// / wss:// 地址。",
+      "未连接到信令服务器，请在「设置」中配置地址。",
     savedDevicesHeading: "我的设备列表",
     addDeviceHeading: "添加常用设备",
     addDeviceIdLabel: "设备识别码",
@@ -433,17 +662,17 @@ export const MESSAGES: Record<Locale, Messages> = {
     addDeviceAliasLabel: "设备备注名",
     addDeviceAliasPlaceholder: "例如 办公室电脑",
     saveDeviceBtn: "保存设备",
-    emptySavedDevices: "暂无保存的设备，可在下方添加或直接发起连接后自动记录。",
+    emptySavedDevices: "暂无保存的设备。",
     selectDeviceBtn: (id) => `选中 ${id}`,
     quickConnectBtn: "立即控制",
     removeDeviceBtn: "移除",
     sessionHeading: "远程会话",
-    idleStageText: "空闲中 — 输入对端识别码发起连接，或等待其他设备请求接入本机。",
+    idleStageText: "暂无活动会话 — 发起连接或等待接入。",
     callingText: (peerId, scope) =>
-      `正在呼叫 ${peerId}（请求权限：${SCOPE_NAMES["zh-CN"][scope]}）...`,
-    callingSubtext: "等待对方在安全授权弹窗中点击同意（如对端运行在 Wayland 下还会弹出系统共享确认）。",
+      `正在呼叫 ${peerId}（${SCOPE_NAMES["zh-CN"][scope]}）...`,
+    callingSubtext: "等待对方确认授权...",
     cancelCallBtn: "取消呼叫",
-    incomingStageText: (peerId) => `收到来自 ${peerId} 的连接请求，请在弹窗中确认授权...`,
+    incomingStageText: (peerId) => `收到来自 ${peerId} 的连接请求，请在弹窗中确认...`,
     metricSession: (id) => `会话：${id}`,
     metricPeer: (id) => `对端：${id}`,
     metricRole: (role) => `角色：${ROLE_NAMES["zh-CN"][role]}`,
@@ -468,16 +697,16 @@ export const MESSAGES: Record<Locale, Messages> = {
     qualitySharpBtn: "高清",
     fallbackReasonBanner: (reason) =>
       `链路说明：${formatFallbackReason("zh-CN", reason)}`,
-    canvasControlHint: "点击画面即可实时发送鼠标与键盘控制",
-    canvasReadOnlyHint: "当前为只读观看模式 — 已禁止一切远端输入",
-    canvasWaitingFrame: "端到端加密通道已建立，正在等待首帧画面传输...",
+    canvasControlHint: "点击画面发送键鼠控制",
+    canvasReadOnlyHint: "只读模式 · 已禁止远端输入",
+    canvasWaitingFrame: "通道已建立，等待首帧画面...",
     fullscreenBtn: "全屏画面",
     exitFullscreenBtn: "退出全屏",
     hostSharingHeading: (peerId) => `正在向 ${peerId} 共享本机屏幕`,
     hostSharingDesc: (enabled) =>
       enabled
-        ? "对端当前拥有桌面鼠标与键盘控制权限，您可以随时一键降级为仅观看或立即停止共享。"
-        : "对端当前仅可观看屏幕，远程鼠标和键盘输入已被本机拦截。",
+        ? "对方当前可控制鼠标与键盘。"
+        : "对方当前仅可观看，输入已拦截。",
     quickKeysAria: "快捷组合键",
     softKeyboardAria: "文本与软键盘输入",
     softKeyboardInputAria: "远端输入文本",
@@ -492,22 +721,20 @@ export const MESSAGES: Record<Locale, Messages> = {
     revokeControlBtn: "降级为仅观看",
     endSessionBtn: "结束会话",
     endedStageText: (sid, reason) =>
-      `会话 ${sid} 已结束（${END_REASON_NAMES["zh-CN"][reason]}）。所有媒体采集与输入通道已安全释放。`,
+      `会话 ${sid} 已结束（${END_REASON_NAMES["zh-CN"][reason]}）。`,
     returnIdleBtn: "返回空闲",
     serverHeading: "信令服务器与域名连接",
     serverUrlLabel: "信令服务器地址 / 域名",
     serverUrlPlaceholder: "例如 desk.example.com 或 wss://desk.example.com/ws/v1",
-    serverUrlHint:
-      "支持直接输入域名（如 desk.example.com 自动使用 wss://）、ws://、wss://、IPv4 与 IPv6 地址。",
-    localIdEditLabel: "本机设备识别码（4-64 位字母数字/下划线/短横线）",
+    serverUrlHint: "支持域名（自动 wss://）、ws://、IPv4 与 IPv6。",
+    localIdEditLabel: "本机设备识别码",
     saveReconnectBtn: "保存并重新连接",
     reconnectBtn: "立即重连",
-    serverGuideText:
-      "两端设备需连接到同一台 NovaDesk Signal 服务器。本机使用持久化 Ed25519 密钥对完成注册并校验对端公钥指纹。",
+    serverGuideText: "配置与对端一致的信令服务器，支持 Ed25519 指纹校验。",
     networkOverviewHeading: "身份指纹与 P2P 穿透能力",
     currentEndpointLabel: "当前信令地址",
     p2pCapabilitiesText:
-      "系统默认优先协商 IPv6 P2P 直连与局域网直连，同时结合 Signal 内置 STUN（UDP 3478）与公共 STUN 并发执行 UDP NAT 打洞，严格防火墙或对称 NAT 下自动无感回落至端到端加密中继。",
+      "优先 IPv6/局域网直连与 UDP STUN 打洞，受限时自动回落加密中继。",
     logsHeading: "运行与安全审计日志",
     emptyLogsText: "暂无运行日志记录。",
     activityLogAria: "运行日志列表",
@@ -537,15 +764,15 @@ export const MESSAGES: Record<Locale, Messages> = {
     allowPromptChip: "策略：允许弹窗授权",
     configureAuthBtn: "安全与密码设置",
     peerPasswordLabel: "访问密码（选填）",
-    peerPasswordPlaceholder: "输入一次性密码或长期密码（留空则等待对方弹窗确认）",
+    peerPasswordPlaceholder: "输入一次性或长期密码",
     peerPasswordHint: "若对端已开启密码验证，输入密码可通过端到端会话摘要直接鉴权连接。",
     hostAuthHeading: "访问密码与安全策略",
-    hostAuthDesc: "一次性密码每次使用后自动轮换；长期密码仅在本机派生并保存密钥摘要，不传输也不落盘明文。",
-    enableOtpLabel: "启用 6 位一次性临时密码",
-    requirePwLabel: "仅允许密码连接（关闭免密弹窗请求）",
+    hostAuthDesc: "一次性密码每次用后自动轮换；长期密码仅本地派生保存。",
+    enableOtpLabel: "启用 6 位一次性密码",
+    requirePwLabel: "仅允许密码连接",
     permanentPwInputLabel: "设置或更新长期访问密码",
-    permanentPwPlaceholder: "输入 6-64 位长期密码（留空保持不变）",
-    permanentPwHint: "保存后会覆盖原有长期密码；仅保存不可逆派生密钥。",
+    permanentPwPlaceholder: "6-64 位密码",
+    permanentPwHint: "留空保持不变。",
     saveAuthConfigBtn: "保存安全策略",
     clearPermanentPwBtn: "清除长期密码",
     rejectReasonText: (reason) => {
@@ -581,6 +808,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     tabSettings: "Settings",
     tabLogs: "Logs",
     mobileNavAria: "Mobile pagination navigation",
+    dismissErrorAria: "Dismiss error",
     authorizingShareText: "Waiting for system screen sharing authorization...",
     titleDevices: "My Devices & Quick Connect",
     titleSession: "Remote Desktop Console",
@@ -613,7 +841,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     requestControlBtn: "Request Control",
     requestViewOnlyBtn: "View-Only",
     offlineHintBanner:
-      "Not connected to signaling server. Configure your domain or ws:// / wss:// endpoint under Server & Settings.",
+      "Offline. Set a signaling domain or URL in Server & Settings.",
     savedDevicesHeading: "Saved Devices",
     addDeviceHeading: "Add Device",
     addDeviceIdLabel: "Device ID",
@@ -621,16 +849,15 @@ export const MESSAGES: Record<Locale, Messages> = {
     addDeviceAliasLabel: "Alias",
     addDeviceAliasPlaceholder: "e.g. Office Workstation",
     saveDeviceBtn: "Save Device",
-    emptySavedDevices: "No saved devices yet. Add one below or connect to a peer to save it automatically.",
+    emptySavedDevices: "No saved devices yet.",
     selectDeviceBtn: (id) => `Select ${id}`,
     quickConnectBtn: "Connect",
     removeDeviceBtn: "Remove",
     sessionHeading: "Remote Session",
-    idleStageText: "Idle — enter a peer Device ID to connect, or wait for an incoming request.",
+    idleStageText: "Idle — start a connection or wait for an incoming request.",
     callingText: (peerId, scope) =>
       `Calling ${peerId} (${SCOPE_NAMES["en-US"][scope]})...`,
-    callingSubtext:
-      "Waiting for peer authorization in their prompt (Wayland hosts may also show a system screen-share dialog).",
+    callingSubtext: "Waiting for peer authorization...",
     cancelCallBtn: "Cancel Call",
     incomingStageText: (peerId) =>
       `Incoming request from ${peerId} awaiting decision...`,
@@ -666,8 +893,8 @@ export const MESSAGES: Record<Locale, Messages> = {
     hostSharingHeading: (peerId) => `Sharing Local Screen with ${peerId}`,
     hostSharingDesc: (enabled) =>
       enabled
-        ? "The controller currently has mouse and keyboard access. You can revoke control to view-only or stop sharing anytime."
-        : "The controller is currently limited to view-only mode. Remote mouse and keyboard input are blocked.",
+        ? "Controller has mouse and keyboard access."
+        : "View-only mode; remote input is blocked.",
     quickKeysAria: "Shortcut keys",
     softKeyboardAria: "Soft keyboard & text input",
     softKeyboardInputAria: "Remote text input",
@@ -687,17 +914,15 @@ export const MESSAGES: Record<Locale, Messages> = {
     serverHeading: "Signaling Server & Domain Setup",
     serverUrlLabel: "Signaling Server URL / Domain",
     serverUrlPlaceholder: "e.g. desk.example.com or wss://desk.example.com/ws/v1",
-    serverUrlHint:
-      "Supports bare domains (e.g. desk.example.com auto-uses wss://), ws://, wss://, IPv4, and IPv6 endpoints.",
-    localIdEditLabel: "Local Device ID (4-64 chars: A-Za-z0-9_-)",
+    serverUrlHint: "Supports domain (auto wss://), ws://, IPv4, or IPv6.",
+    localIdEditLabel: "Local Device ID",
     saveReconnectBtn: "Save & Reconnect",
     reconnectBtn: "Reconnect",
-    serverGuideText:
-      "Both devices must connect to the same NovaDesk Signal server. Identity keys persist on disk and pin peers via TOFU verification.",
+    serverGuideText: "Connect both peers to the same Signal server (TOFU Ed25519 keys).",
     networkOverviewHeading: "Identity & P2P NAT Traversal",
     currentEndpointLabel: "Active Signal Endpoint",
     p2pCapabilitiesText:
-      "Prioritizes IPv6 P2P and LAN direct links concurrently with UDP NAT hole punching (using Signal's built-in UDP STUN responder plus public STUN), seamlessly falling back to E2E encrypted relay on symmetric NATs.",
+      "Prioritizes IPv6/LAN direct & UDP STUN hole punching, with automatic E2E relay fallback.",
     logsHeading: "Runtime & Security Audit Log",
     emptyLogsText: "No activity log entries yet.",
     activityLogAria: "Activity log",
@@ -727,15 +952,15 @@ export const MESSAGES: Record<Locale, Messages> = {
     allowPromptChip: "Policy: Prompt Allowed",
     configureAuthBtn: "Password Policy",
     peerPasswordLabel: "Access Password (optional)",
-    peerPasswordPlaceholder: "One-time or permanent password (leave blank for prompt)",
+    peerPasswordPlaceholder: "OTP or permanent password",
     peerPasswordHint: "Verified via a session-bound cryptographic proof; plaintext is never sent over signaling.",
     hostAuthHeading: "Access Passwords & Security Policy",
-    hostAuthDesc: "One-time passwords rotate automatically after each use; permanent passwords store only a locally derived key.",
+    hostAuthDesc: "OTP rotates per use; permanent passwords store only a derived key.",
     enableOtpLabel: "Enable 6-character one-time password",
     requirePwLabel: "Require password for incoming connections (block promptless calls)",
     permanentPwInputLabel: "Set or Update Permanent Password",
-    permanentPwPlaceholder: "6-64 characters (leave blank to keep current)",
-    permanentPwHint: "Saving replaces any existing permanent password with a derived key.",
+    permanentPwPlaceholder: "6-64 characters",
+    permanentPwHint: "Leave blank to keep current.",
     saveAuthConfigBtn: "Save Security Policy",
     clearPermanentPwBtn: "Clear Permanent Password",
     rejectReasonText: (reason) => {

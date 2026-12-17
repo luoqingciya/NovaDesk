@@ -1170,6 +1170,13 @@ impl AppState {
                                             runtime,
                                         });
                                         if let Ok(mut guard) = self.inner.lock() {
+                                            guard.session = SessionState::Active {
+                                                session_id: req.session_id.clone(),
+                                                role: SessionRole::Host,
+                                                peer_id: caller_id.clone(),
+                                                granted_scope: scope,
+                                                input_enabled: scope == SessionScope::Control,
+                                            };
                                             guard.connection = ConnectionStatus::negotiating_direct();
                                             guard.last_reject_reason = None;
                                         }
@@ -1589,6 +1596,8 @@ impl AppState {
             .send_call_response(session_id, decision, Some(granted_scope), "accepted")
             .await
         {
+            let mut rt = runtime;
+            rt.stop();
             return Err(err.to_string());
         }
 
@@ -1602,7 +1611,15 @@ impl AppState {
 
         let snap = {
             let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            guard.session = SessionState::Active {
+                session_id: inc.session_id.clone(),
+                role: SessionRole::Host,
+                peer_id: inc.caller_id.clone(),
+                granted_scope,
+                input_enabled: granted_scope == SessionScope::Control,
+            };
             guard.connection = ConnectionStatus::negotiating_direct();
+            guard.last_reject_reason = None;
             guard.snapshot(&self.logs)
         };
         self.logs.push(format!(

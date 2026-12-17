@@ -1,10 +1,12 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { flushSync } from "react-dom";
 import appIcon from "./assets/novadesk-icon.png";
 import { createClientBridge, type ClientBridge } from "./api/clientBridge";
 import { IncomingCallModal } from "./components/IncomingCallModal";
 import { RemoteCanvas } from "./components/RemoteCanvas";
 import {
   detectInitialLocale,
+  formatLogEntry,
   MESSAGES,
   persistLocale,
   type Locale,
@@ -13,6 +15,40 @@ import type { ClientSnapshot, SessionScope } from "./types/session";
 import { VK_CODES } from "./utils/keyMap";
 
 type WorkspaceTab = "devices" | "session" | "settings" | "logs";
+type LogLevel = "error" | "warn" | "success" | "info";
+
+const TAB_ORDER: WorkspaceTab[] = ["devices", "session", "settings", "logs"];
+
+function classifyLogEntry(entry: string): LogLevel {
+  const lower = entry.toLowerCase();
+  if (
+    lower.includes("failed") ||
+    lower.includes("rejected") ||
+    lower.includes("error")
+  ) {
+    return "error";
+  }
+  if (
+    lower.includes("disconnected") ||
+    lower.includes("ended") ||
+    lower.includes("revoked") ||
+    lower.includes("fallback") ||
+    lower.includes("timed out")
+  ) {
+    return "warn";
+  }
+  if (
+    lower.includes("connected") ||
+    lower.includes("accepted") ||
+    lower.includes("auto-accepted") ||
+    lower.includes("ready") ||
+    lower.includes("saved") ||
+    lower.includes("updated")
+  ) {
+    return "success";
+  }
+  return "info";
+}
 
 interface AppProps {
   bridge?: ClientBridge;
@@ -37,6 +73,9 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
   const [snapshot, setSnapshot] = useState<ClientSnapshot | null>(null);
   const [locale, setLocale] = useState<Locale>(() => detectInitialLocale(initialLocale));
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("devices");
+  const [transitionDir, setTransitionDir] = useState<"forward" | "backward">("forward");
+  const activeTabRef = useRef<WorkspaceTab>("devices");
+  activeTabRef.current = activeTab;
   const [peerIdInput, setPeerIdInput] = useState("");
   const [peerPasswordInput, setPeerPasswordInput] = useState("");
   const [showPeerPassword, setShowPeerPassword] = useState(false);
@@ -108,17 +147,46 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
     };
   }, [bridge]);
 
+  const navigateTab = useCallback((nextTab: WorkspaceTab) => {
+    const prevTab = activeTabRef.current;
+    if (nextTab === prevTab) {
+      return;
+    }
+    const dir =
+      TAB_ORDER.indexOf(nextTab) >= TAB_ORDER.indexOf(prevTab)
+        ? "forward"
+        : "backward";
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    const apply = () => {
+      setTransitionDir(dir);
+      setActiveTab(nextTab);
+    };
+    if (
+      typeof document !== "undefined" &&
+      typeof document.startViewTransition === "function" &&
+      !reducedMotion
+    ) {
+      document.startViewTransition(() => {
+        flushSync(apply);
+      });
+    } else {
+      apply();
+    }
+  }, []);
+
   useEffect(() => {
     if (!snapshot) {
       return;
     }
     if (snapshot.session.kind === "active") {
       setError(null);
-      setActiveTab("session");
+      navigateTab("session");
     } else if (snapshot.session.kind === "calling") {
-      setActiveTab("session");
+      navigateTab("session");
     }
-  }, [snapshot?.session.kind]);
+  }, [snapshot?.session.kind, navigateTab]);
 
   const runAction = async (fn: () => Promise<ClientSnapshot>) => {
     setError(null);
@@ -261,15 +329,6 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
           ? t.titleSettings
           : t.titleLogs;
 
-  const viewSubtitle =
-    activeTab === "devices"
-      ? t.subtitleDevices
-      : activeTab === "session"
-        ? t.subtitleSession
-        : activeTab === "settings"
-          ? t.subtitleSettings
-          : t.subtitleLogs;
-
   const dotClass =
     snapshot.signal_state.kind === "connected"
       ? "uu-dot is-online"
@@ -370,7 +429,7 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
             type="button"
             className="uu-nav-item"
             aria-current={activeTab === "devices" ? "page" : undefined}
-            onClick={() => setActiveTab("devices")}
+            onClick={() => navigateTab("devices")}
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <rect x="2" y="4" width="20" height="13" rx="2" stroke="currentColor" strokeWidth="2" />
@@ -382,7 +441,7 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
             type="button"
             className="uu-nav-item"
             aria-current={activeTab === "session" ? "page" : undefined}
-            onClick={() => setActiveTab("session")}
+            onClick={() => navigateTab("session")}
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M5 12h14M13 6l6 6-6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
@@ -393,7 +452,7 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
             type="button"
             className="uu-nav-item"
             aria-current={activeTab === "settings" ? "page" : undefined}
-            onClick={() => setActiveTab("settings")}
+            onClick={() => navigateTab("settings")}
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="2" />
@@ -405,7 +464,7 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
             type="button"
             className="uu-nav-item"
             aria-current={activeTab === "logs" ? "page" : undefined}
-            onClick={() => setActiveTab("logs")}
+            onClick={() => navigateTab("logs")}
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
@@ -420,6 +479,7 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
               <label className="uu-tray-toggle">
                 <input
                   type="checkbox"
+                  className="uu-switch"
                   checked={snapshot.close_to_tray}
                   onChange={(e) =>
                     void runAction(() => bridge.setCloseToTray(e.target.checked))
@@ -468,17 +528,16 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
         <header className="uu-header">
           <div className="uu-header-title">
             <h1>{viewTitle}</h1>
-            <p className="uu-header-subtitle">{viewSubtitle}</p>
           </div>
           <div className="uu-status-strip" aria-label={t.statusStripAria}>
-            <span className="uu-pill">
+            <span className="uu-pill uu-pill-desktop-only">
               <span className={dotClass} aria-hidden="true" />
               <span>{t.signalStatusBadge(snapshot.signal_state)}</span>
             </span>
-            <span className="uu-pill tabular" title={snapshot.signal_url}>
+            <span className="uu-pill uu-pill-desktop-only tabular" title={snapshot.signal_url}>
               {signalHostLabel}
             </span>
-            <span className="uu-pill">{t.platformBadge(capabilities.platform)}</span>
+            <span className="uu-pill uu-pill-desktop-only">{t.platformBadge(capabilities.platform)}</span>
             <span className={pathPillClass}>
               {t.pathBadge(snapshot.connection.path, snapshot.connection.endpoint)}
             </span>
@@ -487,7 +546,15 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
 
         {error && (
           <div className="error-banner" role="alert">
-            {error}
+            <span className="uu-banner-text">{error}</span>
+            <button
+              type="button"
+              className="uu-banner-dismiss"
+              aria-label={t.dismissErrorAria}
+              onClick={() => setError(null)}
+            >
+              ×
+            </button>
           </div>
         )}
 
@@ -497,7 +564,7 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
             {activeTab !== "settings" && (
               <button
                 type="button"
-                onClick={() => setActiveTab("settings")}
+                onClick={() => navigateTab("settings")}
               >
                 {t.navSettings}
               </button>
@@ -505,6 +572,12 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
           </div>
         )}
 
+        <div
+          key={activeTab}
+          className="uu-tab-panel"
+          data-tab={activeTab}
+          data-dir={transitionDir}
+        >
         {activeTab === "devices" && (
           <>
             <section className="uu-hero-grid" aria-label={t.navDevices}>
@@ -600,7 +673,7 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
                       <button
                         type="button"
                         className="uu-link-btn"
-                        onClick={() => setActiveTab("settings")}
+                        onClick={() => navigateTab("settings")}
                       >
                         {t.configureAuthBtn}
                       </button>
@@ -636,15 +709,11 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
                       autoCapitalize="none"
                       spellCheck={false}
                       enterKeyHint="next"
-                      aria-describedby="peer-id-hint"
                       value={peerIdInput}
                       onChange={(e) => setPeerIdInput(e.target.value)}
                       placeholder={t.remoteIdPlaceholder}
                       disabled={!isIdle}
                     />
-                    <span id="peer-id-hint" className="uu-field-hint">
-                      {t.remoteIdHint}
-                    </span>
                   </div>
                   <div className="uu-connect-field">
                     <label htmlFor="peer-password-input">{t.peerPasswordLabel}</label>
@@ -658,7 +727,6 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
                         autoCapitalize="none"
                         spellCheck={false}
                         enterKeyHint="go"
-                        aria-describedby="peer-password-hint"
                         value={peerPasswordInput}
                         onChange={(e) => setPeerPasswordInput(e.target.value)}
                         placeholder={t.peerPasswordPlaceholder}
@@ -674,9 +742,6 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
                         {showPeerPassword ? t.hidePasswordBtn : t.showPasswordBtn}
                       </button>
                     </div>
-                    <span id="peer-password-hint" className="uu-field-hint">
-                      {t.peerPasswordHint}
-                    </span>
                   </div>
                   <div className="actions uu-connect-actions">
                     <button
@@ -1004,7 +1069,7 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
                 />
 
                 <div className="uu-stage-controls">
-                  <div className="actions" aria-label={t.softKeyboardAria}>
+                  <div className="actions uu-soft-kbd-row" aria-label={t.softKeyboardAria}>
                     <input
                       aria-label={t.softKeyboardInputAria}
                       type="text"
@@ -1026,7 +1091,7 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
                     </button>
                   </div>
 
-                  <div className="actions" aria-label={t.quickKeysAria}>
+                  <div className="actions uu-quick-keys-row" aria-label={t.quickKeysAria}>
                     <button
                       type="button"
                       disabled={!session.input_enabled}
@@ -1055,6 +1120,9 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
                     >
                       Ctrl+V
                     </button>
+                  </div>
+
+                  <div className="actions uu-session-tools-row">
                     <button
                       type="button"
                       onClick={() =>
@@ -1234,6 +1302,7 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
                   <label className="uu-tray-toggle">
                     <input
                       type="checkbox"
+                      className="uu-switch"
                       checked={otpEnabledDraft}
                       onChange={(e) => setOtpEnabledDraft(e.target.checked)}
                     />
@@ -1242,6 +1311,7 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
                   <label className="uu-tray-toggle">
                     <input
                       type="checkbox"
+                      className="uu-switch"
                       checked={requirePwDraft}
                       onChange={(e) => setRequirePwDraft(e.target.checked)}
                     />
@@ -1258,7 +1328,6 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
                         autoCorrect="off"
                         autoCapitalize="none"
                         spellCheck={false}
-                        aria-describedby="permanent-pw-hint"
                         value={permanentPwInput}
                         onChange={(e) => setPermanentPwInput(e.target.value)}
                         placeholder={t.permanentPwPlaceholder}
@@ -1272,9 +1341,6 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
                         {showPermanentPwInput ? t.hidePasswordBtn : t.showPasswordBtn}
                       </button>
                     </div>
-                    <span id="permanent-pw-hint" className="uu-field-hint">
-                      {t.permanentPwHint}
-                    </span>
                   </div>
                   <div className="actions">
                     <button type="submit" className="primary">
@@ -1327,12 +1393,15 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
             ) : (
               <ul className="log-list tabular" aria-label={t.activityLogAria}>
                 {snapshot.activity_log.map((entry, idx) => (
-                  <li key={`${idx}-${entry}`}>{entry}</li>
+                  <li key={`${idx}-${entry}`} data-level={classifyLogEntry(entry)}>
+                    {formatLogEntry(entry, locale)}
+                  </li>
                 ))}
               </ul>
             )}
           </section>
         )}
+        </div>
         </div>
       </main>
 
@@ -1341,25 +1410,29 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
           type="button"
           className="uu-bottom-tab"
           aria-current={activeTab === "devices" ? "page" : undefined}
-          onClick={() => setActiveTab("devices")}
+          onClick={() => navigateTab("devices")}
         >
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <rect x="2" y="4" width="20" height="13" rx="2" stroke="currentColor" strokeWidth="2" />
-            <path d="M8 21h8" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-          </svg>
+          <span className="uu-bottom-icon-pill">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="2" y="4" width="20" height="13" rx="2" stroke="currentColor" strokeWidth="2" />
+              <path d="M8 21h8" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+          </span>
           <span>{t.tabDevices}</span>
         </button>
         <button
           type="button"
           className="uu-bottom-tab"
           aria-current={activeTab === "session" ? "page" : undefined}
-          onClick={() => setActiveTab("session")}
+          onClick={() => navigateTab("session")}
         >
-          <span className="uu-bottom-icon-wrap" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-              <path d="M5 12h14M13 6l6 6-6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-            {hasLiveSession && <span className="uu-tab-badge" />}
+          <span className="uu-bottom-icon-pill">
+            <span className="uu-bottom-icon-wrap" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+                <path d="M5 12h14M13 6l6 6-6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              {hasLiveSession && <span className="uu-tab-badge" />}
+            </span>
           </span>
           <span>{t.tabSession}</span>
         </button>
@@ -1367,23 +1440,27 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
           type="button"
           className="uu-bottom-tab"
           aria-current={activeTab === "settings" ? "page" : undefined}
-          onClick={() => setActiveTab("settings")}
+          onClick={() => navigateTab("settings")}
         >
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="2" />
-            <path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1l2.1-2.1M17 7l2.1-2.1" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-          </svg>
+          <span className="uu-bottom-icon-pill">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="2" />
+              <path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1l2.1-2.1M17 7l2.1-2.1" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+          </span>
           <span>{t.tabSettings}</span>
         </button>
         <button
           type="button"
           className="uu-bottom-tab"
           aria-current={activeTab === "logs" ? "page" : undefined}
-          onClick={() => setActiveTab("logs")}
+          onClick={() => navigateTab("logs")}
         >
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-          </svg>
+          <span className="uu-bottom-icon-pill">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+          </span>
           <span>{t.tabLogs}</span>
         </button>
       </nav>

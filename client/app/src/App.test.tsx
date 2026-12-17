@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { createTestBridge, decodeVideoFrameBuffer } from "./api/clientBridge";
+import { formatLogEntry } from "./i18n";
 
 describe("NovaDesk UI", () => {
   it("supports outbound call, live controller canvas, quality/scale controls, revoke, and end session", async () => {
@@ -185,7 +186,7 @@ describe("NovaDesk UI", () => {
 
     await user.click(screen.getByRole("button", { name: "隐藏到托盘" }));
     await user.click(screen.getByRole("button", { name: "运行日志" }));
-    expect(await screen.findByText(/Window hidden to system tray/)).toBeInTheDocument();
+    expect(await screen.findByText(/窗口已隐藏至系统托盘/)).toBeInTheDocument();
   });
 
   it("decodes video frame buffers from ArrayBuffer, Uint8Array, and number[]", () => {
@@ -312,5 +313,79 @@ describe("NovaDesk UI", () => {
 
     await user.click(screen.getByRole("button", { name: "My Devices" }));
     expect(screen.getByText("Policy: Password Required")).toBeInTheDocument();
+  });
+
+  it("supports directional tab transitions and dismissing error banners", async () => {
+    const user = userEvent.setup();
+    const harness = createTestBridge(true);
+    const viewTransitionMock = vi.fn((cb: () => void) => {
+      cb();
+      return { finished: Promise.resolve() };
+    });
+    const docWithVt = document as unknown as {
+      startViewTransition?: (cb: () => void) => { finished: Promise<void> };
+    };
+    const originalVt = docWithVt.startViewTransition;
+    docWithVt.startViewTransition = viewTransitionMock;
+
+    try {
+      const { container } = render(<App bridge={harness.bridge} initialLocale="en-US" />);
+      expect(await screen.findByText(/Device ID: 482910374/)).toBeInTheDocument();
+
+      // Forward tab transition: devices -> logs
+      await user.click(screen.getByRole("button", { name: "Activity Log" }));
+      const panelForward = container.querySelector(".uu-tab-panel");
+      expect(panelForward).toHaveAttribute("data-tab", "logs");
+      expect(panelForward).toHaveAttribute("data-dir", "forward");
+      expect(viewTransitionMock).toHaveBeenCalledTimes(1);
+
+      // Backward tab transition: logs -> devices
+      await user.click(screen.getByRole("button", { name: "My Devices" }));
+      const panelBackward = container.querySelector(".uu-tab-panel");
+      expect(panelBackward).toHaveAttribute("data-tab", "devices");
+      expect(panelBackward).toHaveAttribute("data-dir", "backward");
+      expect(viewTransitionMock).toHaveBeenCalledTimes(2);
+
+      // Trigger an error and dismiss the error banner
+      await user.click(screen.getByRole("button", { name: "Request Control" }));
+      const alert = await screen.findByRole("alert");
+      expect(alert).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Dismiss error" }));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    } finally {
+      docWithVt.startViewTransition = originalVt;
+    }
+  });
+
+  it("localizes activity logs into zh-CN and preserves English logs in en-US", async () => {
+    expect(
+      formatLogEntry("Device 598370436 ready (0AB2-41D7-2230-B984)", "zh-CN"),
+    ).toBe("设备 598370436 已就绪（指纹 0AB2-41D7-2230-B984）");
+    expect(
+      formatLogEntry("Connected & registered at wss://relay.luoqingciya.cn:18081/ws/v1", "zh-CN"),
+    ).toBe("已连接并注册到信令服务器：wss://relay.luoqingciya.cn:18081/ws/v1");
+    expect(
+      formatLogEntry("Rejected 221882261: access password required", "zh-CN"),
+    ).toBe("已拒绝 221882261：需要提供访问密码");
+    expect(
+      formatLogEntry("Host capture failed to start: Portal SelectSources failed", "zh-CN"),
+    ).toBe("本机画面采集启动失败：Portal SelectSources failed");
+    expect(formatLogEntry("Updated host access password policy", "zh-CN")).toBe(
+      "已更新本机访问密码策略",
+    );
+    expect(formatLogEntry("Updated host access password policy", "en-US")).toBe(
+      "Updated host access password policy",
+    );
+
+    const user = userEvent.setup();
+    const harness = createTestBridge(true);
+    render(<App bridge={harness.bridge} initialLocale="en-US" />);
+    expect(await screen.findByText(/Device ID: 482910374/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Activity Log" }));
+    expect(await screen.findByText("Client initialized")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "简体中文" }));
+    expect(await screen.findByText("客户端已初始化")).toBeInTheDocument();
   });
 });
