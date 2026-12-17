@@ -190,9 +190,28 @@ impl SignalingClient {
         requested_scope: SessionScope,
         ttl: Duration,
     ) -> Result<(), TransportError> {
-        let msg_id = self.next_message_id("call");
-        self.send_call_with_id(msg_id, session_id, callee, requested_scope, ttl)
+        self.send_call_with_proof(session_id, callee, requested_scope, ttl, Vec::new())
             .await
+    }
+
+    pub async fn send_call_with_proof(
+        &mut self,
+        session_id: &str,
+        callee: &DeviceId,
+        requested_scope: SessionScope,
+        ttl: Duration,
+        access_password_proof: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        let msg_id = self.next_message_id("call");
+        self.send_call_with_id_and_proof(
+            msg_id,
+            session_id,
+            callee,
+            requested_scope,
+            ttl,
+            access_password_proof,
+        )
+        .await
     }
 
     pub async fn send_call_with_id(
@@ -202,6 +221,26 @@ impl SignalingClient {
         callee: &DeviceId,
         requested_scope: SessionScope,
         ttl: Duration,
+    ) -> Result<(), TransportError> {
+        self.send_call_with_id_and_proof(
+            message_id,
+            session_id,
+            callee,
+            requested_scope,
+            ttl,
+            Vec::new(),
+        )
+        .await
+    }
+
+    pub async fn send_call_with_id_and_proof(
+        &mut self,
+        message_id: String,
+        session_id: &str,
+        callee: &DeviceId,
+        requested_scope: SessionScope,
+        ttl: Duration,
+        access_password_proof: Vec<u8>,
     ) -> Result<(), TransportError> {
         let caller = self
             .device_id
@@ -219,6 +258,7 @@ impl SignalingClient {
                 requested_scope: to_pb_scope(requested_scope),
                 expires_at_ms,
                 caller_public_key: self.keypair.public_key_bytes(),
+                access_password_proof,
             }),
         );
         self.send_raw_envelope(&env).await

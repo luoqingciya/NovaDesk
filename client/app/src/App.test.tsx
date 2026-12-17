@@ -252,4 +252,65 @@ describe("NovaDesk UI", () => {
       resolveAccept(snap);
     });
   });
+
+  it("supports one-time/permanent password connections, OTP controls, and rejection messages", async () => {
+    const user = userEvent.setup();
+    const harness = createTestBridge(true);
+    render(<App bridge={harness.bridge} initialLocale="en-US" />);
+
+    expect(await screen.findByText(/Device ID: 482910374/)).toBeInTheDocument();
+
+    // Host OTP starts masked, reveals on Show click, rotates on Refresh
+    expect(screen.getByText("••••••")).toBeInTheDocument();
+    const revealOtpBtn = screen.getByRole("button", { name: "Show One-Time Password" });
+    await user.click(revealOtpBtn);
+    expect(revealOtpBtn).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("A3K9M2")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("K7P4R9")).toBeInTheDocument();
+
+    // Outbound connection with optional access password & visibility toggle
+    await user.type(screen.getByLabelText("Remote Device ID"), "918273645");
+    const pwInput = screen.getByLabelText("Access Password (optional)");
+    expect(pwInput).toHaveAttribute("type", "password");
+    await user.type(pwInput, "K7P4R9");
+    const togglePeerPwBtn = screen.getByRole("button", {
+      name: "Show Access Password (optional)",
+    });
+    await user.click(togglePeerPwBtn);
+    expect(togglePeerPwBtn).toHaveAttribute("aria-pressed", "true");
+    expect(pwInput).toHaveAttribute("type", "text");
+
+    await user.click(screen.getByRole("button", { name: "Request Control" }));
+    expect(harness.sentCallPasswords).toEqual(["K7P4R9"]);
+
+    // Rejection reason displays localized explanation
+    act(() => {
+      harness.pushRemoteReject("invalid_password");
+    });
+    expect(
+      await screen.findByText("Rejected by peer: invalid access password."),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Return to Idle" }));
+    await user.click(screen.getByRole("button", { name: "My Devices" }));
+    expect(screen.getByLabelText("Access Password (optional)")).toHaveValue("");
+
+    // Configure permanent password and require_password policy in Settings
+    await user.click(screen.getByRole("button", { name: "Server & Settings" }));
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: "Require password for incoming connections (block promptless calls)",
+      }),
+    );
+    await user.type(
+      screen.getByLabelText("Set or Update Permanent Password"),
+      "LongTermPass#2026",
+    );
+    await user.click(screen.getByRole("button", { name: "Save Security Policy" }));
+    expect(await screen.findByText("Permanent Password: Set")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "My Devices" }));
+    expect(screen.getByText("Policy: Password Required")).toBeInTheDocument();
+  });
 });

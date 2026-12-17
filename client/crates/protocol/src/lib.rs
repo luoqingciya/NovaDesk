@@ -458,6 +458,7 @@ pub fn canonical_valid_samples() -> Vec<(&'static str, pb::Envelope)> {
                     requested_scope: pb::SessionScope::Control as i32,
                     expires_at_ms: 1_765_800_040_000,
                     caller_public_key: sample_pubkey,
+                    access_password_proof: Vec::new(),
                 })),
             },
         ),

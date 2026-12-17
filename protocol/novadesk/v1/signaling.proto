@@ -75,6 +75,7 @@ message CallRequest {
   SessionScope requested_scope = 4;
   int64 expires_at_ms = 5;
   bytes caller_public_key = 6;
+  bytes access_password_proof = 7;
 }
 
 message CallResponse {

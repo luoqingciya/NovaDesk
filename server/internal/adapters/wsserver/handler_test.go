@@ -385,3 +385,56 @@ func TestCandidateOfferForwardingAndGuards(t *testing.T) {
 		t.Fatalf("expected unauthorized on non-participant, got %+v", errNotice)
 	}
 }
+
+func TestCallRequestForwardsAccessPasswordProofVerbatim(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store := memory.NewStore()
+	svc := application.NewSignalService(store, store, 30*time.Second)
+	hub := NewHub(svc, "0.1.0-m1", nil)
+	hub.StartSweeper(ctx, 30*time.Millisecond)
+
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	ctrl := registerClient(t, wsURL, "ctrl-pw-01", "android", false, 10)
+	defer ctrl.Close()
+	host := registerClient(t, wsURL, "host-pw-01", "linux", true, 20)
+	defer host.Close()
+
+	proof := make([]byte, 32)
+	for i := range proof {
+		proof[i] = byte(i + 1)
+	}
+
+	sendEnv(t, ctrl, &protocolv1.Envelope{
+		ProtocolVersion: protocol.ProtocolVersionV1,
+		MessageId:       "call-pw-01",
+		TimestampMs:     time.Now().UnixMilli(),
+		Payload: &protocolv1.Envelope_CallRequest{
+			CallRequest: &protocolv1.CallRequest{
+				SessionId:           "sess-pw-01",
+				CallerDeviceId:      "ctrl-pw-01",
+				CalleeDeviceId:      "host-pw-01",
+				RequestedScope:      protocolv1.SessionScope_SESSION_SCOPE_CONTROL,
+				ExpiresAtMs:         time.Now().Add(30 * time.Second).UnixMilli(),
+				AccessPasswordProof: proof,
+			},
+		},
+	})
+
+	fwd := recvEnv(t, host).GetCallRequest()
+	if fwd == nil {
+		t.Fatalf("expected forwarded CallRequest on host")
+	}
+	if len(fwd.AccessPasswordProof) != len(proof) {
+		t.Fatalf("expected proof length %d, got %d", len(proof), len(fwd.AccessPasswordProof))
+	}
+	for i := range proof {
+		if fwd.AccessPasswordProof[i] != proof[i] {
+			t.Fatalf("proof byte %d mismatch: got %d want %d", i, fwd.AccessPasswordProof[i], proof[i])
+		}
+	}
+}

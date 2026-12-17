@@ -153,7 +153,12 @@ h3 {
   padding-inline: 0.95rem;
   display: flex;
   flex-direction: column;
-  gap: 1.1rem;
+  gap: 1.05rem;
+  position: sticky;
+  inset-block-start: 0;
+  max-block-size: 100dvb;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 
 .uu-brand {
@@ -226,6 +231,8 @@ h3 {
   background: var(--brand-tint);
   color: var(--brand);
   font-weight: 600;
+  border-color: color-mix(in srgb, var(--brand) 22%, transparent);
+  box-shadow: inset 3px 0 0 var(--brand);
 }
 
 .uu-local-card {
@@ -329,11 +336,16 @@ h3 {
 
 .uu-main {
   min-inline-size: 0;
-  padding-block: 1.35rem 2.25rem;
-  padding-inline: 1.65rem;
+  padding-block: 1.4rem 2.4rem;
+  padding-inline: clamp(1.25rem, 2.5vw, 2.25rem);
+}
+
+.uu-main-inner {
+  max-inline-size: 1120px;
+  margin-inline: auto;
   display: grid;
   align-content: start;
-  gap: 1.15rem;
+  gap: 1.2rem;
 }
 
 .uu-header {
@@ -342,15 +354,27 @@ h3 {
   justify-content: space-between;
   align-items: safe center;
   gap: 0.85rem;
-  padding-block-end: 0.95rem;
+  padding-block-end: 1rem;
   border-block-end: 1px solid var(--border);
+}
+
+.uu-header-title {
+  display: grid;
+  gap: 0.2rem;
+  min-inline-size: 0;
 }
 
 .uu-header h1 {
   margin: 0;
-  font-size: 1.35rem;
+  font-size: 1.375rem;
   font-weight: 700;
   letter-spacing: -0.02em;
+}
+
+.uu-header-subtitle {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
 }
 
 .uu-status-strip {
@@ -390,9 +414,72 @@ h3 {
 
 .uu-hero-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
-  gap: 1rem;
-  align-items: start;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 1.1rem;
+  align-items: stretch;
+}
+
+.uu-connect-card {
+  align-content: start;
+}
+
+.uu-connect-actions {
+  margin-block-start: 0.25rem;
+}
+
+.uu-otp-box {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.85rem 0.95rem;
+  display: grid;
+  gap: 0.6rem;
+}
+
+.uu-otp-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.uu-otp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.uu-otp-actions button,
+.uu-otp-code-row button {
+  padding-block: 0.3rem;
+  padding-inline: 0.6rem;
+  font-size: 0.78rem;
+}
+
+.uu-otp-code-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.uu-otp-code {
+  font-size: 1.35rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--text-primary);
+}
+
+.uu-link-btn {
+  padding-block: 0.24rem;
+  padding-inline: 0.55rem;
+  border-radius: 7px;
+  border: 1px dashed var(--brand);
+  background: transparent;
+  color: var(--brand);
+  font-size: var(--text-sm);
 }
 
 .uu-card-header-row {
@@ -493,7 +580,8 @@ h3 {
   line-height: 1.4;
 }
 
-input[type="text"] {
+input[type="text"],
+input[type="password"] {
   padding-block: 0.58rem;
   padding-inline: 0.8rem;
   border-radius: 9px;
@@ -507,9 +595,25 @@ input[type="text"] {
   transition: border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-input[type="text"]:focus-visible {
+input[type="text"]:focus-visible,
+input[type="password"]:focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: 1px;
+}
+
+.uu-password-row {
+  display: flex;
+  align-items: stretch;
+  gap: 0.5rem;
+}
+
+.uu-password-row input {
+  flex: 1 1 auto;
+}
+
+.uu-password-row button {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .uu-device-container {
@@ -729,6 +833,15 @@ input[type="text"]:focus-visible {
   color: #d7e3f7;
 }
 
+.uu-stage-notice {
+  padding-block: 0.55rem;
+  padding-inline: 0.9rem;
+  border-block-end: 1px solid #352b16;
+  background: #1d160b;
+  color: #f6cf7f;
+  font-size: var(--text-sm);
+}
+
 .uu-stage-canvas {
   min-block-size: 200px;
   padding: 1.35rem;
@@ -924,6 +1037,7 @@ dialog:modal {
 
 @media (pointer: coarse) {
   input[type="text"],
+  input[type="password"],
   button {
     min-block-size: 48px;
   }
@@ -1005,6 +1119,14 @@ dialog:modal {
     padding-block: 0.85rem calc(5.25rem + env(safe-area-inset-bottom, 0px));
     padding-inline: max(0.85rem, env(safe-area-inset-left, 0px))
       max(0.85rem, env(safe-area-inset-right, 0px));
+  }
+
+  .uu-main-inner {
+    gap: 0.85rem;
+  }
+
+  .uu-hero-grid {
+    grid-template-columns: 1fr;
     gap: 0.85rem;
   }
 
@@ -1039,7 +1161,16 @@ dialog:modal {
     gap: 0.55rem;
   }
 
-  .uu-stage-canvas {
+  .uu-stage-notice {
+  padding-block: 0.55rem;
+  padding-inline: 0.9rem;
+  border-block-end: 1px solid #352b16;
+  background: #1d160b;
+  color: #f6cf7f;
+  font-size: var(--text-sm);
+}
+
+.uu-stage-canvas {
     min-block-size: 150px;
     padding: 1rem;
   }

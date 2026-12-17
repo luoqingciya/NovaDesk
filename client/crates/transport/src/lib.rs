@@ -2,6 +2,7 @@ pub mod connector;
 pub mod direct;
 pub mod e2e_channel;
 pub mod identity;
+pub mod password_auth;
 pub mod relay_client;
 pub mod signaling;
 pub mod stun;
@@ -22,6 +23,10 @@ pub use e2e_channel::{
     SessionCipherState, SessionRxCipher, SessionTxCipher,
 };
 pub use identity::DeviceKeypair;
+pub use password_auth::{
+    compute_session_password_proof, derive_password_key, generate_one_time_password,
+    verify_session_password_proof,
+};
 pub use relay_client::RelayClient;
 pub use signaling::SignalingClient;
 pub use stun::{discover_reflexive_addr, discover_reflexive_from_any};
