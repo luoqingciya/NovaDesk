@@ -61,6 +61,12 @@ export interface Messages {
   navSession: string;
   navSettings: string;
   navLogs: string;
+  tabDevices: string;
+  tabSession: string;
+  tabSettings: string;
+  tabLogs: string;
+  mobileNavAria: string;
+  authorizingShareText: string;
   titleDevices: string;
   titleSession: string;
   titleSettings: string;
@@ -351,6 +357,12 @@ export const MESSAGES: Record<Locale, Messages> = {
     navSession: "远程桌面",
     navSettings: "服务器与设置",
     navLogs: "运行日志",
+    tabDevices: "设备",
+    tabSession: "远程",
+    tabSettings: "设置",
+    tabLogs: "日志",
+    mobileNavAria: "移动端分页导航",
+    authorizingShareText: "正在等待系统屏幕共享授权…",
     titleDevices: "我的设备与快速连接",
     titleSession: "远程桌面控制台",
     titleSettings: "服务器与设备设置",
@@ -489,6 +501,12 @@ export const MESSAGES: Record<Locale, Messages> = {
     navSession: "Remote Desktop",
     navSettings: "Server & Settings",
     navLogs: "Activity Log",
+    tabDevices: "Devices",
+    tabSession: "Remote",
+    tabSettings: "Settings",
+    tabLogs: "Logs",
+    mobileNavAria: "Mobile pagination navigation",
+    authorizingShareText: "Waiting for system screen sharing authorization...",
     titleDevices: "My Devices & Quick Connect",
     titleSession: "Remote Desktop Console",
     titleSettings: "Server & Device Settings",

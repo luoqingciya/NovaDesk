@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { MESSAGES, type Locale } from "../i18n";
 import type { SessionScope } from "../types/session";
 
@@ -8,8 +8,9 @@ interface IncomingCallModalProps {
   sessionId: string;
   callerId: string;
   requestedScope: SessionScope;
-  onAccept: (sessionId: string, scope: SessionScope) => void;
-  onReject: (sessionId: string) => void;
+  busy?: boolean;
+  onAccept: (sessionId: string, scope: SessionScope) => void | Promise<unknown>;
+  onReject: (sessionId: string) => void | Promise<unknown>;
 }
 
 export function IncomingCallModal({
@@ -18,12 +19,19 @@ export function IncomingCallModal({
   sessionId,
   callerId,
   requestedScope,
+  busy = false,
   onAccept,
   onReject,
 }: IncomingCallModalProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const isBusy = busy || submitting;
   const t = MESSAGES[locale];
   const body = t.incomingDialogBody(requestedScope);
+
+  useEffect(() => {
+    setSubmitting(false);
+  }, [open, sessionId]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -37,6 +45,16 @@ export function IncomingCallModal({
     }
   }, [open]);
 
+  const triggerAction = (action: () => void | Promise<unknown>) => {
+    if (isBusy) {
+      return;
+    }
+    setSubmitting(true);
+    Promise.resolve(action()).finally(() => {
+      setSubmitting(false);
+    });
+  };
+
   const handleClose = () => {
     const dialog = dialogRef.current;
     if (!dialog) {
@@ -44,8 +62,8 @@ export function IncomingCallModal({
     }
     const rv = dialog.returnValue;
     dialog.returnValue = "";
-    if (open && (rv === "" || rv === "reject")) {
-      onReject(sessionId);
+    if (open && !isBusy && (rv === "" || rv === "reject")) {
+      triggerAction(() => onReject(sessionId));
     }
   };
 
@@ -65,26 +83,33 @@ export function IncomingCallModal({
         <code>{sessionId}</code>
         {body.closing}
       </p>
+      {submitting && (
+        <p className="uu-device-sub" role="status">
+          {t.authorizingShareText}
+        </p>
+      )}
       <div className="actions">
         <button
           type="button"
           className="danger"
           autoFocus
-          onClick={() => onReject(sessionId)}
+          disabled={isBusy}
+          onClick={() => triggerAction(() => onReject(sessionId))}
         >
           {t.rejectBtn}
         </button>
         <button
           type="button"
-          onClick={() => onAccept(sessionId, "view_only")}
+          disabled={isBusy}
+          onClick={() => triggerAction(() => onAccept(sessionId, "view_only"))}
         >
           {t.acceptViewOnlyBtn}
         </button>
         <button
           type="button"
           className="primary"
-          disabled={requestedScope !== "control"}
-          onClick={() => onAccept(sessionId, "control")}
+          disabled={isBusy || requestedScope !== "control"}
+          onClick={() => triggerAction(() => onAccept(sessionId, "control"))}
         >
           {t.allowControlBtn}
         </button>

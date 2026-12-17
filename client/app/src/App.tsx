@@ -101,7 +101,10 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
     if (!snapshot) {
       return;
     }
-    if (snapshot.session.kind === "active" || snapshot.session.kind === "calling") {
+    if (snapshot.session.kind === "active") {
+      setError(null);
+      setActiveTab("session");
+    } else if (snapshot.session.kind === "calling") {
       setActiveTab("session");
     }
   }, [snapshot?.session.kind]);
@@ -213,9 +216,50 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
         : "uu-pill";
 
   const signalHostLabel = formatSignalHost(snapshot.signal_url);
+  const hasLiveSession =
+    session.kind === "active" || session.kind === "calling" || session.kind === "incoming";
 
   return (
     <div className="uu-shell">
+      <header className="uu-mobile-topbar">
+        <div className="uu-mobile-brand">
+          <div className="uu-brand-mark uu-mobile-mark" aria-hidden="true">
+            <img
+              src={appIcon}
+              alt=""
+              width={28}
+              height={28}
+              className="uu-brand-logo"
+            />
+          </div>
+          <div>
+            <div className="uu-mobile-title">NovaDesk</div>
+            <div className="uu-mobile-sub">
+              <span className={dotClass} aria-hidden="true" />
+              <span>{t.signalStatusBadge(snapshot.signal_state)}</span>
+            </div>
+          </div>
+        </div>
+        <div className="uu-lang-switch uu-mobile-lang" role="group" aria-label={t.langGroupAria}>
+          <button
+            type="button"
+            className={locale === "zh-CN" ? "primary" : undefined}
+            aria-pressed={locale === "zh-CN"}
+            onClick={() => handleLocaleChange("zh-CN")}
+          >
+            中
+          </button>
+          <button
+            type="button"
+            className={locale === "en-US" ? "primary" : undefined}
+            aria-pressed={locale === "en-US"}
+            onClick={() => handleLocaleChange("en-US")}
+          >
+            EN
+          </button>
+        </div>
+      </header>
+
       <aside className="uu-sidebar" aria-label={t.sidebarAria}>
         <div className="uu-brand">
           <div className="uu-brand-mark" aria-hidden="true">
@@ -1019,14 +1063,66 @@ export function App({ bridge: providedBridge, initialLocale }: AppProps) {
         )}
       </main>
 
+      <nav className="uu-bottom-nav" aria-label={t.mobileNavAria}>
+        <button
+          type="button"
+          className="uu-bottom-tab"
+          aria-current={activeTab === "devices" ? "page" : undefined}
+          onClick={() => setActiveTab("devices")}
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2" y="4" width="20" height="13" rx="2" stroke="currentColor" strokeWidth="2" />
+            <path d="M8 21h8" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+          </svg>
+          <span>{t.tabDevices}</span>
+        </button>
+        <button
+          type="button"
+          className="uu-bottom-tab"
+          aria-current={activeTab === "session" ? "page" : undefined}
+          onClick={() => setActiveTab("session")}
+        >
+          <span className="uu-bottom-icon-wrap" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path d="M5 12h14M13 6l6 6-6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            {hasLiveSession && <span className="uu-tab-badge" />}
+          </span>
+          <span>{t.tabSession}</span>
+        </button>
+        <button
+          type="button"
+          className="uu-bottom-tab"
+          aria-current={activeTab === "settings" ? "page" : undefined}
+          onClick={() => setActiveTab("settings")}
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="2" />
+            <path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1l2.1-2.1M17 7l2.1-2.1" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+          </svg>
+          <span>{t.tabSettings}</span>
+        </button>
+        <button
+          type="button"
+          className="uu-bottom-tab"
+          aria-current={activeTab === "logs" ? "page" : undefined}
+          onClick={() => setActiveTab("logs")}
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+          </svg>
+          <span>{t.tabLogs}</span>
+        </button>
+      </nav>
+
       <IncomingCallModal
         open={isIncoming}
         locale={locale}
         sessionId={isIncoming ? session.session_id : ""}
         callerId={isIncoming ? session.peer_id : ""}
         requestedScope={isIncoming ? session.requested_scope : "view_only"}
-        onAccept={(sid, scope) => void runAction(() => bridge.acceptCall(sid, scope))}
-        onReject={(sid) => void runAction(() => bridge.rejectCall(sid))}
+        onAccept={(sid, scope) => runAction(() => bridge.acceptCall(sid, scope))}
+        onReject={(sid) => runAction(() => bridge.rejectCall(sid))}
       />
     </div>
   );

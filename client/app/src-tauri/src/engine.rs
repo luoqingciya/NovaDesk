@@ -263,6 +263,7 @@ pub struct AppState {
     app_handle: Mutex<Option<AppHandle>>,
     cmd_tx: Mutex<Option<mpsc::UnboundedSender<EngineCommand>>>,
     video_channel: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
+    last_video_payload: Arc<Mutex<Option<Vec<u8>>>>,
     active_ctrl_tx: Mutex<Option<mpsc::UnboundedSender<OutgoingControl>>>,
     ctrl_input_seq: AtomicU64,
     quality_atomic: Arc<AtomicU8>,
@@ -305,6 +306,7 @@ impl AppState {
             app_handle: Mutex::new(None),
             cmd_tx: Mutex::new(None),
             video_channel: Arc::new(Mutex::new(None)),
+            last_video_payload: Arc::new(Mutex::new(None)),
             active_ctrl_tx: Mutex::new(None),
             ctrl_input_seq: AtomicU64::new(1),
             quality_atomic: Arc::new(AtomicU8::new(quality_u8)),
@@ -387,11 +389,15 @@ impl AppState {
         &self,
         channel: Channel<InvokeResponseBody>,
     ) -> Result<(), String> {
+        let cached_frame = self.last_video_payload.lock().ok().and_then(|g| g.clone());
         let mut guard = self
             .video_channel
             .lock()
             .map_err(|_| "video channel lock poisoned")?;
         *guard = Some(channel);
+        if let (Some(ch), Some(payload)) = (guard.as_ref(), cached_frame) {
+            let _ = ch.send(InvokeResponseBody::Raw(payload));
+        }
         Ok(())
     }
 
@@ -540,6 +546,9 @@ impl AppState {
             guard.connection = ConnectionStatus::disconnected();
             guard.snapshot(&self.logs)
         };
+        if let Ok(mut guard) = self.last_video_payload.lock() {
+            *guard = None;
+        }
         self.res_w_atomic.store(0, Ordering::Relaxed);
         self.res_h_atomic.store(0, Ordering::Relaxed);
         self.fps_atomic.store(0, Ordering::Relaxed);
@@ -807,8 +816,19 @@ impl AppState {
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    self.logs.push(format!("Signaling connect error: {msg}"));
-                    self.set_signal_error(msg);
+                    let lower = msg.to_ascii_lowercase();
+                    let hint = if signal_url.starts_with("ws://")
+                        && (lower.contains("400")
+                            || lower.contains("bad request")
+                            || lower.contains("https"))
+                    {
+                        " (Hint: server requires TLS, switch signaling URL to wss://...)"
+                    } else {
+                        ""
+                    };
+                    self.logs
+                        .push(format!("Signaling connect error: {msg}{hint}"));
+                    self.set_signal_error(format!("{msg}{hint}"));
                 }
             }
 
@@ -1521,6 +1541,7 @@ impl AppState {
         let capture_task = tokio::spawn(async move {
             let mut frames_in_sec = 0u32;
             let mut sec_started = Instant::now();
+            let mut last_err_logged: Option<Instant> = None;
             loop {
                 let q = decode_quality(quality_cap.load(Ordering::Relaxed));
                 let (max_w, jpeg_q, target_fps) = q.params();
@@ -1541,7 +1562,16 @@ impl AppState {
                         frames_in_sec += 1;
                     }
                     Ok(None) => {}
-                    Err(_) => {}
+                    Err(err) => {
+                        let should_log = last_err_logged
+                            .map(|t| t.elapsed() >= Duration::from_secs(3))
+                            .unwrap_or(true);
+                        if should_log {
+                            last_err_logged = Some(Instant::now());
+                            engine_cap.logs.push(format!("Screen capture error: {err}"));
+                            engine_cap.emit_snapshot();
+                        }
+                    }
                 }
                 drop(rt_opt);
 
@@ -1710,6 +1740,7 @@ impl AppState {
         });
 
         let video_ch_arc = Arc::clone(&self.video_channel);
+        let last_video_arc = Arc::clone(&self.last_video_payload);
         let fps_atomic = Arc::clone(&self.fps_atomic);
         let res_w_atomic = Arc::clone(&self.res_w_atomic);
         let res_h_atomic = Arc::clone(&self.res_h_atomic);
@@ -1732,6 +1763,9 @@ impl AppState {
                             payload.extend_from_slice(&frame.pts_ms.to_le_bytes());
                             payload.extend_from_slice(frame.jpeg_data);
 
+                            if let Ok(mut last_guard) = last_video_arc.lock() {
+                                *last_guard = Some(payload.clone());
+                            }
                             if let Ok(ch_guard) = video_ch_arc.lock() {
                                 if let Some(ch) = ch_guard.as_ref() {
                                     let _ = ch.send(InvokeResponseBody::Raw(payload));
@@ -1836,6 +1870,9 @@ impl AppState {
         }
         for handle in handles.tasks {
             handle.abort();
+        }
+        if let Ok(mut guard) = self.last_video_payload.lock() {
+            *guard = None;
         }
         self.res_w_atomic.store(0, Ordering::Relaxed);
         self.res_h_atomic.store(0, Ordering::Relaxed);
@@ -2143,5 +2180,18 @@ mod tests {
             derive_stun_servers("ws://[2001:db8::1]:18081/ws/v1")[0],
             "[2001:db8::1]:3478"
         );
+    }
+
+    #[test]
+    fn last_video_payload_initializes_empty_and_updates() {
+        let state = AppState::new();
+        assert!(state.last_video_payload.lock().unwrap().is_none());
+        *state.last_video_payload.lock().unwrap() = Some(vec![1, 2, 3, 4]);
+        assert_eq!(
+            state.last_video_payload.lock().unwrap().as_deref(),
+            Some(&[1, 2, 3, 4][..])
+        );
+        *state.last_video_payload.lock().unwrap() = None;
+        assert!(state.last_video_payload.lock().unwrap().is_none());
     }
 }

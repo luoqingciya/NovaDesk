@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream};
 
@@ -46,9 +46,50 @@ pub struct WaylandLiveSession {
     src_height: u32,
     scope: SessionScope,
     latest_frame: Arc<(Mutex<Option<CapturedJpegFrame>>, Condvar)>,
+    last_emitted: Mutex<Option<(CapturedJpegFrame, Instant)>>,
     running: Arc<AtomicBool>,
     gst_child: Mutex<Option<Child>>,
+    stderr_buf: Arc<Mutex<String>>,
     _pw_fd: StdOwnedFd,
+}
+
+/// Builds deterministic `gst-launch-1.0` CLI arguments for PipeWire screen capture.
+///
+/// Forces system-memory `video/x-raw` negotiation out of `pipewiresrc` (preventing
+/// DMABuf caps mismatch on Mutter/GNOME), enables 1s static-frame keepalives, and
+/// normalizes output to `I420` + `1/1` pixel aspect ratio for `jpegenc`.
+pub fn build_gst_pipeline_args(
+    raw_pw_fd: i32,
+    node_id: u32,
+    enc_width: u32,
+    enc_height: u32,
+    quality: u8,
+) -> Vec<String> {
+    let w = (enc_width.max(2)) & !1;
+    let h = (enc_height.max(2)) & !1;
+    let q_clamped = quality.clamp(30, 95);
+    vec![
+        "-q".to_string(),
+        "pipewiresrc".to_string(),
+        format!("fd={raw_pw_fd}"),
+        format!("path={node_id}"),
+        "do-timestamp=true".to_string(),
+        "keepalive-time=1000".to_string(),
+        "!".to_string(),
+        "video/x-raw".to_string(),
+        "!".to_string(),
+        "videoconvert".to_string(),
+        "!".to_string(),
+        "videoscale".to_string(),
+        "!".to_string(),
+        format!("video/x-raw,format=I420,width={w},height={h},pixel-aspect-ratio=1/1"),
+        "!".to_string(),
+        "jpegenc".to_string(),
+        format!("quality={q_clamped}"),
+        "!".to_string(),
+        "fdsink".to_string(),
+        "fd=1".to_string(),
+    ]
 }
 
 impl WaylandLiveSession {
@@ -193,33 +234,14 @@ impl WaylandLiveSession {
         let (enc_width, enc_height) = if max_width > 0 && src_width > max_width {
             let scaled_h = ((u64::from(src_height) * u64::from(max_width)) / u64::from(src_width))
                 .max(2) as u32;
-            (max_width & !1, scaled_h & !1)
+            ((max_width.max(2)) & !1, (scaled_h.max(2)) & !1)
         } else {
-            (src_width, src_height)
+            ((src_width.max(2)) & !1, (src_height.max(2)) & !1)
         };
 
-        let gst_caps = format!("video/x-raw,width={enc_width},height={enc_height}");
-        let q_clamped = quality.clamp(30, 95);
-
+        let gst_args = build_gst_pipeline_args(raw_pw_fd, node_id, enc_width, enc_height, quality);
         let mut cmd = Command::new("gst-launch-1.0");
-        cmd.arg("-q")
-            .arg("pipewiresrc")
-            .arg(format!("fd={raw_pw_fd}"))
-            .arg(format!("path={node_id}"))
-            .arg("do-timestamp=true")
-            .arg("always-copy=true")
-            .arg("!")
-            .arg("videoconvert")
-            .arg("!")
-            .arg("videoscale")
-            .arg("!")
-            .arg(gst_caps)
-            .arg("!")
-            .arg("jpegenc")
-            .arg(format!("quality={q_clamped}"))
-            .arg("!")
-            .arg("fdsink")
-            .arg("fd=1")
+        cmd.args(&gst_args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -248,10 +270,16 @@ impl WaylandLiveSession {
             .stdout
             .take()
             .ok_or_else(|| "missing gst-launch stdout".to_string())?;
+        let stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| "missing gst-launch stderr".to_string())?;
 
         let latest_frame = Arc::new((Mutex::new(None), Condvar::new()));
         let running = Arc::new(AtomicBool::new(true));
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
 
+        spawn_stderr_reader(stderr_pipe, Arc::clone(&stderr_buf));
         spawn_jpeg_reader(
             stdout,
             src_width,
@@ -262,6 +290,37 @@ impl WaylandLiveSession {
             Arc::clone(&running),
         );
 
+        // Wait briefly to detect immediate GStreamer / PipeWire negotiation failures.
+        let startup_deadline = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < startup_deadline {
+            let has_frame = latest_frame.0.lock().map(|g| g.is_some()).unwrap_or(false);
+            if has_frame {
+                break;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    running.store(false, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(30));
+                    let err_detail = stderr_buf
+                        .lock()
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default();
+                    let suffix = if err_detail.is_empty() {
+                        "no stderr output".to_string()
+                    } else {
+                        err_detail
+                    };
+                    return Err(format!(
+                        "GStreamer PipeWire capture exited early ({status}): {suffix}"
+                    ));
+                }
+                Ok(None) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(_) => break,
+            }
+        }
+
         Ok(Self {
             conn,
             session_path,
@@ -270,8 +329,10 @@ impl WaylandLiveSession {
             src_height,
             scope,
             latest_frame,
+            last_emitted: Mutex::new(None),
             running,
             gst_child: Mutex::new(Some(child)),
+            stderr_buf,
             _pw_fd: pw_fd,
         })
     }
@@ -290,7 +351,7 @@ impl WaylandLiveSession {
         }
     }
 
-    pub fn next_encoded_packet(&self, timeout: Duration) -> Result<Vec<u8>, String> {
+    pub fn next_encoded_packet(&self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
         let (lock, cvar) = &*self.latest_frame;
         let mut guard = lock.lock().map_err(|_| "wayland frame lock poisoned")?;
         if guard.is_none() && self.running.load(Ordering::SeqCst) {
@@ -299,18 +360,67 @@ impl WaylandLiveSession {
                 .map_err(|_| "wayland frame wait poisoned")?;
             guard = g;
         }
-        let frame = guard
-            .take()
-            .ok_or_else(|| "no PipeWire frame received yet".to_string())?;
-        JpegVideoPacket::wrap_jpeg(
-            frame.src_width,
-            frame.src_height,
-            frame.enc_width,
-            frame.enc_height,
-            frame.pts_ms,
-            &frame.jpeg_bytes,
-        )
-        .map_err(|e| e.to_string())
+        if let Some(frame) = guard.take() {
+            drop(guard);
+            let pkt = JpegVideoPacket::wrap_jpeg(
+                frame.src_width,
+                frame.src_height,
+                frame.enc_width,
+                frame.enc_height,
+                frame.pts_ms,
+                &frame.jpeg_bytes,
+            )
+            .map_err(|e| e.to_string())?;
+            if let Ok(mut last) = self.last_emitted.lock() {
+                *last = Some((frame, Instant::now()));
+            }
+            return Ok(Some(pkt));
+        }
+        drop(guard);
+
+        if !self.running.load(Ordering::SeqCst) {
+            let status_part = self
+                .gst_child
+                .lock()
+                .ok()
+                .and_then(|mut c| c.as_mut().and_then(|child| child.try_wait().ok().flatten()))
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            let stderr_part = self
+                .stderr_buf
+                .lock()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let detail = if stderr_part.is_empty() {
+                "pipeline stopped".to_string()
+            } else {
+                stderr_part
+            };
+            return Err(format!("Wayland capture stopped{status_part}: {detail}"));
+        }
+
+        if let Ok(mut last_guard) = self.last_emitted.lock() {
+            if let Some((ref frame, ref mut emitted_at)) = *last_guard {
+                if emitted_at.elapsed() >= Duration::from_secs(1) {
+                    let pts_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    let pkt = JpegVideoPacket::wrap_jpeg(
+                        frame.src_width,
+                        frame.src_height,
+                        frame.enc_width,
+                        frame.enc_height,
+                        pts_ms,
+                        &frame.jpeg_bytes,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    *emitted_at = Instant::now();
+                    return Ok(Some(pkt));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub async fn inject_input(&self, event: &RemoteInputEvent) -> Result<(), String> {
@@ -435,6 +545,30 @@ impl Drop for WaylandLiveSession {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn spawn_stderr_reader<R: Read + Send + 'static>(mut stderr: R, stderr_buf: Arc<Mutex<String>>) {
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 1024];
+        while let Ok(n) = stderr.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&chunk[..n]);
+            if let Ok(mut guard) = stderr_buf.lock() {
+                guard.push_str(&text);
+                if guard.len() > 4096 {
+                    let excess = guard.len() - 4096;
+                    let drain_to = guard
+                        .char_indices()
+                        .find(|(idx, _)| *idx >= excess)
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(guard.len());
+                    guard.drain(..drain_to);
+                }
+            }
+        }
+    });
 }
 
 fn spawn_jpeg_reader<R: Read + Send + 'static>(
@@ -582,4 +716,22 @@ fn unique_token(prefix: &str) -> String {
         .unwrap_or_default()
         .as_nanos();
     format!("{prefix}_{:x}", nanos & 0xFFFF_FFFF_FFFF)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_gst_pipeline_args;
+
+    #[test]
+    fn gst_pipeline_forces_system_memory_i420_and_keepalive() {
+        let args = build_gst_pipeline_args(17, 42, 1281, 721, 80);
+        let joined = args.join(" ");
+        assert!(joined.contains("pipewiresrc fd=17 path=42 do-timestamp=true keepalive-time=1000"));
+        assert!(joined.contains("! video/x-raw ! videoconvert ! videoscale !"));
+        assert!(
+            joined.contains("video/x-raw,format=I420,width=1280,height=720,pixel-aspect-ratio=1/1")
+        );
+        assert!(joined.contains("jpegenc quality=80 ! fdsink fd=1"));
+        assert!(!joined.contains("always-copy"));
+    }
 }

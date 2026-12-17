@@ -1,8 +1,8 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import App from "./App";
-import { createTestBridge } from "./api/clientBridge";
+import { createTestBridge, decodeVideoFrameBuffer } from "./api/clientBridge";
 
 describe("NovaDesk UI", () => {
   it("supports outbound call, live controller canvas, quality/scale controls, revoke, and end session", async () => {
@@ -186,5 +186,70 @@ describe("NovaDesk UI", () => {
     await user.click(screen.getByRole("button", { name: "隐藏到托盘" }));
     await user.click(screen.getByRole("button", { name: "运行日志" }));
     expect(await screen.findByText(/Window hidden to system tray/)).toBeInTheDocument();
+  });
+
+  it("decodes video frame buffers from ArrayBuffer, Uint8Array, and number[]", () => {
+    const buf = new ArrayBuffer(20);
+    const view = new DataView(buf);
+    view.setUint32(0, 1920, true);
+    view.setUint32(4, 1080, true);
+    view.setUint32(8, 12345, true);
+    view.setUint32(12, 0, true);
+    const bytes = new Uint8Array(buf);
+    bytes.set([0xff, 0xd8, 0xff, 0xd9], 16);
+
+    for (const input of [buf, new Uint8Array(bytes), Array.from(bytes)]) {
+      const decoded = decodeVideoFrameBuffer(input);
+      expect(decoded).not.toBeNull();
+      expect(decoded?.srcWidth).toBe(1920);
+      expect(decoded?.srcHeight).toBe(1080);
+      expect(decoded?.ptsMs).toBe(12345);
+      expect(Array.from(decoded?.jpegBytes ?? [])).toEqual([0xff, 0xd8, 0xff, 0xd9]);
+    }
+    expect(decodeVideoFrameBuffer(new Uint8Array(10))).toBeNull();
+  });
+
+  it("locks incoming call buttons while accept promise is pending and supports mobile pagination tabs", async () => {
+    const user = userEvent.setup();
+    const harness = createTestBridge(false);
+    let resolveAccept!: (snap: Awaited<ReturnType<typeof harness.bridge.getSnapshot>>) => void;
+    const acceptSpy = vi.fn(
+      () =>
+        new Promise<Awaited<ReturnType<typeof harness.bridge.getSnapshot>>>((resolve) => {
+          resolveAccept = resolve;
+        }),
+    );
+    harness.bridge.acceptCall = acceptSpy;
+
+    render(<App bridge={harness.bridge} initialLocale="en-US" />);
+    await screen.findByText(/Device ID: 719283645/);
+
+    const mobileNav = screen.getByRole("navigation", { name: "Mobile pagination navigation" });
+    await user.click(within(mobileNav).getByRole("button", { name: "Settings" }));
+    expect(
+      await screen.findByRole("heading", { name: "Server & Device Settings", level: 1 }),
+    ).toBeInTheDocument();
+
+    await user.click(within(mobileNav).getByRole("button", { name: "Logs" }));
+    expect(
+      await screen.findByRole("heading", { name: "Runtime & Security Audit Log", level: 1 }),
+    ).toBeInTheDocument();
+
+    act(() => {
+      harness.pushIncomingCall("482910374", "control");
+    });
+
+    const allowBtn = await screen.findByRole("button", { name: "Allow Control" });
+    await user.click(allowBtn);
+    await user.click(allowBtn);
+    expect(acceptSpy).toHaveBeenCalledTimes(1);
+    expect(allowBtn).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeDisabled();
+    expect(screen.getByText(/Waiting for system screen sharing authorization/)).toBeInTheDocument();
+
+    const snap = await harness.bridge.getSnapshot();
+    await act(async () => {
+      resolveAccept(snap);
+    });
   });
 });
