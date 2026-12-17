@@ -12,8 +12,9 @@ use novadesk_media::codec::JpegVideoPacket;
 use novadesk_platform_android::{AppLifecycleState, Orientation, SoftKeyboardTranslator};
 use novadesk_protocol::pb;
 use novadesk_transport::{
-    ConnectPolicy, ControlPacket, E2EPacket, InputPacket, PeerEndpoint, SessionConnector,
-    SignalingClient, TransportError,
+    compute_session_password_proof, derive_password_key, generate_one_time_password,
+    verify_session_password_proof, ConnectPolicy, ControlPacket, E2EPacket, InputPacket,
+    PeerEndpoint, SessionConnector, SignalingClient, TransportError,
 };
 use rand_core::{OsRng, RngCore};
 use serde::Serialize;
@@ -65,6 +66,14 @@ pub struct VideoStats {
     pub fps: u32,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct HostAuthState {
+    pub one_time_password: String,
+    pub one_time_password_enabled: bool,
+    pub has_permanent_password: bool,
+    pub require_password: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ClientSnapshot {
     pub local_device_id: String,
@@ -83,6 +92,8 @@ pub struct ClientSnapshot {
     pub activity_log: Vec<String>,
     pub close_to_tray: bool,
     pub locale: String,
+    pub host_auth: HostAuthState,
+    pub last_reject_reason: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -118,12 +129,15 @@ struct MutableState {
     mobile: MobileControlState,
     keyboard_translator: SoftKeyboardTranslator,
     session: SessionState,
+    one_time_password: String,
+    last_reject_reason: Option<String>,
 }
 
 impl MutableState {
     fn snapshot(&self, logs: &LogSink) -> ClientSnapshot {
         let keypair = self.config.keypair();
         let online = matches!(self.signal_state, SignalConnectionState::Connected);
+        let otp_active = self.capabilities.can_host && self.config.one_time_password_enabled;
         ClientSnapshot {
             local_device_id: self.config.device_id.clone(),
             device_fingerprint: keypair.fingerprint(),
@@ -141,6 +155,18 @@ impl MutableState {
             activity_log: logs.list(),
             close_to_tray: self.config.close_to_tray,
             locale: self.config.locale.clone(),
+            host_auth: HostAuthState {
+                one_time_password: if otp_active {
+                    self.one_time_password.clone()
+                } else {
+                    String::new()
+                },
+                one_time_password_enabled: self.capabilities.can_host
+                    && self.config.one_time_password_enabled,
+                has_permanent_password: self.config.permanent_password_key().is_some(),
+                require_password: self.config.require_password,
+            },
+            last_reject_reason: self.last_reject_reason.clone(),
         }
     }
 }
@@ -150,6 +176,7 @@ enum EngineCommand {
     StartCall {
         peer_id: String,
         scope: SessionScope,
+        access_password: Option<String>,
         reply: oneshot::Sender<Result<ClientSnapshot, String>>,
     },
     AcceptCall {
@@ -281,6 +308,12 @@ impl AppState {
             }
             None => (PersistedConfig::default(), None, None),
         };
+        let capabilities = DeviceCapabilities::for_current_target();
+        let one_time_password = if capabilities.can_host && config.one_time_password_enabled {
+            generate_one_time_password()
+        } else {
+            String::new()
+        };
         let fp = config.keypair().fingerprint();
         let quality_u8 = encode_quality(config.video_quality);
         let logs = LogSink::default();
@@ -291,7 +324,7 @@ impl AppState {
                 config,
                 config_path,
                 restore_store_path,
-                capabilities: DeviceCapabilities::for_current_target(),
+                capabilities,
                 signal_state: SignalConnectionState::Disconnected,
                 scale_mode: ScaleMode::Fit,
                 video_stats: VideoStats::default(),
@@ -299,6 +332,8 @@ impl AppState {
                 mobile: MobileControlState::default(),
                 keyboard_translator: SoftKeyboardTranslator::default(),
                 session: SessionState::Idle,
+                one_time_password,
+                last_reject_reason: None,
             }),
             logs,
             quitting: AtomicBool::new(false),
@@ -533,6 +568,65 @@ impl AppState {
         Ok(snap)
     }
 
+    pub fn refresh_one_time_password_sync(&self) -> Result<ClientSnapshot, String> {
+        let snap = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            if !guard.capabilities.can_host {
+                return Err("One-time password is only available on host platforms".to_string());
+            }
+            guard.config.one_time_password_enabled = true;
+            guard.one_time_password = generate_one_time_password();
+            guard.config.save_to(guard.config_path.as_deref())?;
+            guard.snapshot(&self.logs)
+        };
+        self.logs
+            .push("Refreshed one-time access password".to_string());
+        self.emit_snapshot();
+        Ok(snap)
+    }
+
+    pub fn update_host_auth_config_sync(
+        &self,
+        one_time_password_enabled: bool,
+        require_password: bool,
+        permanent_password: Option<&str>,
+        clear_permanent_password: bool,
+    ) -> Result<ClientSnapshot, String> {
+        let trimmed_pw = permanent_password.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(pw) = trimmed_pw {
+            let len = pw.chars().count();
+            if !(6..=64).contains(&len) {
+                return Err("Permanent password must be 6-64 characters long".to_string());
+            }
+        }
+        let derived_hex = trimmed_pw.map(|pw| encode_hex(&derive_password_key(pw)));
+
+        let snap = {
+            let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
+            if !guard.capabilities.can_host {
+                return Err("Host access passwords are only supported on desktop hosts".to_string());
+            }
+            guard.config.one_time_password_enabled = one_time_password_enabled;
+            guard.config.require_password = require_password;
+            if let Some(hex) = derived_hex {
+                guard.config.permanent_password_key_hex = Some(hex);
+            } else if clear_permanent_password {
+                guard.config.permanent_password_key_hex = None;
+            }
+            if one_time_password_enabled && guard.one_time_password.is_empty() {
+                guard.one_time_password = generate_one_time_password();
+            } else if !one_time_password_enabled {
+                guard.one_time_password.clear();
+            }
+            guard.config.save_to(guard.config_path.as_deref())?;
+            guard.snapshot(&self.logs)
+        };
+        self.logs
+            .push("Updated host access password policy".to_string());
+        self.emit_snapshot();
+        Ok(snap)
+    }
+
     pub fn reset_session_sync(&self) -> Result<ClientSnapshot, String> {
         let snap = {
             let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
@@ -544,6 +638,7 @@ impl AppState {
             }
             guard.session = SessionState::Idle;
             guard.connection = ConnectionStatus::disconnected();
+            guard.last_reject_reason = None;
             guard.snapshot(&self.logs)
         };
         if let Ok(mut guard) = self.last_video_payload.lock() {
@@ -706,11 +801,13 @@ impl AppState {
         &self,
         peer_id: String,
         scope: SessionScope,
+        access_password: Option<String>,
     ) -> Result<ClientSnapshot, String> {
         let (reply, rx) = oneshot::channel();
         self.send_actor_cmd(EngineCommand::StartCall {
             peer_id,
             scope,
+            access_password,
             reply,
         })?;
         rx.await.map_err(|_| "engine dropped reply".to_string())?
@@ -904,6 +1001,7 @@ impl AppState {
         let mut pending_host: Option<PendingHostGrant> = None;
         let mut pending_ctrl: Option<PendingControllerGrant> = None;
         let mut active: Option<ActiveSessionHandles> = None;
+        let mut password_failures: Vec<Instant> = Vec::new();
 
         loop {
             tokio::select! {
@@ -925,11 +1023,33 @@ impl AppState {
                         match payload {
                             pb::envelope::Payload::HeartbeatResponse(_) => {}
                             pb::envelope::Payload::CallRequest(req) => {
-                                let can_accept = {
+                                let (can_accept, local_id, otp_code, otp_enabled, perm_key, require_pw, quality_val, restore_path) = {
                                     let guard = self.inner.lock().ok();
-                                    guard.as_ref().is_some_and(|g| {
+                                    let can = guard.as_ref().is_some_and(|g| {
                                         g.capabilities.can_host && matches!(g.session, SessionState::Idle | SessionState::Ended { .. })
-                                    })
+                                    });
+                                    let local_id = guard
+                                        .as_ref()
+                                        .map(|g| g.config.device_id.clone())
+                                        .unwrap_or_default();
+                                    let otp_code = guard
+                                        .as_ref()
+                                        .map(|g| g.one_time_password.clone())
+                                        .unwrap_or_default();
+                                    let otp_enabled = guard
+                                        .as_ref()
+                                        .is_some_and(|g| g.config.one_time_password_enabled);
+                                    let perm_key = guard
+                                        .as_ref()
+                                        .and_then(|g| g.config.permanent_password_key());
+                                    let require_pw = guard
+                                        .as_ref()
+                                        .is_some_and(|g| g.config.require_password);
+                                    let restore_path = guard
+                                        .as_ref()
+                                        .and_then(|g| g.restore_store_path.clone());
+                                    let quality_val = decode_quality(self.quality_atomic.load(Ordering::Relaxed));
+                                    (can, local_id, otp_code, otp_enabled, perm_key, require_pw, quality_val, restore_path)
                                 };
                                 if !can_accept {
                                     let _ = sig.send_call_response(
@@ -946,6 +1066,147 @@ impl AppState {
                                     Ok(id) => id,
                                     Err(_) => continue,
                                 };
+
+                                if !req.access_password_proof.is_empty() {
+                                    password_failures.retain(|t| t.elapsed() < Duration::from_secs(60));
+                                    if password_failures.len() >= 5 {
+                                        let _ = sig.send_call_response(
+                                            &req.session_id,
+                                            CallDecision::Reject,
+                                            None,
+                                            "too_many_password_attempts",
+                                        ).await;
+                                        self.logs.push(format!(
+                                            "Rejected {}: too many failed password attempts",
+                                            req.caller_device_id
+                                        ));
+                                        self.emit_snapshot();
+                                        continue;
+                                    }
+
+                                    let matched_otp = otp_enabled && !otp_code.is_empty() && (
+                                        verify_session_password_proof(
+                                            &req.access_password_proof,
+                                            &derive_password_key(&otp_code),
+                                            &req.session_id,
+                                            &local_id,
+                                        ) || verify_session_password_proof(
+                                            &req.access_password_proof,
+                                            &derive_password_key(&otp_code.to_ascii_lowercase()),
+                                            &req.session_id,
+                                            &local_id,
+                                        )
+                                    );
+                                    let matched_perm = !matched_otp && perm_key.is_some_and(|pk| {
+                                        verify_session_password_proof(
+                                            &req.access_password_proof,
+                                            &pk,
+                                            &req.session_id,
+                                            &local_id,
+                                        )
+                                    });
+
+                                    if !matched_otp && !matched_perm {
+                                        password_failures.push(Instant::now());
+                                        let _ = sig.send_call_response(
+                                            &req.session_id,
+                                            CallDecision::Reject,
+                                            None,
+                                            "invalid_password",
+                                        ).await;
+                                        self.logs.push(format!(
+                                            "Rejected {}: invalid access password",
+                                            req.caller_device_id
+                                        ));
+                                        self.emit_snapshot();
+                                        continue;
+                                    }
+
+                                    password_failures.clear();
+                                    if matched_otp {
+                                        if let Ok(mut guard) = self.inner.lock() {
+                                            guard.one_time_password = generate_one_time_password();
+                                        }
+                                    }
+
+                                    let (max_w, jpeg_q, _) = quality_val.params();
+                                    let runtime = match LiveHostRuntime::start(scope, max_w, jpeg_q, restore_path).await {
+                                        Ok(rt) => rt,
+                                        Err(err) => {
+                                            let _ = sig.send_call_response(
+                                                &req.session_id,
+                                                CallDecision::Reject,
+                                                None,
+                                                &err,
+                                            ).await;
+                                            if let Ok(mut guard) = self.inner.lock() {
+                                                guard.session = SessionState::Ended {
+                                                    session_id: req.session_id,
+                                                    peer_id: caller_id,
+                                                    reason: EndReason::Revoked,
+                                                };
+                                            }
+                                            self.logs.push(format!("Host capture failed to start: {err}"));
+                                            self.emit_snapshot();
+                                            continue;
+                                        }
+                                    };
+
+                                    let decision = match scope {
+                                        SessionScope::ViewOnly => CallDecision::AcceptViewOnly,
+                                        SessionScope::Control => CallDecision::AcceptControl,
+                                    };
+                                    if sig.send_call_response(
+                                        &req.session_id,
+                                        decision,
+                                        Some(scope),
+                                        "password_authenticated",
+                                    ).await.is_ok() {
+                                        pending_host = Some(PendingHostGrant {
+                                            session_id: req.session_id.clone(),
+                                            peer_id: caller_id.clone(),
+                                            peer_pubkey: req.caller_public_key.clone(),
+                                            granted_scope: scope,
+                                            runtime,
+                                        });
+                                        if let Ok(mut guard) = self.inner.lock() {
+                                            guard.connection = ConnectionStatus::negotiating_direct();
+                                            guard.last_reject_reason = None;
+                                        }
+                                        let kind_label = if matched_otp {
+                                            "one-time password (OTP rotated)"
+                                        } else {
+                                            "permanent password"
+                                        };
+                                        self.logs.push(format!(
+                                            "Auto-accepted {} via {kind_label} ({scope:?})",
+                                            req.caller_device_id
+                                        ));
+                                        #[cfg(desktop)]
+                                        self.reveal_main_window();
+                                        self.emit_snapshot();
+                                    } else {
+                                        let mut rt = runtime;
+                                        rt.stop();
+                                    }
+                                    continue;
+                                }
+
+                                if require_pw {
+                                    let _ = sig.send_call_response(
+                                        &req.session_id,
+                                        CallDecision::Reject,
+                                        None,
+                                        "password_required",
+                                    ).await;
+                                    self.logs.push(format!(
+                                        "Rejected {}: access password required",
+                                        req.caller_device_id
+                                    ));
+                                    self.emit_snapshot();
+                                    continue;
+                                }
+
                                 pending_incoming = Some(PendingIncoming {
                                     session_id: req.session_id.clone(),
                                     caller_id: caller_id.clone(),
@@ -975,6 +1236,7 @@ impl AppState {
                                     let sid = pending.session_id.clone();
                                     let peer = pending.peer_id.clone();
                                     pending_ctrl = None;
+                                    let reject_reason = resp.reason.trim().to_string();
                                     if let Ok(mut guard) = self.inner.lock() {
                                         guard.session = SessionState::Ended {
                                             session_id: sid,
@@ -982,8 +1244,17 @@ impl AppState {
                                             reason: EndReason::Revoked,
                                         };
                                         guard.connection = ConnectionStatus::disconnected();
+                                        guard.last_reject_reason = if reject_reason.is_empty() {
+                                            None
+                                        } else {
+                                            Some(reject_reason.clone())
+                                        };
                                     }
-                                    self.logs.push("Peer rejected remote session".to_string());
+                                    if reject_reason.is_empty() {
+                                        self.logs.push("Peer rejected remote session".to_string());
+                                    } else {
+                                        self.logs.push(format!("Peer rejected remote session ({reject_reason})"));
+                                    }
                                     self.emit_snapshot();
                                     continue;
                                 }
@@ -1001,6 +1272,7 @@ impl AppState {
                                 pending.granted_scope = Some(granted);
                                 if let Ok(mut guard) = self.inner.lock() {
                                     guard.connection = ConnectionStatus::negotiating_direct();
+                                    guard.last_reject_reason = None;
                                 }
                                 self.logs.push(format!("Peer accepted ({granted:?}); negotiating E2E transport..."));
                                 self.emit_snapshot();
@@ -1123,8 +1395,8 @@ impl AppState {
                             let _ = (pending_incoming, pending_ctrl);
                             break;
                         }
-                        EngineCommand::StartCall { peer_id, scope, reply } => {
-                            let res = self.handle_start_call(sig, &peer_id, scope, &mut pending_ctrl).await;
+                        EngineCommand::StartCall { peer_id, scope, access_password, reply } => {
+                            let res = self.handle_start_call(sig, &peer_id, scope, access_password.as_deref(), &mut pending_ctrl).await;
                             let _ = reply.send(res);
                         }
                         EngineCommand::AcceptCall { session_id, granted_scope, reply } => {
@@ -1196,6 +1468,7 @@ impl AppState {
         sig: &mut SignalingClient,
         peer_id: &str,
         scope: SessionScope,
+        access_password: Option<&str>,
         pending_ctrl: &mut Option<PendingControllerGrant>,
     ) -> Result<ClientSnapshot, String> {
         let normalized = normalize_device_id_input(peer_id);
@@ -1214,7 +1487,14 @@ impl AppState {
         }
 
         let sid = generate_session_id();
-        sig.send_call(&sid, &peer, scope, Duration::from_secs(60))
+        let proof = match access_password.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pw) => {
+                let key = derive_password_key(pw);
+                compute_session_password_proof(&key, &sid, peer.as_str()).to_vec()
+            }
+            None => Vec::new(),
+        };
+        sig.send_call_with_proof(&sid, &peer, scope, Duration::from_secs(60), proof)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -1236,6 +1516,7 @@ impl AppState {
                 .config
                 .upsert_saved_device(peer.as_str(), None, Some(now_ms));
             let _ = guard.config.save_to(guard.config_path.as_deref());
+            guard.last_reject_reason = None;
             guard.session = SessionState::Calling {
                 session_id: sid,
                 peer_id: peer.clone(),
@@ -2193,5 +2474,44 @@ mod tests {
         );
         *state.last_video_payload.lock().unwrap() = None;
         assert!(state.last_video_payload.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn host_password_config_and_otp_refresh_work_on_desktop() {
+        let dir = std::env::temp_dir().join(format!(
+            "novadesk-eng-{}",
+            crate::config::generate_numeric_device_id()
+        ));
+        let state = AppState::new_with_path(Some(dir.clone()));
+        let initial = state.get_snapshot_sync().unwrap();
+        if initial.capabilities.can_host {
+            assert!(initial.host_auth.one_time_password_enabled);
+            assert_eq!(initial.host_auth.one_time_password.len(), 6);
+            assert!(!initial.host_auth.has_permanent_password);
+            assert!(!initial.host_auth.require_password);
+
+            let refreshed = state.refresh_one_time_password_sync().unwrap();
+            assert_eq!(refreshed.host_auth.one_time_password.len(), 6);
+
+            // Reject <6 char permanent password
+            assert!(state
+                .update_host_auth_config_sync(true, false, Some("12345"), false)
+                .is_err());
+
+            let updated = state
+                .update_host_auth_config_sync(true, true, Some("AlphaDesk#99"), false)
+                .unwrap();
+            assert!(updated.host_auth.has_permanent_password);
+            assert!(updated.host_auth.require_password);
+
+            let cleared = state
+                .update_host_auth_config_sync(false, false, None, true)
+                .unwrap();
+            assert!(!cleared.host_auth.one_time_password_enabled);
+            assert!(cleared.host_auth.one_time_password.is_empty());
+            assert!(!cleared.host_auth.has_permanent_password);
+            assert!(!cleared.host_auth.require_password);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

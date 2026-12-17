@@ -55,8 +55,11 @@ async fn start_call(
     state: State<'_, Arc<AppState>>,
     peer_id: String,
     scope: SessionScope,
+    access_password: Option<String>,
 ) -> Result<ClientSnapshot, String> {
-    state.start_call_async(peer_id, scope).await
+    state
+        .start_call_async(peer_id, scope, access_password)
+        .await
 }
 
 #[tauri::command]
@@ -171,6 +174,27 @@ fn set_close_to_tray(
 #[tauri::command]
 fn set_locale(state: State<'_, Arc<AppState>>, locale: String) -> Result<ClientSnapshot, String> {
     state.set_locale_sync(&locale)
+}
+
+#[tauri::command]
+fn refresh_one_time_password(state: State<'_, Arc<AppState>>) -> Result<ClientSnapshot, String> {
+    state.refresh_one_time_password_sync()
+}
+
+#[tauri::command]
+fn update_host_auth_config(
+    state: State<'_, Arc<AppState>>,
+    one_time_password_enabled: bool,
+    require_password: bool,
+    permanent_password: Option<String>,
+    clear_permanent_password: bool,
+) -> Result<ClientSnapshot, String> {
+    state.update_host_auth_config_sync(
+        one_time_password_enabled,
+        require_password,
+        permanent_password.as_deref(),
+        clear_permanent_password,
+    )
 }
 
 #[tauri::command]
@@ -356,6 +380,8 @@ pub fn run() {
             trigger_app_resume,
             set_close_to_tray,
             set_locale,
+            refresh_one_time_password,
+            update_host_auth_config,
             hide_to_tray,
             quit_app
         ])

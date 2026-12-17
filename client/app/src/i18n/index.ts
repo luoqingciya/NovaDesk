@@ -71,6 +71,10 @@ export interface Messages {
   titleSession: string;
   titleSettings: string;
   titleLogs: string;
+  subtitleDevices: string;
+  subtitleSession: string;
+  subtitleSettings: string;
+  subtitleLogs: string;
   trayTitle: string;
   trayCloseToggle: string;
   trayHideBtn: string;
@@ -181,6 +185,33 @@ export interface Messages {
   rejectBtn: string;
   acceptViewOnlyBtn: string;
   allowControlBtn: string;
+  otpLabel: string;
+  otpDisabledLabel: string;
+  showPasswordBtn: string;
+  hidePasswordBtn: string;
+  copyPasswordBtn: string;
+  copiedPasswordBtn: string;
+  copyCredentialsBtn: string;
+  copiedCredentialsBtn: string;
+  refreshOtpBtn: string;
+  permanentPwSetChip: string;
+  permanentPwUnsetChip: string;
+  requirePwChip: string;
+  allowPromptChip: string;
+  configureAuthBtn: string;
+  peerPasswordLabel: string;
+  peerPasswordPlaceholder: string;
+  peerPasswordHint: string;
+  hostAuthHeading: string;
+  hostAuthDesc: string;
+  enableOtpLabel: string;
+  requirePwLabel: string;
+  permanentPwInputLabel: string;
+  permanentPwPlaceholder: string;
+  permanentPwHint: string;
+  saveAuthConfigBtn: string;
+  clearPermanentPwBtn: string;
+  rejectReasonText: (reason: string) => string;
 }
 
 const PLATFORM_NAMES: Record<Locale, Record<PlatformKind, string>> = {
@@ -367,6 +398,10 @@ export const MESSAGES: Record<Locale, Messages> = {
     titleSession: "远程桌面控制台",
     titleSettings: "服务器与设备设置",
     titleLogs: "运行与安全审计日志",
+    subtitleDevices: "通过本机识别码与临时/长期访问密码快速发起或接受安全远程桌面",
+    subtitleSession: "实时画面传输、端到端路径状态与交互控制",
+    subtitleSettings: "配置信令地址、长期访问密码与安全接入策略",
+    subtitleLogs: "查看连接协商、密码鉴权与安全审计事件",
     trayTitle: "系统托盘",
     trayCloseToggle: "关闭窗口时驻留托盘",
     trayHideBtn: "隐藏到托盘",
@@ -487,6 +522,46 @@ export const MESSAGES: Record<Locale, Messages> = {
     rejectBtn: "拒绝",
     acceptViewOnlyBtn: "仅允许观看",
     allowControlBtn: "允许远程控制",
+    otpLabel: "一次性访问密码",
+    otpDisabledLabel: "一次性密码已停用",
+    showPasswordBtn: "显示",
+    hidePasswordBtn: "隐藏",
+    copyPasswordBtn: "复制密码",
+    copiedPasswordBtn: "已复制密码",
+    copyCredentialsBtn: "复制识别码+密码",
+    copiedCredentialsBtn: "已复制识别码和密码",
+    refreshOtpBtn: "刷新密码",
+    permanentPwSetChip: "长期密码：已启用",
+    permanentPwUnsetChip: "长期密码：未设置",
+    requirePwChip: "策略：仅密码直连",
+    allowPromptChip: "策略：允许弹窗授权",
+    configureAuthBtn: "安全与密码设置",
+    peerPasswordLabel: "访问密码（选填）",
+    peerPasswordPlaceholder: "输入一次性密码或长期密码（留空则等待对方弹窗确认）",
+    peerPasswordHint: "若对端已开启密码验证，输入密码可通过端到端会话摘要直接鉴权连接。",
+    hostAuthHeading: "访问密码与安全策略",
+    hostAuthDesc: "一次性密码每次使用后自动轮换；长期密码仅在本机派生并保存密钥摘要，不传输也不落盘明文。",
+    enableOtpLabel: "启用 6 位一次性临时密码",
+    requirePwLabel: "仅允许密码连接（关闭免密弹窗请求）",
+    permanentPwInputLabel: "设置或更新长期访问密码",
+    permanentPwPlaceholder: "输入 6-64 位长期密码（留空保持不变）",
+    permanentPwHint: "保存后会覆盖原有长期密码；仅保存不可逆派生密钥。",
+    saveAuthConfigBtn: "保存安全策略",
+    clearPermanentPwBtn: "清除长期密码",
+    rejectReasonText: (reason) => {
+      switch (reason) {
+        case "invalid_password":
+          return "对端拒绝连接：访问密码错误。";
+        case "password_required":
+          return "对端要求输入访问密码，未允许免密弹窗接入。";
+        case "too_many_password_attempts":
+          return "对端拒绝连接：密码尝试次数过多，请 1 分钟后再试。";
+        case "device_busy_or_controller_only":
+          return "对端当前正忙或为仅控制端设备，无法被控。";
+        default:
+          return `连接未获批准（${reason}）。`;
+      }
+    },
   },
   "en-US": {
     htmlLang: "en-US",
@@ -511,6 +586,10 @@ export const MESSAGES: Record<Locale, Messages> = {
     titleSession: "Remote Desktop Console",
     titleSettings: "Server & Device Settings",
     titleLogs: "Runtime & Security Audit Log",
+    subtitleDevices: "Share your device ID & access password or connect to a remote peer securely",
+    subtitleSession: "Live stream viewport, E2E path telemetry, and remote input controls",
+    subtitleSettings: "Manage signaling endpoint, permanent password, and access policy",
+    subtitleLogs: "Inspect transport negotiation, password auth, and security events",
     trayTitle: "System Tray",
     trayCloseToggle: "Minimize to tray on close",
     trayHideBtn: "Hide to Tray",
@@ -633,5 +712,45 @@ export const MESSAGES: Record<Locale, Messages> = {
     rejectBtn: "Reject",
     acceptViewOnlyBtn: "Accept View-Only",
     allowControlBtn: "Allow Control",
+    otpLabel: "One-Time Password",
+    otpDisabledLabel: "One-time password disabled",
+    showPasswordBtn: "Show",
+    hidePasswordBtn: "Hide",
+    copyPasswordBtn: "Copy Password",
+    copiedPasswordBtn: "Copied Password",
+    copyCredentialsBtn: "Copy ID + Password",
+    copiedCredentialsBtn: "Copied ID & Password",
+    refreshOtpBtn: "Refresh",
+    permanentPwSetChip: "Permanent Password: Set",
+    permanentPwUnsetChip: "Permanent Password: Not Set",
+    requirePwChip: "Policy: Password Required",
+    allowPromptChip: "Policy: Prompt Allowed",
+    configureAuthBtn: "Password Policy",
+    peerPasswordLabel: "Access Password (optional)",
+    peerPasswordPlaceholder: "One-time or permanent password (leave blank for prompt)",
+    peerPasswordHint: "Verified via a session-bound cryptographic proof; plaintext is never sent over signaling.",
+    hostAuthHeading: "Access Passwords & Security Policy",
+    hostAuthDesc: "One-time passwords rotate automatically after each use; permanent passwords store only a locally derived key.",
+    enableOtpLabel: "Enable 6-character one-time password",
+    requirePwLabel: "Require password for incoming connections (block promptless calls)",
+    permanentPwInputLabel: "Set or Update Permanent Password",
+    permanentPwPlaceholder: "6-64 characters (leave blank to keep current)",
+    permanentPwHint: "Saving replaces any existing permanent password with a derived key.",
+    saveAuthConfigBtn: "Save Security Policy",
+    clearPermanentPwBtn: "Clear Permanent Password",
+    rejectReasonText: (reason) => {
+      switch (reason) {
+        case "invalid_password":
+          return "Rejected by peer: invalid access password.";
+        case "password_required":
+          return "Peer requires an access password and blocks promptless requests.";
+        case "too_many_password_attempts":
+          return "Rejected by peer: too many failed password attempts (wait 60s).";
+        case "device_busy_or_controller_only":
+          return "Peer is busy or controller-only and cannot host a session.";
+        default:
+          return `Connection rejected by peer (${reason}).`;
+      }
+    },
   },
 };

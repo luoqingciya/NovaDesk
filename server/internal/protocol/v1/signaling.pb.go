@@ -650,15 +650,16 @@ func (x *HeartbeatResponse) GetServerTimeMs() int64 {
 }
 
 type CallRequest struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	SessionId       string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	CallerDeviceId  string                 `protobuf:"bytes,2,opt,name=caller_device_id,json=callerDeviceId,proto3" json:"caller_device_id,omitempty"`
-	CalleeDeviceId  string                 `protobuf:"bytes,3,opt,name=callee_device_id,json=calleeDeviceId,proto3" json:"callee_device_id,omitempty"`
-	RequestedScope  SessionScope           `protobuf:"varint,4,opt,name=requested_scope,json=requestedScope,proto3,enum=novadesk.v1.SessionScope" json:"requested_scope,omitempty"`
-	ExpiresAtMs     int64                  `protobuf:"varint,5,opt,name=expires_at_ms,json=expiresAtMs,proto3" json:"expires_at_ms,omitempty"`
-	CallerPublicKey []byte                 `protobuf:"bytes,6,opt,name=caller_public_key,json=callerPublicKey,proto3" json:"caller_public_key,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	SessionId           string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	CallerDeviceId      string                 `protobuf:"bytes,2,opt,name=caller_device_id,json=callerDeviceId,proto3" json:"caller_device_id,omitempty"`
+	CalleeDeviceId      string                 `protobuf:"bytes,3,opt,name=callee_device_id,json=calleeDeviceId,proto3" json:"callee_device_id,omitempty"`
+	RequestedScope      SessionScope           `protobuf:"varint,4,opt,name=requested_scope,json=requestedScope,proto3,enum=novadesk.v1.SessionScope" json:"requested_scope,omitempty"`
+	ExpiresAtMs         int64                  `protobuf:"varint,5,opt,name=expires_at_ms,json=expiresAtMs,proto3" json:"expires_at_ms,omitempty"`
+	CallerPublicKey     []byte                 `protobuf:"bytes,6,opt,name=caller_public_key,json=callerPublicKey,proto3" json:"caller_public_key,omitempty"`
+	AccessPasswordProof []byte                 `protobuf:"bytes,7,opt,name=access_password_proof,json=accessPasswordProof,proto3" json:"access_password_proof,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *CallRequest) Reset() {
@@ -729,6 +730,13 @@ func (x *CallRequest) GetExpiresAtMs() int64 {
 func (x *CallRequest) GetCallerPublicKey() []byte {
 	if x != nil {
 		return x.CallerPublicKey
+	}
+	return nil
+}
+
+func (x *CallRequest) GetAccessPasswordProof() []byte {
+	if x != nil {
+		return x.AccessPasswordProof
 	}
 	return nil
 }
@@ -1626,7 +1634,7 @@ const file_novadesk_v1_signaling_proto_rawDesc = "" +
 	"\tdevice_id\x18\x01 \x01(\tR\bdeviceId\"e\n" +
 	"\x11HeartbeatResponse\x12*\n" +
 	"\x11lease_ttl_seconds\x18\x01 \x01(\rR\x0fleaseTtlSeconds\x12$\n" +
-	"\x0eserver_time_ms\x18\x02 \x01(\x03R\fserverTimeMs\"\x94\x02\n" +
+	"\x0eserver_time_ms\x18\x02 \x01(\x03R\fserverTimeMs\"\xc8\x02\n" +
 	"\vCallRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12(\n" +
@@ -1634,7 +1642,8 @@ const file_novadesk_v1_signaling_proto_rawDesc = "" +
 	"\x10callee_device_id\x18\x03 \x01(\tR\x0ecalleeDeviceId\x12B\n" +
 	"\x0frequested_scope\x18\x04 \x01(\x0e2\x19.novadesk.v1.SessionScopeR\x0erequestedScope\x12\"\n" +
 	"\rexpires_at_ms\x18\x05 \x01(\x03R\vexpiresAtMs\x12*\n" +
-	"\x11caller_public_key\x18\x06 \x01(\fR\x0fcallerPublicKey\"\xe8\x01\n" +
+	"\x11caller_public_key\x18\x06 \x01(\fR\x0fcallerPublicKey\x122\n" +
+	"\x15access_password_proof\x18\a \x01(\fR\x13accessPasswordProof\"\xe8\x01\n" +
 	"\fCallResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x125\n" +

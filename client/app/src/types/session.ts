@@ -95,6 +95,13 @@ export interface MobileControlState {
   sticky_alt: boolean;
 }
 
+export interface HostAuthState {
+  one_time_password: string;
+  one_time_password_enabled: boolean;
+  has_permanent_password: boolean;
+  require_password: boolean;
+}
+
 export interface ClientSnapshot {
   local_device_id: string;
   device_fingerprint: string;
@@ -112,6 +119,8 @@ export interface ClientSnapshot {
   activity_log: string[];
   close_to_tray: boolean;
   locale: string;
+  host_auth: HostAuthState;
+  last_reject_reason: string | null;
 }
 
 export type RemoteInputEvent =

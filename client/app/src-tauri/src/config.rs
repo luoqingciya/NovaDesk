@@ -45,6 +45,9 @@ pub struct PersistedConfig {
     pub close_to_tray: bool,
     pub locale: String,
     pub video_quality: VideoQuality,
+    pub one_time_password_enabled: bool,
+    pub permanent_password_key_hex: Option<String>,
+    pub require_password: bool,
 }
 
 impl Default for PersistedConfig {
@@ -59,6 +62,9 @@ impl Default for PersistedConfig {
             close_to_tray: cfg!(not(target_os = "android")),
             locale: "zh-CN".to_string(),
             video_quality: VideoQuality::Balanced,
+            one_time_password_enabled: cfg!(not(target_os = "android")),
+            permanent_password_key_hex: None,
+            require_password: false,
         }
     }
 }
@@ -79,6 +85,7 @@ impl PersistedConfig {
                     }
                     if cfg!(target_os = "android") {
                         cfg.close_to_tray = false;
+                        cfg.one_time_password_enabled = false;
                     }
                     let _ = save_atomic(&path, &cfg);
                     return (cfg, Some(path));
@@ -165,6 +172,11 @@ impl PersistedConfig {
         self.saved_devices.truncate(32);
     }
 
+    pub fn permanent_password_key(&self) -> Option<[u8; 32]> {
+        let raw = self.permanent_password_key_hex.as_deref()?;
+        decode_seed(raw)
+    }
+
     pub fn remove_saved_device(&mut self, id: &str) {
         self.saved_devices.retain(|d| d.id != id);
     }
@@ -248,6 +260,26 @@ mod tests {
         assert_eq!(reloaded.keypair().fingerprint(), orig_fp);
         assert_eq!(reloaded.saved_devices.len(), 1);
         assert_eq!(reloaded.saved_devices[0].alias, "Lab PC");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permanent_password_stores_only_derived_key_hex() {
+        let dir =
+            std::env::temp_dir().join(format!("novadesk-pw-{}", generate_numeric_device_id()));
+        let cfg_path = dir.join("config.json");
+        let (mut cfg, path_opt) = PersistedConfig::load_or_create(cfg_path.clone());
+        let key = novadesk_transport::derive_password_key("MyLongTermPass88");
+        cfg.permanent_password_key_hex = Some(encode_hex(&key));
+        cfg.require_password = true;
+        cfg.save_to(path_opt.as_deref()).unwrap();
+
+        let disk_text = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!disk_text.contains("MyLongTermPass88"));
+        let (reloaded, _) = PersistedConfig::load_or_create(cfg_path);
+        assert!(reloaded.require_password);
+        assert_eq!(reloaded.permanent_password_key(), Some(key));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -300,12 +300,13 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 			}
 			forwarded := h.newEnvelope(&protocolv1.Envelope_CallRequest{
 				CallRequest: &protocolv1.CallRequest{
-					SessionId:       rec.SessionID,
-					CallerDeviceId:  rec.CallerID,
-					CalleeDeviceId:  rec.CalleeID,
-					RequestedScope:  call.RequestedScope,
-					ExpiresAtMs:     rec.ExpiresAt.UnixMilli(),
-					CallerPublicKey: append([]byte(nil), callerLease.PublicKey...),
+					SessionId:           rec.SessionID,
+					CallerDeviceId:      rec.CallerID,
+					CalleeDeviceId:      rec.CalleeID,
+					RequestedScope:      call.RequestedScope,
+					ExpiresAtMs:         rec.ExpiresAt.UnixMilli(),
+					CallerPublicKey:     append([]byte(nil), callerLease.PublicKey...),
+					AccessPasswordProof: append([]byte(nil), call.AccessPasswordProof...),
 				},
 			})
 			if !h.sendToDevice(rec.CalleeID, forwarded) {

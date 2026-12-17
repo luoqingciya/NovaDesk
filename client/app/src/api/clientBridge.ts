@@ -12,6 +12,13 @@ import type {
   VideoQuality,
 } from "../types/session";
 
+export interface HostAuthConfigOptions {
+  oneTimePasswordEnabled: boolean;
+  requirePassword: boolean;
+  permanentPassword?: string | null;
+  clearPermanentPassword?: boolean;
+}
+
 export interface ClientBridge {
   getSnapshot(): Promise<ClientSnapshot>;
   updateServerConfig(
@@ -21,7 +28,13 @@ export interface ClientBridge {
   reconnectSignal(): Promise<ClientSnapshot>;
   saveDevice(deviceId: string, alias: string): Promise<ClientSnapshot>;
   removeDevice(deviceId: string): Promise<ClientSnapshot>;
-  startCall(peerId: string, scope: SessionScope): Promise<ClientSnapshot>;
+  startCall(
+    peerId: string,
+    scope: SessionScope,
+    accessPassword?: string,
+  ): Promise<ClientSnapshot>;
+  refreshOneTimePassword(): Promise<ClientSnapshot>;
+  updateHostAuthConfig(options: HostAuthConfigOptions): Promise<ClientSnapshot>;
   acceptCall(
     sessionId: string,
     grantedScope: SessionScope,
@@ -86,13 +99,14 @@ export function decodeVideoFrameBuffer(raw: unknown): VideoFrameMessage | null {
 export interface TestBridgeHandle {
   bridge: ClientBridge;
   sentInputs: RemoteInputEvent[];
+  sentCallPasswords: (string | null)[];
   pushIncomingCall(callerId: string, scope: SessionScope): void;
   pushRemoteAccept(
     grantedScope: SessionScope,
     path?: "direct" | "relay",
     customEndpoint?: string,
   ): void;
-  pushRemoteReject(): void;
+  pushRemoteReject(reason?: string): void;
   pushPeerRevokeControl(): void;
   pushVideoFrame(frame: VideoFrameMessage): void;
   pushOnlineState(online: boolean): void;
@@ -185,10 +199,19 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
     activity_log: ["Client initialized"],
     close_to_tray: initialCanHost,
     locale: "zh-CN",
+    host_auth: {
+      one_time_password: initialCanHost ? "A3K9M2" : "",
+      one_time_password_enabled: initialCanHost,
+      has_permanent_password: false,
+      require_password: false,
+    },
+    last_reject_reason: null,
   };
   const listeners = new Set<(snapshot: ClientSnapshot) => void>();
   const videoListeners = new Set<(frame: VideoFrameMessage) => void>();
   const sentInputs: RemoteInputEvent[] = [];
+  const sentCallPasswords: (string | null)[] = [];
+  let otpCounter = 0;
 
   const emit = (msg?: string): ClientSnapshot => {
     if (msg) {
@@ -248,7 +271,7 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
       state.saved_devices = state.saved_devices.filter((d) => d.id !== deviceId);
       return emit();
     },
-    async startCall(peerId, scope) {
+    async startCall(peerId, scope, accessPassword) {
       const trimmed = peerId.replace(/\s+/g, "");
       if (!validPeer(trimmed)) {
         throw new Error("invalid device id (4-64 chars: A-Za-z0-9_-)");
@@ -269,6 +292,9 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
           ...state.saved_devices,
         ];
       }
+      const cleanPw = accessPassword?.trim() || null;
+      sentCallPasswords.push(cleanPw);
+      state.last_reject_reason = null;
       state.session = {
         kind: "calling",
         session_id: sid,
@@ -276,6 +302,42 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
         requested_scope: scope,
       };
       return emit(`Calling ${trimmed} (${scope})`);
+    },
+    async refreshOneTimePassword() {
+      if (!state.capabilities.can_host) {
+        throw new Error("One-time password is only available on host platforms");
+      }
+      const codes = ["K7P4R9", "M2X8N5", "V6Q3T4"];
+      state.host_auth = {
+        ...state.host_auth,
+        one_time_password_enabled: true,
+        one_time_password: codes[otpCounter++ % codes.length],
+      };
+      return emit("Refreshed one-time access password");
+    },
+    async updateHostAuthConfig(options) {
+      if (!state.capabilities.can_host) {
+        throw new Error("Host access passwords are only supported on desktop hosts");
+      }
+      const cleanPw = options.permanentPassword?.trim() ?? "";
+      if (cleanPw && (cleanPw.length < 6 || cleanPw.length > 64)) {
+        throw new Error("Permanent password must be 6-64 characters long");
+      }
+      const nextHasPerm = cleanPw
+        ? true
+        : options.clearPermanentPassword
+          ? false
+          : state.host_auth.has_permanent_password;
+      const nextOtp = options.oneTimePasswordEnabled
+        ? state.host_auth.one_time_password || "A3K9M2"
+        : "";
+      state.host_auth = {
+        one_time_password: nextOtp,
+        one_time_password_enabled: options.oneTimePasswordEnabled,
+        has_permanent_password: nextHasPerm,
+        require_password: options.requirePassword,
+      };
+      return emit("Updated host access password policy");
     },
     async acceptCall(sessionId, grantedScope) {
       if (state.session.kind !== "incoming" || state.session.session_id !== sessionId) {
@@ -358,6 +420,7 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
     },
     async resetSession() {
       state.session = { kind: "idle" };
+      state.last_reject_reason = null;
       state.connection = {
         path: "disconnected",
         endpoint: null,
@@ -455,6 +518,7 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
   return {
     bridge,
     sentInputs,
+    sentCallPasswords,
     pushIncomingCall(callerId, scope) {
       const sid = `sess-${String(seq++).padStart(4, "0")}`;
       state.session = {
@@ -495,17 +559,18 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
             };
       emit(`Connected (${path})`);
     },
-    pushRemoteReject() {
+    pushRemoteReject(reason = "user_rejected") {
       if (state.session.kind !== "calling") {
         throw new Error("not calling");
       }
+      state.last_reject_reason = reason;
       state.session = {
         kind: "ended",
         session_id: state.session.session_id,
         peer_id: state.session.peer_id,
         reason: "revoked",
       };
-      emit("Peer rejected session");
+      emit(`Peer rejected session (${reason})`);
     },
     pushPeerRevokeControl() {
       if (state.session.kind === "active") {
@@ -554,8 +619,21 @@ export function createClientBridge(): ClientBridge {
       invoke<ClientSnapshot>("save_device", { deviceId, alias }),
     removeDevice: (deviceId) =>
       invoke<ClientSnapshot>("remove_device", { deviceId }),
-    startCall: (peerId, scope) =>
-      invoke<ClientSnapshot>("start_call", { peerId, scope }),
+    startCall: (peerId, scope, accessPassword) =>
+      invoke<ClientSnapshot>("start_call", {
+        peerId,
+        scope,
+        accessPassword: accessPassword?.trim() || null,
+      }),
+    refreshOneTimePassword: () =>
+      invoke<ClientSnapshot>("refresh_one_time_password"),
+    updateHostAuthConfig: (options) =>
+      invoke<ClientSnapshot>("update_host_auth_config", {
+        oneTimePasswordEnabled: options.oneTimePasswordEnabled,
+        requirePassword: options.requirePassword,
+        permanentPassword: options.permanentPassword?.trim() || null,
+        clearPermanentPassword: Boolean(options.clearPermanentPassword),
+      }),
     acceptCall: (sessionId, grantedScope) =>
       invoke<ClientSnapshot>("accept_call", { sessionId, grantedScope }),
     rejectCall: (sessionId) =>
