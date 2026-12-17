@@ -81,21 +81,27 @@ impl LiveHostRuntime {
                     {
                         Ok(session) => Ok(Self::LinuxWayland { session }),
                         Err(wayland_err) => {
+                            let lower = wayland_err.to_ascii_lowercase();
+                            if lower.contains("cancelled") || lower.contains("denied") {
+                                return Err(wayland_err);
+                            }
                             if std::env::var("DISPLAY")
                                 .ok()
                                 .is_some_and(|d| !d.trim().is_empty())
                             {
-                                if let (Ok(capture), Ok(injector)) =
+                                if let (Ok(mut capture), Ok(injector)) =
                                     (X11LiveCapture::connect(), X11LiveInjector::connect())
                                 {
-                                    let topology = capture.topology();
-                                    return Ok(Self::LinuxX11 {
-                                        capture: Box::new(capture),
-                                        injector: Box::new(injector),
-                                        topology,
-                                        last_hash: 0,
-                                        last_sent_at: None,
-                                    });
+                                    if capture.capture_frame().is_ok() {
+                                        let topology = capture.topology();
+                                        return Ok(Self::LinuxX11 {
+                                            capture: Box::new(capture),
+                                            injector: Box::new(injector),
+                                            topology,
+                                            last_hash: 0,
+                                            last_sent_at: None,
+                                        });
+                                    }
                                 }
                             }
                             Err(wayland_err)
@@ -186,10 +192,7 @@ impl LiveHostRuntime {
             }
             #[cfg(target_os = "linux")]
             Self::LinuxWayland { session } => {
-                match session.next_encoded_packet(Duration::from_millis(80)) {
-                    Ok(pkt) => Ok(Some(pkt)),
-                    Err(_) => Ok(None),
-                }
+                session.next_encoded_packet(Duration::from_millis(20))
             }
             #[cfg(target_os = "android")]
             Self::Unsupported => Err("host capture unsupported on Android".to_string()),

@@ -55,17 +55,31 @@ function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-export function decodeVideoFrameBuffer(raw: ArrayBuffer): VideoFrameMessage | null {
-  if (raw.byteLength <= 16) {
+function toContiguousBytes(raw: unknown): Uint8Array | null {
+  if (raw instanceof ArrayBuffer) {
+    return new Uint8Array(raw);
+  }
+  if (ArrayBuffer.isView(raw)) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  if (Array.isArray(raw)) {
+    return Uint8Array.from(raw);
+  }
+  return null;
+}
+
+export function decodeVideoFrameBuffer(raw: unknown): VideoFrameMessage | null {
+  const bytes = toContiguousBytes(raw);
+  if (!bytes || bytes.byteLength <= 16) {
     return null;
   }
-  const view = new DataView(raw);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const srcWidth = view.getUint32(0, true);
   const srcHeight = view.getUint32(4, true);
   const low = view.getUint32(8, true);
   const high = view.getUint32(12, true);
   const ptsMs = high * 4294967296 + low;
-  const jpegBytes = new Uint8Array(raw, 16);
+  const jpegBytes = bytes.subarray(16);
   return { srcWidth, srcHeight, ptsMs, jpegBytes };
 }
 
@@ -551,10 +565,10 @@ export function createClientBridge(): ClientBridge {
       invoke<ClientSnapshot>("end_session", { reason }),
     resetSession: () => invoke<ClientSnapshot>("reset_session"),
     async attachVideoChannel(onFrame) {
-      const channel = new Channel<ArrayBuffer>();
+      const channel = new Channel<unknown>();
       let disposed = false;
       channel.onmessage = (buf) => {
-        if (disposed || !(buf instanceof ArrayBuffer)) {
+        if (disposed) {
           return;
         }
         const parsed = decodeVideoFrameBuffer(buf);

@@ -63,6 +63,7 @@ pnpm build
 if [[ ! -d "${GEN_ANDROID_DIR}" ]]; then
   pnpm dlx @tauri-apps/cli@^2 android init --ci --skip-targets-install
 fi
+python3 "${ROOT_DIR}/scripts/release/patch_android_activity.py" "${GEN_ANDROID_DIR}"
 if [[ -f "${TAURI_DIR}/icons/app-icon.png" ]]; then
   pnpm dlx @tauri-apps/cli@^2 icon src-tauri/icons/app-icon.png
 fi

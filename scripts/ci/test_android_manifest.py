@@ -1,7 +1,14 @@
 import pathlib
+import sys
 import unittest
 
 from check_android_manifest import audit_cargo_toml, audit_cargo_toml_text, audit_manifest_xml
+
+RELEASE_DIR = pathlib.Path(__file__).resolve().parents[1] / "release"
+if str(RELEASE_DIR) not in sys.path:
+    sys.path.insert(0, str(RELEASE_DIR))
+
+from patch_android_activity import MARKER, patch_main_activity_text  # noqa: E402
 
 
 class AndroidManifestAuditTests(unittest.TestCase):
@@ -68,6 +75,18 @@ novadesk-platform-linux = { path = "../../crates/platform-linux" }
   <uses-permission android:name="android.permission.INTERNET" />
 </manifest>"""
         self.assertTrue(audit_manifest_xml(bad_package))
+
+    def test_patch_android_activity_applies_safe_area_idempotently(self):
+        sample = """package cn.luoqingciya.NovaDesk.android
+
+class MainActivity : TauriActivity()
+"""
+        patched = patch_main_activity_text(sample)
+        self.assertIn("package cn.luoqingciya.NovaDesk.android", patched)
+        self.assertIn(MARKER, patched)
+        self.assertIn("WindowCompat.setDecorFitsSystemWindows(window, true)", patched)
+        self.assertIn("WindowInsetsCompat.Type.displayCutout()", patched)
+        self.assertEqual(patch_main_activity_text(patched), patched)
 
 
 if __name__ == "__main__":

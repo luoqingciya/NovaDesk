@@ -99,7 +99,7 @@ export function RemoteCanvas({
     srcW: 1920,
     srcH: 1080,
   });
-  const latestBitmapRef = useRef<ImageBitmap | null>(null);
+  const latestBitmapRef = useRef<ImageBitmap | HTMLImageElement | null>(null);
   const decodingRef = useRef(false);
   const queuedFrameRef = useRef<VideoFrameMessage | null>(null);
   const pendingMoveRef = useRef<{ nx: number; ny: number } | null>(null);
@@ -108,15 +108,23 @@ export function RemoteCanvas({
   const [hasFrame, setHasFrame] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
+  const releaseDrawable = (img: ImageBitmap | HTMLImageElement | null) => {
+    if (img && "close" in img && typeof img.close === "function") {
+      img.close();
+    }
+  };
+
   const drawCurrentBitmap = useCallback(() => {
     const canvas = canvasRef.current;
     const bmp = latestBitmapRef.current;
     if (!canvas || !bmp) {
       return;
     }
+    const imgW = "naturalWidth" in bmp ? bmp.naturalWidth : bmp.width;
+    const imgH = "naturalHeight" in bmp ? bmp.naturalHeight : bmp.height;
     const dpr = window.devicePixelRatio || 1;
-    const cssW = canvas.clientWidth || bmp.width;
-    const cssH = canvas.clientHeight || bmp.height;
+    const cssW = canvas.clientWidth || imgW;
+    const cssH = canvas.clientHeight || imgH;
     const targetW = Math.max(1, Math.round(cssW * dpr));
     const targetH = Math.max(1, Math.round(cssH * dpr));
     if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -134,15 +142,15 @@ export function RemoteCanvas({
     const rect = computeDrawRect(
       cssW,
       cssH,
-      bmp.width,
-      bmp.height,
+      imgW,
+      imgH,
       scaleMode,
       zoom,
     );
     drawRectRef.current = {
       ...rect,
-      srcW: bmp.width,
-      srcH: bmp.height,
+      srcW: imgW,
+      srcH: imgH,
     };
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
@@ -155,19 +163,59 @@ export function RemoteCanvas({
 
   useEffect(() => {
     const container = containerRef.current;
-    if (!container || typeof ResizeObserver === "undefined") {
-      return;
-    }
-    const observer = new ResizeObserver(() => {
+    const canvas = canvasRef.current;
+    const onViewportResize = () => {
       drawCurrentBitmap();
-    });
-    observer.observe(container);
-    return () => observer.disconnect();
+    };
+    window.addEventListener("resize", onViewportResize);
+    window.addEventListener("orientationchange", onViewportResize);
+
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(onViewportResize);
+      if (container) {
+        observer.observe(container);
+      }
+      if (canvas) {
+        observer.observe(canvas);
+      }
+    }
+    return () => {
+      window.removeEventListener("resize", onViewportResize);
+      window.removeEventListener("orientationchange", onViewportResize);
+      observer?.disconnect();
+    };
   }, [drawCurrentBitmap]);
 
   useEffect(() => {
     let mounted = true;
     let detach: (() => void) | undefined;
+
+    const decodeBlobFallback = (blob: Blob): Promise<HTMLImageElement> =>
+      new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(blob);
+        const img = new Image();
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          resolve(img);
+        };
+        img.onerror = (err) => {
+          URL.revokeObjectURL(url);
+          reject(err);
+        };
+        img.src = url;
+      });
+
+    const decodeBlob = async (blob: Blob): Promise<ImageBitmap | HTMLImageElement> => {
+      if (typeof createImageBitmap === "function") {
+        try {
+          return await createImageBitmap(blob);
+        } catch {
+          return decodeBlobFallback(blob);
+        }
+      }
+      return decodeBlobFallback(blob);
+    };
 
     const processFrame = async (frame: VideoFrameMessage) => {
       if (!mounted) {
@@ -185,17 +233,15 @@ export function RemoteCanvas({
           const copy = new Uint8Array(current.jpegBytes.byteLength);
           copy.set(current.jpegBytes);
           const blob = new Blob([copy], { type: "image/jpeg" });
-          if (typeof createImageBitmap === "function") {
-            const bitmap = await createImageBitmap(blob);
-            if (!mounted) {
-              bitmap.close();
-              break;
-            }
-            latestBitmapRef.current?.close();
-            latestBitmapRef.current = bitmap;
-            setHasFrame(true);
-            drawCurrentBitmap();
+          const decoded = await decodeBlob(blob);
+          if (!mounted) {
+            releaseDrawable(decoded);
+            break;
           }
+          releaseDrawable(latestBitmapRef.current);
+          latestBitmapRef.current = decoded;
+          setHasFrame(true);
+          drawCurrentBitmap();
           current = queuedFrameRef.current;
         }
       } catch {
@@ -221,7 +267,7 @@ export function RemoteCanvas({
     return () => {
       mounted = false;
       detach?.();
-      latestBitmapRef.current?.close();
+      releaseDrawable(latestBitmapRef.current);
       latestBitmapRef.current = null;
     };
   }, [bridge, drawCurrentBitmap]);
