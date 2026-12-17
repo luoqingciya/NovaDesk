@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [v0.1.0-Alpha.6] - 2026-12-17
+
+### Added
+- **One-Time & Permanent Password Connections**:
+  - Added session-bound SHA-256 `access_password_proof` to `CallRequest` ([signaling.proto](protocol/novadesk/v1/signaling.proto), [handler.go](server/internal/adapters/wsserver/handler.go)), iterated key derivation & constant-time verification ([password_auth.rs](client/crates/transport/src/password_auth.rs)).
+  - Added 6-character auto-rotating one-time passwords, locally hashed permanent passwords (never stored or transmitted in plaintext), `require_password` mode, brute-force rate limiting, and localized rejection reasons in [engine.rs](client/app/src-tauri/src/engine.rs) and [App.tsx](client/app/src/App.tsx).
+- **Android Native Safe-Area & Bottom Tab Pagination**:
+  - Added [patch_android_activity.py](scripts/release/patch_android_activity.py) (`WindowCompat` / `WindowInsetsCompat` system-bar + cutout padding) in [build_android_apk.sh](scripts/release/build_android_apk.sh), `viewport-fit=cover` in [index.html](client/app/index.html), and a compact mobile top bar + fixed 4-tab bottom navigation bar in [App.tsx](client/app/src/App.tsx) and [app.css](client/app/src/styles/app.css).
+
+### Changed
+- Optimized desktop UI layout with a sticky full-height sidebar, centered `1120px` workspace container, header subtitles, balanced two-column identity/connect/settings cards, and calm amber relay-fallback notices (`.uu-stage-notice`) in [App.tsx](client/app/src/App.tsx) and [app.css](client/app/src/styles/app.css).
+
+### Fixed
+- Fixed Linux Wayland `0 FPS` PipeWire screen capture by forcing system-memory `video/x-raw` negotiation, `format=I420`, `pixel-aspect-ratio=1/1`, `keepalive-time=1000`, `stderr` capture, early-exit detection, and 1s static-frame keepalive in [wayland_live.rs](client/crates/platform-linux/src/wayland_live.rs) and [host_runtime.rs](client/app/src-tauri/src/host_runtime.rs).
+- Fixed controller first-frame loss via `last_video_payload` replay on `attach_video_channel` ([engine.rs](client/app/src-tauri/src/engine.rs)), added TypedArray/`number[]` decoding and `HTMLImageElement` + `blob:` fallback in [clientBridge.ts](client/app/src/api/clientBridge.ts) / [RemoteCanvas.tsx](client/app/src/components/RemoteCanvas.tsx), and locked [IncomingCallModal.tsx](client/app/src/components/IncomingCallModal.tsx) buttons while awaiting authorization.
+- Fixed PR-merge release workflow to run `prepare-release` and `release` on `push: branches: [main]` (`refs/heads/main`) so `android-signing` environment deployment policies pass cleanly ([release-on-pr.yml](.github/workflows/release-on-pr.yml)).
+
 ## [v0.1.0-Alpha.5] - 2026-12-16
 
 ### Added
