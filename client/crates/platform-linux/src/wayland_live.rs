@@ -13,7 +13,7 @@ use std::os::fd::{AsRawFd, OwnedFd as StdOwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -92,6 +92,62 @@ pub fn build_gst_pipeline_args(
     ]
 }
 
+/// Returns the primary portal session interface for the requested scope.
+///
+/// `RemoteDesktop` sessions already own persistence across `SelectDevices` + `SelectSources`,
+/// whereas `ViewOnly` sessions use `ScreenCast` directly.
+pub fn portal_session_interface(scope: SessionScope) -> &'static str {
+    match scope {
+        SessionScope::Control => IFACE_REMOTE_DESKTOP,
+        SessionScope::ViewOnly => IFACE_SCREEN_CAST,
+    }
+}
+
+/// Builds `org.freedesktop.portal.RemoteDesktop.SelectDevices` options.
+pub fn build_select_devices_opts<'a>(
+    handle_token: &'a str,
+    include_persist: bool,
+    restore_token: Option<&'a str>,
+) -> HashMap<&'a str, Value<'a>> {
+    let mut dev_opts: HashMap<&'a str, Value<'a>> = HashMap::new();
+    dev_opts.insert("handle_token", Value::from(handle_token));
+    dev_opts.insert("types", Value::from(3u32)); // KEYBOARD (1) | POINTER (2)
+    if include_persist {
+        dev_opts.insert("persist_mode", Value::from(2u32));
+        if let Some(tok) = restore_token {
+            dev_opts.insert("restore_token", Value::from(tok));
+        }
+    }
+    dev_opts
+}
+
+/// Builds `org.freedesktop.portal.ScreenCast.SelectSources` options.
+///
+/// Never passes `persist_mode` or `restore_token` for `Control` (`RemoteDesktop`)
+/// sessions because `xdg-desktop-portal` rejects them with `InvalidArgument`.
+pub fn build_select_sources_opts<'a>(
+    handle_token: &'a str,
+    scope: SessionScope,
+    include_cursor_mode: bool,
+    include_persist: bool,
+    restore_token: Option<&'a str>,
+) -> HashMap<&'a str, Value<'a>> {
+    let mut src_opts: HashMap<&'a str, Value<'a>> = HashMap::new();
+    src_opts.insert("handle_token", Value::from(handle_token));
+    src_opts.insert("types", Value::from(1u32)); // MONITOR
+    src_opts.insert("multiple", Value::from(false));
+    if include_cursor_mode {
+        src_opts.insert("cursor_mode", Value::from(2u32)); // Embedded cursor
+    }
+    if scope == SessionScope::ViewOnly && include_persist {
+        src_opts.insert("persist_mode", Value::from(2u32));
+        if let Some(tok) = restore_token {
+            src_opts.insert("restore_token", Value::from(tok));
+        }
+    }
+    src_opts
+}
+
 impl WaylandLiveSession {
     pub async fn start(
         scope: SessionScope,
@@ -114,19 +170,16 @@ impl WaylandLiveSession {
             .and_then(|p| FileRestoreTokenStore::open(p.clone()).ok());
         let saved_token = token_store.as_ref().and_then(|s| s.get(&restore_key));
 
+        let session_iface = portal_session_interface(scope);
         let session_token = unique_token("nvds");
         let create_req_token = unique_token("nvdcr");
         let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
         create_opts.insert("handle_token", Value::from(create_req_token.as_str()));
         create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
 
-        let (_code, create_res) = portal_call_with_response(
-            &conn,
-            IFACE_REMOTE_DESKTOP,
-            "CreateSession",
-            &(create_opts,),
-        )
-        .await?;
+        let (_code, create_res) =
+            portal_call_with_response(&conn, session_iface, "CreateSession", &(create_opts,))
+                .await?;
 
         let session_path_str: String = extract_string(&create_res, "session_handle")
             .ok_or_else(|| "Portal CreateSession missing session_handle".to_string())?;
@@ -138,20 +191,41 @@ impl WaylandLiveSession {
         // Ask portal for keyboard + pointer only when Control was granted
         if scope == SessionScope::Control {
             let dev_token = unique_token("nvddev");
-            let mut dev_opts: HashMap<&str, Value<'_>> = HashMap::new();
-            dev_opts.insert("handle_token", Value::from(dev_token.as_str()));
-            dev_opts.insert("types", Value::from(3u32)); // KEYBOARD (1) | POINTER (2)
-            dev_opts.insert("persist_mode", Value::from(2u32));
-            if let Some(tok) = &saved_token {
-                dev_opts.insert("restore_token", Value::from(tok.as_str()));
-            }
-            let (code, _) = portal_call_with_response(
+            let dev_opts = build_select_devices_opts(&dev_token, true, saved_token.as_deref());
+            let (code, _) = match portal_call_with_response(
                 &conn,
                 IFACE_REMOTE_DESKTOP,
                 "SelectDevices",
                 &(&session_path, dev_opts),
             )
-            .await?;
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    let lower = err.to_ascii_lowercase();
+                    if lower.contains("invalidargument")
+                        || lower.contains("persist")
+                        || lower.contains("restore_token")
+                    {
+                        if saved_token.is_some() {
+                            if let Some(store) = &mut token_store {
+                                let _ = store.remove(&restore_key);
+                            }
+                        }
+                        let retry_token = unique_token("nvddevr");
+                        let retry_opts = build_select_devices_opts(&retry_token, false, None);
+                        portal_call_with_response(
+                            &conn,
+                            IFACE_REMOTE_DESKTOP,
+                            "SelectDevices",
+                            &(&session_path, retry_opts),
+                        )
+                        .await?
+                    } else {
+                        return Err(err);
+                    }
+                }
+            };
             if code != 0 {
                 return Err(format!(
                     "Portal SelectDevices cancelled/denied (code {code})"
@@ -159,26 +233,36 @@ impl WaylandLiveSession {
             }
         }
 
-        // Select monitor ScreenCast source
+        // Select monitor ScreenCast source (never persist on RemoteDesktop sessions)
         let src_token = unique_token("nvdsrc");
-        let mut src_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        src_opts.insert("handle_token", Value::from(src_token.as_str()));
-        src_opts.insert("types", Value::from(1u32)); // MONITOR
-        src_opts.insert("multiple", Value::from(false));
-        src_opts.insert("cursor_mode", Value::from(2u32)); // Embedded cursor
-        src_opts.insert("persist_mode", Value::from(2u32));
-        if scope == SessionScope::ViewOnly {
-            if let Some(tok) = &saved_token {
-                src_opts.insert("restore_token", Value::from(tok.as_str()));
-            }
-        }
-        let (src_code, _) = portal_call_with_response(
+        let src_opts =
+            build_select_sources_opts(&src_token, scope, true, true, saved_token.as_deref());
+        let (src_code, _) = match portal_call_with_response(
             &conn,
             IFACE_SCREEN_CAST,
             "SelectSources",
             &(&session_path, src_opts),
         )
-        .await?;
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                if err.to_ascii_lowercase().contains("invalidargument") {
+                    let retry_token = unique_token("nvdsrcr");
+                    let retry_opts =
+                        build_select_sources_opts(&retry_token, scope, false, false, None);
+                    portal_call_with_response(
+                        &conn,
+                        IFACE_SCREEN_CAST,
+                        "SelectSources",
+                        &(&session_path, retry_opts),
+                    )
+                    .await?
+                } else {
+                    return Err(err);
+                }
+            }
+        };
         if src_code != 0 {
             return Err(format!("Portal SelectSources failed (code {src_code})"));
         }
@@ -189,7 +273,7 @@ impl WaylandLiveSession {
         start_opts.insert("handle_token", Value::from(start_token.as_str()));
         let (start_code, start_res) = portal_call_with_response(
             &conn,
-            IFACE_REMOTE_DESKTOP,
+            session_iface,
             "Start",
             &(&session_path, "", start_opts),
         )
@@ -705,22 +789,34 @@ fn extract_stream_info(
                 width = Some(w as u32);
                 height = Some(h as u32);
             }
+        } else if let Ok((w, h)) = <(u32, u32)>::try_from(size_val.clone()) {
+            if w > 0 && h > 0 {
+                width = Some(w);
+                height = Some(h);
+            }
         }
     }
     Some((node_id, width, height))
 }
 
+static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn unique_token(prefix: &str) -> String {
+    let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("{prefix}_{:x}", nanos & 0xFFFF_FFFF_FFFF)
+    format!("{prefix}_{}_{:x}", seq, nanos & 0xFFFF_FFFF)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::build_gst_pipeline_args;
+    use super::{
+        build_gst_pipeline_args, build_select_devices_opts, build_select_sources_opts,
+        portal_session_interface, IFACE_REMOTE_DESKTOP, IFACE_SCREEN_CAST,
+    };
+    use novadesk_domain::SessionScope;
 
     #[test]
     fn gst_pipeline_forces_system_memory_i420_and_keepalive() {
@@ -733,5 +829,48 @@ mod tests {
         );
         assert!(joined.contains("jpegenc quality=80 ! fdsink fd=1"));
         assert!(!joined.contains("always-copy"));
+    }
+
+    #[test]
+    fn control_session_uses_remote_desktop_and_omits_persist_from_select_sources() {
+        assert_eq!(
+            portal_session_interface(SessionScope::Control),
+            IFACE_REMOTE_DESKTOP
+        );
+        let dev_opts = build_select_devices_opts("t_dev", true, Some("tok-1"));
+        assert!(dev_opts.contains_key("persist_mode"));
+        assert!(dev_opts.contains_key("restore_token"));
+
+        let src_opts =
+            build_select_sources_opts("t_src", SessionScope::Control, true, true, Some("tok-1"));
+        assert!(src_opts.contains_key("cursor_mode"));
+        assert!(!src_opts.contains_key("persist_mode"));
+        assert!(!src_opts.contains_key("restore_token"));
+    }
+
+    #[test]
+    fn view_only_session_uses_screen_cast_and_persists_in_select_sources() {
+        assert_eq!(
+            portal_session_interface(SessionScope::ViewOnly),
+            IFACE_SCREEN_CAST
+        );
+        let src_opts =
+            build_select_sources_opts("t_src", SessionScope::ViewOnly, true, true, Some("tok-2"));
+        assert!(src_opts.contains_key("cursor_mode"));
+        assert!(src_opts.contains_key("persist_mode"));
+        assert!(src_opts.contains_key("restore_token"));
+    }
+
+    #[test]
+    fn fallback_builders_strip_optional_portal_fields() {
+        let dev_opts = build_select_devices_opts("t_dev", false, None);
+        assert!(!dev_opts.contains_key("persist_mode"));
+        assert!(!dev_opts.contains_key("restore_token"));
+
+        let src_opts =
+            build_select_sources_opts("t_src", SessionScope::ViewOnly, false, false, None);
+        assert!(!src_opts.contains_key("cursor_mode"));
+        assert!(!src_opts.contains_key("persist_mode"));
+        assert!(!src_opts.contains_key("restore_token"));
     }
 }

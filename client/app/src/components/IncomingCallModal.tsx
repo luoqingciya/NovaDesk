@@ -1,6 +1,63 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type SyntheticEvent } from "react";
 import { MESSAGES, type Locale } from "../i18n";
 import type { SessionScope } from "../types/session";
+
+let cachedDisplayTransitionSupport: boolean | undefined;
+
+function canTransitionDisplay(): boolean {
+  if (cachedDisplayTransitionSupport !== undefined) {
+    return cachedDisplayTransitionSupport;
+  }
+  if (
+    typeof window === "undefined" ||
+    typeof document === "undefined" ||
+    !window.CSS?.supports?.("transition-behavior", "allow-discrete") ||
+    !document.body
+  ) {
+    return false;
+  }
+  const probe = document.createElement("div");
+  probe.style.cssText =
+    "transition: display 1s allow-discrete !important; display: block;";
+  document.body.appendChild(probe);
+  void getComputedStyle(probe).display;
+  probe.style.display = "none";
+  cachedDisplayTransitionSupport = getComputedStyle(probe).display === "block";
+  probe.remove();
+  return cachedDisplayTransitionSupport;
+}
+
+function supportsTopLayerExit(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Boolean(window.CSS?.supports?.("overlay", "auto")) &&
+    canTransitionDisplay()
+  );
+}
+
+async function closeTopLayerDialog(dialog: HTMLDialogElement): Promise<void> {
+  if (!dialog.open) {
+    dialog.removeAttribute("data-closing");
+    return;
+  }
+  if (!supportsTopLayerExit() && typeof dialog.getAnimations === "function") {
+    dialog.setAttribute("data-closing", "");
+    const animations = dialog.getAnimations({ subtree: true });
+    if (animations.length > 0) {
+      await Promise.race([
+        Promise.allSettled(animations.map((a) => a.finished)),
+        new Promise<void>((resolve) => setTimeout(resolve, 260)),
+      ]);
+    }
+    if (!dialog.hasAttribute("data-closing")) {
+      return;
+    }
+    dialog.removeAttribute("data-closing");
+  }
+  if (dialog.open) {
+    dialog.close();
+  }
+}
 
 interface IncomingCallModalProps {
   open: boolean;
@@ -38,10 +95,13 @@ export function IncomingCallModal({
     if (!dialog) {
       return;
     }
-    if (open && !dialog.open) {
-      dialog.showModal();
-    } else if (!open && dialog.open) {
-      dialog.close();
+    if (open) {
+      dialog.removeAttribute("data-closing");
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else if (dialog.open) {
+      void closeTopLayerDialog(dialog);
     }
   }, [open]);
 
@@ -62,7 +122,15 @@ export function IncomingCallModal({
     }
     const rv = dialog.returnValue;
     dialog.returnValue = "";
+    dialog.removeAttribute("data-closing");
     if (open && !isBusy && (rv === "" || rv === "reject")) {
+      triggerAction(() => onReject(sessionId));
+    }
+  };
+
+  const handleCancel = (e: SyntheticEvent<HTMLDialogElement>) => {
+    e.preventDefault();
+    if (!isBusy) {
       triggerAction(() => onReject(sessionId));
     }
   };
@@ -70,10 +138,34 @@ export function IncomingCallModal({
   return (
     <dialog
       ref={dialogRef}
+      className="uu-incoming-dialog"
       aria-labelledby="incoming-call-title"
       onClose={handleClose}
+      onCancel={handleCancel}
     >
-      <h1 id="incoming-call-title">{t.incomingDialogTitle}</h1>
+      <div className="uu-dialog-head">
+        <span className="uu-dialog-badge" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <rect
+              x="2"
+              y="4"
+              width="20"
+              height="13"
+              rx="2"
+              stroke="currentColor"
+              strokeWidth="2"
+            />
+            <path
+              d="M8 21h8M12 8v5M9.5 10.5 12 8l2.5 2.5"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </span>
+        <h1 id="incoming-call-title">{t.incomingDialogTitle}</h1>
+      </div>
       <p>
         {body.prefix}
         <strong>{callerId}</strong>
