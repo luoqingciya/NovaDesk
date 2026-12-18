@@ -46,8 +46,9 @@ fn save_device(
 fn remove_device(
     state: State<'_, Arc<AppState>>,
     device_id: String,
+    recent: Option<bool>,
 ) -> Result<ClientSnapshot, String> {
-    state.remove_device_sync(&device_id)
+    state.remove_device_sync(&device_id, recent.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -334,6 +335,7 @@ pub fn open_remote_viewer_window(app: &AppHandle, title: &str) -> Result<(), Str
         tauri::WebviewUrl::App("index.html?view=remote".into()),
     )
     .title(title)
+    .decorations(false)
     .inner_size(1200.0, 760.0)
     .min_inner_size(640.0, 420.0)
     .center()
@@ -497,7 +499,7 @@ mod tests {
         assert_eq!(snap.saved_devices.len(), 1);
         assert_eq!(snap.saved_devices[0].alias, "Home Desktop");
 
-        let snap = state.remove_device_sync("123456789").unwrap();
+        let snap = state.remove_device_sync("123456789", false).unwrap();
         assert!(snap.saved_devices.is_empty());
 
         // Remote input and soft keyboard must reject when not in an active control session

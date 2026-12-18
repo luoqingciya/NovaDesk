@@ -52,7 +52,7 @@ func LoadFromEnv(defaultAddr string) Config {
 		VoucherVerifyKeyFile:  os.Getenv("NOVADESK_VOUCHER_VERIFY_KEY_FILE"),
 		PairWaitTimeout:       durationEnvOrDefault("NOVADESK_PAIR_WAIT_TIMEOUT", 15*time.Second),
 		RelayMaxBytesPerSec:   int64EnvOrDefault("NOVADESK_RELAY_MAX_BYTES_PER_SEC", 20*1024*1024),
-		Version:               envOrDefault("NOVADESK_VERSION", "0.1.0-Alpha.8"),
+		Version:               envOrDefault("NOVADESK_VERSION", "0.1.0-Alpha.9"),
 	}
 }
 

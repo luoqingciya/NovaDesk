@@ -79,7 +79,6 @@ export interface Messages {
   trayTitle: string;
   trayCloseToggle: string;
   trayHideBtn: string;
-  localCardAria: string;
   localDevice: (id: string) => string;
   copyIdBtn: string;
   copiedIdBtn: string;
@@ -93,7 +92,7 @@ export interface Messages {
   thisDeviceHeading: string;
   connectHeading: string;
   remoteIdLabel: string;
-  remoteIdPlaceholder: string;
+  editConnection: string;
   remoteIdHint: string;
   requestControlBtn: string;
   requestViewOnlyBtn: string;
@@ -105,6 +104,56 @@ export interface Messages {
   addDeviceAliasLabel: string;
   addDeviceAliasPlaceholder: string;
   saveDeviceBtn: string;
+  cancel: string;
+  confirmRemove: string;
+  savedHint: string;
+  invalidId: string;
+  selfCall: string;
+  copyError: string;
+  recent: string;
+  emptyRecent: string;
+  recentHint: string;
+  searchDevices: string;
+  nothingFound: string;
+  rename: string;
+  pin: string;
+  unpin: string;
+  favorite: string;
+  lastConnected: string;
+  removeRecent: string;
+  mode: string;
+  controlMode: string;
+  pasteHint: string;
+  pasted: string;
+  waiting: string;
+  editRetry: string;
+  retry: string;
+  startSession: string;
+  unsaved: string;
+  discard: string;
+  savedNotice: string;
+  theme: string;
+  system: string;
+  light: string;
+  dark: string;
+  narrowNav: string;
+  wideNav: string;
+  details: string;
+  controlCenter: string;
+  primaryDisplay: string;
+  maximize: string;
+  restore: string;
+  performance: string;
+  elapsed: string;
+  closePanel: string;
+  windowFailed: string;
+  closeWindow: string;
+  frameTime: string;
+  viewerPin: string;
+  viewerUnpin: string;
+  logSearch: string;
+  errorsOnly: string;
+  removePassword: string;
   emptySavedDevices: string;
   selectDeviceBtn: (id: string) => string;
   quickConnectBtn: string;
@@ -213,13 +262,7 @@ export interface Messages {
   saveAuthConfigBtn: string;
   clearPermanentPwBtn: string;
   rejectReasonText: (reason: string) => string;
-  controllableDevicesTitle: string;
-  allDevicesBtn: string;
-  onlineDevicesSection: (n: number) => string;
   deviceOnlineBadge: string;
-  deviceSavedBadge: string;
-  sidebarGroupDevices: string;
-  sidebarGroupAssist: string;
   controllingBannerBadge: string;
   beingControlledBannerBadge: string;
   controllingBannerDesc: string;
@@ -648,7 +691,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     mobileNavAria: "移动端分页导航",
     dismissErrorAria: "关闭错误提示",
     authorizingShareText: "正在等待系统屏幕共享授权…",
-    titleDevices: "我的设备与快速连接",
+    titleDevices: "我的设备",
     titleSession: "远程桌面控制台",
     titleSettings: "服务器与设备设置",
     titleLogs: "运行与安全审计日志",
@@ -659,7 +702,6 @@ export const MESSAGES: Record<Locale, Messages> = {
     trayTitle: "系统托盘",
     trayCloseToggle: "关闭窗口时驻留托盘",
     trayHideBtn: "隐藏到托盘",
-    localCardAria: "本机设备身份",
     localDevice: (id) => `本机识别码：${id}`,
     copyIdBtn: "复制识别码",
     copiedIdBtn: "已复制",
@@ -667,29 +709,79 @@ export const MESSAGES: Record<Locale, Messages> = {
     controllerState: (enabled) => `控制能力：${enabled ? "已启用" : "已禁用"}`,
     hostState: (canHost) => `被控能力：${canHost ? "允许被控" : "仅控制端"}`,
     statusStripAria: "设备状态",
-    platformBadge: (p) => `平台：${PLATFORM_NAMES["zh-CN"][p]}`,
-    signalStatusBadge: (s) => `信令：${formatSignalState("zh-CN", s)}`,
+    platformBadge: (p) => PLATFORM_NAMES["zh-CN"][p],
+    signalStatusBadge: (s) => `信令服务器${formatSignalState("zh-CN", s)}`,
     pathBadge: (path, endpoint) =>
       `链路：${formatConnectionPathLabel("zh-CN", path, endpoint)}`,
-    thisDeviceHeading: "本机设备身份",
+    thisDeviceHeading: "本机设备",
     connectHeading: "连接远程设备",
     remoteIdLabel: "输入对端设备识别码",
-    remoteIdPlaceholder: "例如 482 910 374",
+    editConnection: "修改连接信息",
     remoteIdHint: "输入对端 4-64 位识别码发起连接；被控端确认授权后立即建立端到端通道。",
     requestControlBtn: "请求远程控制",
-    requestViewOnlyBtn: "仅观看模式",
+    requestViewOnlyBtn: "仅查看",
     offlineHintBanner:
       "未连接到信令服务器，请在「设置」中配置地址。",
-    savedDevicesHeading: "我的设备列表",
+    savedDevicesHeading: "常用设备",
     addDeviceHeading: "添加常用设备",
     addDeviceIdLabel: "设备识别码",
     addDeviceIdPlaceholder: "输入 4-64 位设备码",
     addDeviceAliasLabel: "设备备注名",
     addDeviceAliasPlaceholder: "例如 办公室电脑",
     saveDeviceBtn: "保存设备",
+    cancel: "取消",
+    confirmRemove: "确认移除",
+    savedHint: "添加常用设备，下次可直接连接。",
+    invalidId: "设备识别码需为 4–64 位，可包含字母、数字、下划线和短横线。",
+    selfCall: "无法连接到本机，请输入其他设备的识别码。",
+    copyError: "复制失败，请检查剪贴板权限。",
+    recent: "最近连接",
+    emptyRecent: "暂无成功连接的设备",
+    recentHint: "成功连接后，最近使用的设备会显示在这里。",
+    searchDevices: "搜索备注或识别码",
+    nothingFound: "没有匹配的结果",
+    rename: "修改备注",
+    pin: "置顶",
+    unpin: "取消置顶",
+    favorite: "添加到常用设备",
+    lastConnected: "上次连接",
+    removeRecent: "移除连接记录",
+    mode: "连接模式",
+    controlMode: "远程控制",
+    pasteHint: "可粘贴识别码或完整连接信息",
+    pasted: "已填入识别码和密码，请核对后连接",
+    waiting: "正在发起请求…",
+    editRetry: "重新输入密码",
+    retry: "重新连接",
+    startSession: "前往连接",
+    unsaved: "有未保存的更改",
+    discard: "撤销更改",
+    savedNotice: "设置已保存",
+    theme: "外观主题",
+    system: "跟随系统",
+    light: "浅色",
+    dark: "深色",
+    narrowNav: "收起侧栏",
+    wideNav: "展开侧栏",
+    details: "连接详情",
+    controlCenter: "控制中心",
+    primaryDisplay: "显示屏 1（主显示器）",
+    maximize: "最大化",
+    restore: "还原",
+    performance: "性能浮窗",
+    elapsed: "连接时长",
+    closePanel: "关闭面板",
+    windowFailed: "无法执行窗口操作",
+    closeWindow: "关闭窗口（保持连接）",
+    frameTime: "解码",
+    viewerPin: "固定控制中心",
+    viewerUnpin: "取消固定控制中心",
+    logSearch: "搜索日志",
+    errorsOnly: "仅错误和警告",
+    removePassword: "确认清除长期密码",
     emptySavedDevices: "暂无保存的设备。",
     selectDeviceBtn: (id) => `选中 ${id}`,
-    quickConnectBtn: "立即控制",
+    quickConnectBtn: "连接",
     removeDeviceBtn: "移除",
     sessionHeading: "远程会话",
     idleStageText: "暂无活动会话 — 发起连接或等待接入。",
@@ -780,7 +872,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     hidePasswordBtn: "隐藏",
     copyPasswordBtn: "复制密码",
     copiedPasswordBtn: "已复制密码",
-    copyCredentialsBtn: "复制识别码+密码",
+    copyCredentialsBtn: "复制识别码和密码",
     copiedCredentialsBtn: "已复制识别码和密码",
     refreshOtpBtn: "刷新密码",
     permanentPwSetChip: "长期密码：已启用",
@@ -814,13 +906,7 @@ export const MESSAGES: Record<Locale, Messages> = {
           return `连接未获批准（${reason}）。`;
       }
     },
-    controllableDevicesTitle: "可控设备",
-    allDevicesBtn: "全部设备",
-    onlineDevicesSection: (n) => `常用设备 ${n}`,
     deviceOnlineBadge: "在线",
-    deviceSavedBadge: "已保存",
-    sidebarGroupDevices: "我的设备",
-    sidebarGroupAssist: "远程协助",
     controllingBannerBadge: "远控中",
     beingControlledBannerBadge: "被控中",
     controllingBannerDesc: "本机正在控制此电脑",
@@ -860,7 +946,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     mobileNavAria: "Mobile pagination navigation",
     dismissErrorAria: "Dismiss error",
     authorizingShareText: "Waiting for system screen sharing authorization...",
-    titleDevices: "My Devices & Quick Connect",
+    titleDevices: "My Devices",
     titleSession: "Remote Desktop Console",
     titleSettings: "Server & Device Settings",
     titleLogs: "Runtime & Security Audit Log",
@@ -871,7 +957,6 @@ export const MESSAGES: Record<Locale, Messages> = {
     trayTitle: "System Tray",
     trayCloseToggle: "Minimize to tray on close",
     trayHideBtn: "Hide to Tray",
-    localCardAria: "Local device identity",
     localDevice: (id) => `Device ID: ${id}`,
     copyIdBtn: "Copy ID",
     copiedIdBtn: "Copied",
@@ -879,14 +964,14 @@ export const MESSAGES: Record<Locale, Messages> = {
     controllerState: (enabled) => `Controller: ${enabled ? "Enabled" : "Disabled"}`,
     hostState: (canHost) => `Host: ${canHost ? "Enabled" : "Controller-Only"}`,
     statusStripAria: "Device status",
-    platformBadge: (p) => `Platform: ${PLATFORM_NAMES["en-US"][p]}`,
-    signalStatusBadge: (s) => `Signaling: ${formatSignalState("en-US", s)}`,
+    platformBadge: (p) => PLATFORM_NAMES["en-US"][p],
+    signalStatusBadge: (s) => `Server ${formatSignalState("en-US", s)}`,
     pathBadge: (path, endpoint) =>
       `Path: ${formatConnectionPathLabel("en-US", path, endpoint)}`,
     thisDeviceHeading: "This Device",
     connectHeading: "Connect to Remote Device",
     remoteIdLabel: "Remote Device ID",
-    remoteIdPlaceholder: "e.g. 482 910 374",
+    editConnection: "Edit connection",
     remoteIdHint: "Enter a 4–64 character peer Device ID; peer approval is required before streaming.",
     requestControlBtn: "Request Control",
     requestViewOnlyBtn: "View-Only",
@@ -899,6 +984,56 @@ export const MESSAGES: Record<Locale, Messages> = {
     addDeviceAliasLabel: "Alias",
     addDeviceAliasPlaceholder: "e.g. Office Workstation",
     saveDeviceBtn: "Save Device",
+    cancel: "Cancel",
+    confirmRemove: "Confirm removal",
+    savedHint: "Add a device for quick access next time.",
+    invalidId: "Use 4–64 letters, numbers, underscores or hyphens for the device ID.",
+    selfCall: "Enter a different device ID to connect.",
+    copyError: "Copy failed. Check clipboard permissions.",
+    recent: "Recent",
+    emptyRecent: "No successful connections yet",
+    recentHint: "Devices appear here after you connect.",
+    searchDevices: "Search by alias or ID",
+    nothingFound: "No matches found",
+    rename: "Edit alias",
+    pin: "Pin",
+    unpin: "Unpin",
+    favorite: "Save to devices",
+    lastConnected: "Last connected",
+    removeRecent: "Remove from recent",
+    mode: "Connection mode",
+    controlMode: "Control",
+    pasteHint: "Paste an ID or ID with password",
+    pasted: "ID and password filled. Check before connecting.",
+    waiting: "Sending request…",
+    editRetry: "Re-enter password",
+    retry: "Try again",
+    startSession: "Start a connection",
+    unsaved: "Unsaved changes",
+    discard: "Discard changes",
+    savedNotice: "Settings saved",
+    theme: "Appearance",
+    system: "System",
+    light: "Light",
+    dark: "Dark",
+    narrowNav: "Collapse sidebar",
+    wideNav: "Expand sidebar",
+    details: "Connection details",
+    controlCenter: "Control center",
+    primaryDisplay: "Display 1 (Primary)",
+    maximize: "Maximize",
+    restore: "Restore",
+    performance: "Performance overlay",
+    elapsed: "Session duration",
+    closePanel: "Close panel",
+    windowFailed: "Window action unavailable",
+    closeWindow: "Close window (keep session active)",
+    frameTime: "Decode",
+    viewerPin: "Pin control center",
+    viewerUnpin: "Unpin control center",
+    logSearch: "Search activity",
+    errorsOnly: "Errors and warnings",
+    removePassword: "Confirm password removal",
     emptySavedDevices: "No saved devices yet.",
     selectDeviceBtn: (id) => `Select ${id}`,
     quickConnectBtn: "Connect",
@@ -1027,13 +1162,7 @@ export const MESSAGES: Record<Locale, Messages> = {
           return `Connection rejected by peer (${reason}).`;
       }
     },
-    controllableDevicesTitle: "Controllable Devices",
-    allDevicesBtn: "All Devices",
-    onlineDevicesSection: (n) => `Saved Devices ${n}`,
     deviceOnlineBadge: "Online",
-    deviceSavedBadge: "Saved",
-    sidebarGroupDevices: "My Devices",
-    sidebarGroupAssist: "Remote Assist",
     controllingBannerBadge: "Controlling",
     beingControlledBannerBadge: "Sharing",
     controllingBannerDesc: "Controlling this device",

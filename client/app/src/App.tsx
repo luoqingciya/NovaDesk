@@ -1,7 +1,14 @@
+import {
+  ArrowRight, Check, Copy, Eye, EyeOff, History, Laptop, Monitor,
+  MonitorSmartphone, MousePointer2, PanelLeftClose, PanelLeftOpen, RefreshCw, Settings, ShieldCheck,
+  LoaderCircle, Sun,
+} from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { flushSync } from "react-dom";
 import appIcon from "./assets/novadesk-icon.png";
-import { createClientBridge, type ClientBridge } from "./api/clientBridge";
+import { createClientBridge, isValidDeviceId, type ClientBridge } from "./api/clientBridge";
+import { DeviceLibrary, formatGroupedDeviceId } from "./components/DeviceLibrary";
+import { useAppearance } from "./components/useAppearance";
 import { IncomingCallModal } from "./components/IncomingCallModal";
 import { RemoteCanvas } from "./components/RemoteCanvas";
 import { RemoteViewerWindow } from "./components/RemoteViewerWindow";
@@ -19,13 +26,6 @@ type WorkspaceTab = "devices" | "session" | "settings" | "logs";
 type LogLevel = "error" | "warn" | "success" | "info";
 
 const TAB_ORDER: WorkspaceTab[] = ["devices", "session", "settings", "logs"];
-
-const THUMB_THEMES = [
-  "linear-gradient(135deg, #0b5ed7 0%, #1d8cf8 55%, #38bdf8 100%)",
-  "linear-gradient(135deg, #27345b 0%, #435585 52%, #7e6b9c 100%)",
-  "linear-gradient(135deg, #0f766e 0%, #0ea5e9 60%, #6366f1 100%)",
-  "linear-gradient(135deg, #312e81 0%, #4f46e5 55%, #06b6d4 100%)",
-];
 
 function classifyLogEntry(entry: string): LogLevel {
   const lower = entry.toLowerCase();
@@ -56,13 +56,6 @@ function classifyLogEntry(entry: string): LogLevel {
     return "success";
   }
   return "info";
-}
-
-function formatGroupedDeviceId(id: string): string {
-  if (/^\d{9}$/.test(id)) {
-    return `${id.slice(0, 3)} ${id.slice(3, 6)} ${id.slice(6, 9)}`;
-  }
-  return id;
 }
 
 function formatSignalHost(signalUrl: string): string {
@@ -105,29 +98,41 @@ export function App({
   const [requirePwDraft, setRequirePwDraft] = useState(false);
   const [permanentPwInput, setPermanentPwInput] = useState("");
   const [showPermanentPwInput, setShowPermanentPwInput] = useState(false);
-  const [newDeviceId, setNewDeviceId] = useState("");
-  const [newDeviceAlias, setNewDeviceAlias] = useState("");
+  const [scope, setScope] = useState<SessionScope>("control");
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [logQuery, setLogQuery] = useState("");
+  const [issuesOnly, setIssuesOnly] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [saving, setSaving] = useState(false);
+  const { theme, compact, changeTheme, toggleCompact } = useAppearance();
+  const [lastOutbound, setLastOutbound] = useState<{ sessionId: string; id: string; scope: SessionScope } | null>(null);
+  const focusOnReturn = useRef("");
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const notify = (message: string) => {
+    if (timer.current) clearTimeout(timer.current);
+    setNotice(message);
+    timer.current = setTimeout(() => setNotice(""), 2400);
+  };
+  useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
   const [serverUrlInput, setServerUrlInput] = useState("");
   const [localIdInput, setLocalIdInput] = useState("");
   const [softKeyText, setSoftKeyText] = useState("");
   const [copiedId, setCopiedId] = useState(false);
-  const [savedCollapsed, setSavedCollapsed] = useState(false);
-  const [settingsSubTab, setSettingsSubTab] = useState<
+  const [refreshed, setRefreshed] = useState(false);
+  const [calling, setCalling] = useState(false);
+  const [settingsSubTab, setSettingsTab] = useState<
     "all" | "general" | "security" | "network"
   >("all");
-  const [isNarrowViewport, setIsNarrowViewport] = useState(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-      return false;
-    }
-    return window.matchMedia("(max-width: 860px)").matches;
-  });
+  const setSettingsSubTab = (tab: typeof settingsSubTab) => {
+    setShowPermanentPwInput(false);
+    setConfirmClear(false);
+    setSettingsTab(tab);
+  };
   const [error, setError] = useState<string | null>(null);
 
   const isRemoteWindow = detectRemoteViewerMode();
   const activeTabRef = useRef<WorkspaceTab>("devices");
   activeTabRef.current = activeTab;
-  const savedDevicesSectionRef = useRef<HTMLElement | null>(null);
-
   const t = MESSAGES[locale];
 
   const navigateTab = useCallback((nextTab: WorkspaceTab) => {
@@ -143,6 +148,10 @@ export function App({
       typeof window !== "undefined" &&
       window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
     const apply = () => {
+      setShowHostOtp(false);
+      setShowPeerPassword(false);
+      setShowPermanentPwInput(false);
+      setConfirmClear(false);
       setTransitionDir(dir);
       setActiveTab(nextTab);
     };
@@ -160,17 +169,11 @@ export function App({
   }, []);
 
   useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-      return;
+    if (activeTab === "devices" && focusOnReturn.current) {
+      document.getElementById(focusOnReturn.current)?.focus();
+      focusOnReturn.current = "";
     }
-    const mq = window.matchMedia("(max-width: 860px)");
-    const onChange = () => setIsNarrowViewport(mq.matches);
-    onChange();
-    mq.addEventListener?.("change", onChange);
-    return () => {
-      mq.removeEventListener?.("change", onChange);
-    };
-  }, []);
+  }, [activeTab]);
 
   useEffect(() => {
     if (typeof document !== "undefined") {
@@ -263,10 +266,6 @@ export function App({
     try {
       const next = await fn();
       setSnapshot(next);
-      setServerUrlInput(next.signal_url);
-      setLocalIdInput(next.local_device_id);
-      setOtpEnabledDraft(next.host_auth.one_time_password_enabled);
-      setRequirePwDraft(next.host_auth.require_password);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -278,37 +277,14 @@ export function App({
     void runAction(() => bridge.setLocale(nextLocale));
   };
 
-  const handleCopyLocalId = async (id: string) => {
+  const copyText = async (text: string, setCopied: (value: boolean) => void) => {
     try {
-      await navigator.clipboard?.writeText(id);
-      setCopiedId(true);
-      setTimeout(() => setCopiedId(false), 1800);
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      notify(t.copiedIdBtn);
+      setTimeout(() => setCopied(false), 1800);
     } catch {
-      // Clipboard unavailable in restricted contexts
-    }
-  };
-
-  const handleCopyOtp = async (otp: string) => {
-    if (!otp) {
-      return;
-    }
-    try {
-      await navigator.clipboard?.writeText(otp);
-      setCopiedOtp(true);
-      setTimeout(() => setCopiedOtp(false), 1800);
-    } catch {
-      // Clipboard unavailable in restricted contexts
-    }
-  };
-
-  const handleCopyCredentials = async (id: string, otp: string) => {
-    try {
-      const text = otp ? `${formatGroupedDeviceId(id)} (${otp})` : id;
-      await navigator.clipboard?.writeText(text);
-      setCopiedBundle(true);
-      setTimeout(() => setCopiedBundle(false), 1800);
-    } catch {
-      // Clipboard unavailable in restricted contexts
+      setError(t.copyError);
     }
   };
 
@@ -336,7 +312,7 @@ export function App({
   }
 
   const { session, capabilities } = snapshot;
-  const isIdle = session.kind === "idle" || session.kind === "ended";
+  const isIdle = !calling && (session.kind === "idle" || session.kind === "ended");
   const isIncoming = session.kind === "incoming";
   const isDesktop = capabilities.platform !== "android";
 
@@ -375,54 +351,87 @@ export function App({
     );
   }
 
-  const startOutboundCall = (targetId: string, scope: SessionScope) => {
-    const pw = peerPasswordInput;
-    void runAction(async () => {
-      const next = await bridge.startCall(targetId, scope, pw);
+  const passwordRejected = snapshot.last_reject_reason === "invalid_password" ||
+    snapshot.last_reject_reason === "password_required";
+  const networkDirty = serverUrlInput !== snapshot.signal_url || localIdInput !== snapshot.local_device_id;
+  const securityDirty = otpEnabledDraft !== snapshot.host_auth.one_time_password_enabled ||
+    requirePwDraft !== snapshot.host_auth.require_password || !!permanentPwInput;
+  const logs = activeTab === "logs" ? snapshot.activity_log.map(entry => ({
+    level: classifyLogEntry(entry), text: formatLogEntry(entry, locale),
+  })).filter(item => (!issuesOnly || item.level === "warn" || item.level === "error") &&
+    item.text.toLowerCase().includes(logQuery.trim().toLowerCase())) : [];
+  const currentId = peerIdInput.replace(/\s/g, "");
+  const changePeer = (id: string) => {
+    if (id.replace(/\s/g, "") !== currentId) {
       setPeerPasswordInput("");
-      return next;
-    });
+      setShowPeerPassword(false);
+    }
+    if (error === t.invalidId || error === t.selfCall) setError(null);
+    setPeerIdInput(id);
   };
 
-  const handleCallSubmit = (e: FormEvent, scope: SessionScope) => {
+  const startOutboundCall = (id: string, scope: SessionScope) => {
+    const target = id.replace(/\s/g, "");
+    if (!isIdle || !snapshot.online) return;
+    if (!isValidDeviceId(target) || target === snapshot.local_device_id) {
+      setError(target === snapshot.local_device_id ? t.selfCall : t.invalidId);
+      document.getElementById("peer-id-input")?.focus();
+      return;
+    }
+    setCalling(true);
+    changePeer(target);
+    void runAction(async () => {
+      const next = await bridge.startCall(target, scope, target === currentId ? peerPasswordInput : "");
+      if (next.session.kind === "calling") {
+        setLastOutbound({ sessionId: next.session.session_id, id: target, scope });
+      }
+      setPeerPasswordInput("");
+      setShowPeerPassword(false);
+      return next;
+    }).finally(() => setCalling(false));
+  };
+
+  const handleCallSubmit = (e: FormEvent) => {
     e.preventDefault();
     startOutboundCall(peerIdInput, scope);
   };
 
+  const saveSettings = (fn: () => Promise<ClientSnapshot>) => {
+    if (saving) return;
+    setSaving(true);
+    void runAction(async () => {
+      const next = await fn();
+      notify(t.savedNotice);
+      return next;
+    }).finally(() => setSaving(false));
+  };
+
   const handleHostAuthSaveSubmit = (e: FormEvent) => {
     e.preventDefault();
-    void runAction(async () => {
+    saveSettings(async () => {
       const next = await bridge.updateHostAuthConfig({
         oneTimePasswordEnabled: otpEnabledDraft,
         requirePassword: requirePwDraft,
         permanentPassword: permanentPwInput,
         clearPermanentPassword: false,
       });
+      setOtpEnabledDraft(next.host_auth.one_time_password_enabled);
+      setRequirePwDraft(next.host_auth.require_password);
       setPermanentPwInput("");
-      return next;
-    });
-  };
-
-  const handleSaveDeviceSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    const id = newDeviceId.trim();
-    const alias = newDeviceAlias.trim();
-    if (!id) {
-      return;
-    }
-    void runAction(async () => {
-      const next = await bridge.saveDevice(id, alias);
-      setNewDeviceId("");
-      setNewDeviceAlias("");
+      setShowPermanentPwInput(false);
+      setConfirmClear(false);
       return next;
     });
   };
 
   const handleServerSaveSubmit = (e: FormEvent) => {
     e.preventDefault();
-    void runAction(() =>
-      bridge.updateServerConfig(serverUrlInput, localIdInput),
-    );
+    saveSettings(async () => {
+      const next = await bridge.updateServerConfig(serverUrlInput, localIdInput);
+      setServerUrlInput(next.signal_url);
+      setLocalIdInput(next.local_device_id);
+      return next;
+    });
   };
 
   const viewTitle =
@@ -593,8 +602,9 @@ export function App({
   };
 
   return (
-    <div className="uu-shell">
-      <header className="uu-mobile-topbar">
+    <div className={compact ? "uu-shell compact" : "uu-shell"}>
+      {notice && <div className="toast" role="status"><Check size={17} />{notice}</div>}
+      <header inert={showPopupOverlay} className="uu-mobile-topbar">
         <div className="uu-mobile-brand">
           <div className="uu-brand-mark uu-mobile-mark" aria-hidden="true">
             <img
@@ -633,7 +643,7 @@ export function App({
         </div>
       </header>
 
-      <aside className="uu-sidebar" aria-label={t.sidebarAria}>
+      <aside inert={showPopupOverlay} className="uu-sidebar" aria-label={t.sidebarAria}>
         <div className="uu-brand">
           <div className="uu-brand-mark" aria-hidden="true">
             <img
@@ -644,150 +654,62 @@ export function App({
               className="uu-brand-logo"
             />
           </div>
-          <div>
-            <div className="uu-brand-title">NovaDesk</div>
-            <div className="uu-brand-ver tabular">{t.brandSubtitle}</div>
-          </div>
-        </div>
-
-        <div className="uu-lang-switch" role="group" aria-label={t.langGroupAria}>
-          <button
-            type="button"
-            className={locale === "zh-CN" ? "primary" : undefined}
-            aria-pressed={locale === "zh-CN"}
-            onClick={() => handleLocaleChange("zh-CN")}
-          >
-            {t.langZh}
-          </button>
-          <button
-            type="button"
-            className={locale === "en-US" ? "primary" : undefined}
-            aria-pressed={locale === "en-US"}
-            onClick={() => handleLocaleChange("en-US")}
-          >
-            {t.langEn}
-          </button>
+          <div className="uu-brand-title">NovaDesk</div>
         </div>
 
         <nav className="uu-nav">
-          <div className="uu-nav-group">
-            <div className="uu-nav-group-label">{t.sidebarGroupDevices}</div>
-            <button
-              type="button"
-              className="uu-nav-item"
-              aria-current={activeTab === "devices" ? "page" : undefined}
-              onClick={() => navigateTab("devices")}
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <rect x="2" y="4" width="20" height="13" rx="2" stroke="currentColor" strokeWidth="2" />
-                <path d="M8 21h8" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-              </svg>
-              <span>{t.navDevices}</span>
+          {([
+            ["devices", MonitorSmartphone, t.navDevices],
+            ["session", Monitor, t.navSession],
+            ["logs", History, t.navLogs],
+            ["settings", Settings, t.navSettings],
+          ] as const).map(([tab, Icon, label]) => (
+            <button key={tab} type="button" className="uu-nav-item" aria-label={label} title={label}
+              aria-current={activeTab === tab ? "page" : undefined}
+              onClick={() => navigateTab(tab)}>
+              <Icon size={19} />
+              <span>{label}</span>
+              {tab === "session" && hasLiveSession && <span className="uu-nav-live-dot" />}
             </button>
-            {snapshot.saved_devices.map((dev) => {
-              const isSelected = peerIdInput === dev.id && activeTab === "devices";
-              const isCurrentSession =
-                session.kind === "active" && session.peer_id === dev.id;
-              return (
-                <button
-                  key={dev.id}
-                  type="button"
-                  className={`uu-nav-device-item${isSelected || isCurrentSession ? " is-selected" : ""}`}
-                  onClick={() => {
-                    setPeerIdInput(dev.id);
-                    navigateTab("devices");
-                  }}
-                >
-                  <span
-                    className={`uu-dot ${isCurrentSession || snapshot.online ? "is-online" : "is-offline"}`}
-                    aria-hidden="true"
-                  />
-                  <span className="uu-nav-device-label">
-                    {dev.alias ? `${dev.alias} · ${dev.id}` : dev.id}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="uu-nav-group">
-            <div className="uu-nav-group-label">{t.sidebarGroupAssist}</div>
-            <button
-              type="button"
-              className="uu-nav-item"
-              aria-current={activeTab === "session" ? "page" : undefined}
-              onClick={() => navigateTab("session")}
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <path d="M5 12h14M13 6l6 6-6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-              <span>{t.navSession}</span>
-              {hasLiveSession && <span className="uu-nav-live-dot" aria-hidden="true" />}
-            </button>
-            <button
-              type="button"
-              className="uu-nav-item"
-              aria-current={activeTab === "logs" ? "page" : undefined}
-              onClick={() => navigateTab("logs")}
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-              </svg>
-              <span>{t.navLogs}</span>
-            </button>
-          </div>
+          ))}
         </nav>
-
         <div className="uu-sidebar-footer">
-          <section className="uu-local-card" aria-label={t.localCardAria}>
-            <div className="uu-local-title">
-              <span className={dotClass} aria-hidden="true" />
-              <span className="tabular">{t.localDevice(snapshot.local_device_id)}</span>
-            </div>
-            <div className="uu-local-meta tabular">
-              {t.keyFingerprint} <code>{snapshot.device_fingerprint}</code>
-            </div>
-            <div className="uu-local-meta">
-              <span>{t.controllerState(capabilities.can_control)}</span>
-              <span> · </span>
-              <span>{t.hostState(capabilities.can_host)}</span>
-            </div>
-            <div className="actions">
-              <button
-                type="button"
-                onClick={() => void handleCopyLocalId(snapshot.local_device_id)}
-              >
-                {copiedId ? t.copiedIdBtn : t.copyIdBtn}
-              </button>
-            </div>
-          </section>
-
-          <div className="uu-sidebar-divider" aria-hidden="true" />
-
-          <button
-            type="button"
-            className="uu-nav-item uu-sidebar-settings-btn"
-            aria-current={activeTab === "settings" ? "page" : undefined}
-            onClick={() => navigateTab("settings")}
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="2" />
-              <path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1l2.1-2.1M17 7l2.1-2.1" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-            </svg>
-            <span>{t.navSettings}</span>
-          </button>
+          <button className="collapse-nav icon-action" title={compact ? t.wideNav : t.narrowNav}
+            onClick={toggleCompact}>{compact ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}</button>
+          <details className="device-details">
+            <summary><Laptop size={18} />{t.platformBadge(capabilities.platform)}</summary>
+            <div>{t.localDevice(snapshot.local_device_id)}</div>
+            <div>{t.keyFingerprint} <code>{snapshot.device_fingerprint}</code></div>
+            <div>{t.controllerState(capabilities.can_control)}</div>
+            <div>{t.hostState(capabilities.can_host)}</div>
+            {isDesktop && <div>{snapshot.host_auth.require_password ? t.requirePwChip : t.allowPromptChip}</div>}
+          </details>
+          <div className="uu-lang-switch" role="group" aria-label={t.langGroupAria}>
+            <button
+              type="button"
+              className={locale === "zh-CN" ? "primary" : undefined}
+              aria-pressed={locale === "zh-CN"}
+              onClick={() => handleLocaleChange("zh-CN")}
+            >
+              {t.langZh}
+            </button>
+            <button
+              type="button"
+              className={locale === "en-US" ? "primary" : undefined}
+              aria-pressed={locale === "en-US"}
+              onClick={() => handleLocaleChange("en-US")}
+            >
+              {t.langEn}
+            </button>
+          </div>
         </div>
       </aside>
 
-      <main className="uu-main">
+      <main inert={showPopupOverlay} className="uu-main">
         <div className="uu-main-inner">
           <header className="uu-header">
             <div className="uu-header-title">
-              <h1>
-                {(!isDesktop || isNarrowViewport) && activeTab === "devices"
-                  ? t.controllableDevicesTitle
-                  : viewTitle}
-              </h1>
+              <h1>{viewTitle}</h1>
             </div>
             <div className="uu-status-strip" aria-label={t.statusStripAria}>
               <span className="uu-pill uu-pill-desktop-only">
@@ -797,8 +719,7 @@ export function App({
               <span className="uu-pill uu-pill-desktop-only tabular" title={snapshot.signal_url}>
                 {signalHostLabel}
               </span>
-              <span className="uu-pill uu-pill-desktop-only">{t.platformBadge(capabilities.platform)}</span>
-              {!showPopupOverlay && (
+              {!showPopupOverlay && snapshot.connection.path !== "disconnected" && (
                 <span className={pathPillClass}>
                   {t.pathBadge(snapshot.connection.path, snapshot.connection.endpoint)}
                 </span>
@@ -844,253 +765,83 @@ export function App({
               <>
                 {isDesktop && renderDesktopActiveControllerCard()}
 
-                {snapshot.saved_devices.length > 0 && (
-                  <section
-                    ref={savedDevicesSectionRef}
-                    className="uu-saved-section"
-                    aria-labelledby="device-cards-heading"
-                  >
-                    <div className="uu-section-header">
-                      <button
-                        type="button"
-                        className="uu-collapse-btn"
-                        aria-expanded={!savedCollapsed}
-                        onClick={() => setSavedCollapsed((c) => !c)}
-                      >
-                        <h2 id="device-cards-heading" className="tabular">
-                          {t.onlineDevicesSection(snapshot.saved_devices.length)}
-                        </h2>
-                        <span className="uu-chevron" aria-hidden="true">
-                          {savedCollapsed ? "›" : "⌄"}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="uu-pill-action"
-                        onClick={() => {
-                          setSavedCollapsed(false);
-                          savedDevicesSectionRef.current?.scrollIntoView?.({
-                            behavior: "smooth",
-                            block: "start",
-                          });
-                        }}
-                      >
-                        {t.allDevicesBtn}
-                      </button>
-                    </div>
-
-                    {!savedCollapsed && (
-                      <div className="uu-split-device-grid">
-                        {snapshot.saved_devices.map((dev, index) => {
-                          const selected = peerIdInput === dev.id;
-                          const thumbBg = THUMB_THEMES[index % THUMB_THEMES.length];
-                          return (
-                            <article
-                              key={dev.id}
-                              className={`uu-split-device-card${selected ? " is-selected" : ""}`}
-                            >
-                              <div
-                                className="uu-split-thumb"
-                                style={{ background: thumbBg }}
-                              >
-                                <span className="uu-thumb-badge">
-                                  <span
-                                    className={`uu-dot ${snapshot.online ? "is-online" : "is-offline"}`}
-                                    aria-hidden="true"
-                                  />
-                                  <span>
-                                    {snapshot.online ? t.deviceOnlineBadge : t.deviceSavedBadge}
-                                  </span>
-                                </span>
-                                <div className="uu-thumb-window" aria-hidden="true" />
-                              </div>
-
-                              <div className="uu-split-body">
-                                <div className="uu-split-top">
-                                  <div className="uu-device-meta">
-                                    <div className="uu-device-name">{dev.alias}</div>
-                                    <div className="uu-device-sub tabular">{formatGroupedDeviceId(dev.id)}</div>
-                                  </div>
-                                  <button
-                                    type="button"
-                                    className="uu-chevron-btn"
-                                    aria-label={t.selectDeviceBtn(dev.id)}
-                                    disabled={!isIdle}
-                                    onClick={() => setPeerIdInput(dev.id)}
-                                  >
-                                    ›
-                                  </button>
-                                </div>
-
-                                <div className="uu-split-badges">
-                                  <span className="uu-os-badge" aria-hidden="true">
-                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
-                                      <rect x="3" y="4" width="18" height="13" rx="2" stroke="currentColor" strokeWidth="2" />
-                                      <path d="M9 20h6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                                    </svg>
-                                  </span>
-                                  <span className="uu-chip">{t.deviceSavedBadge}</span>
-                                </div>
-
-                                <div className="actions uu-split-actions">
-                                  <button
-                                    type="button"
-                                    className="primary"
-                                    disabled={!isIdle || !snapshot.online}
-                                    onClick={() => {
-                                      setPeerIdInput(dev.id);
-                                      startOutboundCall(dev.id, "control");
-                                    }}
-                                  >
-                                    {t.quickConnectBtn}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void runAction(() => bridge.removeDevice(dev.id))
-                                    }
-                                  >
-                                    {t.removeDeviceBtn}
-                                  </button>
-                                </div>
-                              </div>
-                            </article>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </section>
-                )}
-
                 <section className="uu-assist-stack" aria-label={t.navDevices}>
-                  <article className="uu-tiered-card uu-identity-hero" aria-labelledby="this-device-heading">
-                    <div className="uu-tiered-head">
-                      <h2 id="this-device-heading">{t.thisDeviceHeading}</h2>
-                      <span className="uu-pill">
-                        <span className={dotClass} aria-hidden="true" />
-                        <span>{t.signalStatusBadge(snapshot.signal_state)}</span>
-                      </span>
+                  <article className="access-card" aria-labelledby="this-device-heading">
+                    <div className="access-heading">
+                      <h2 id="this-device-heading"><Monitor />{t.thisDeviceHeading}</h2>
+                      {isDesktop && (
+                        <button type="button" className="icon-action" title={t.configureAuthBtn}
+                          onClick={() => {
+                            setSettingsSubTab("security");
+                            navigateTab("settings");
+                          }}>
+                          <ShieldCheck />
+                        </button>
+                      )}
                     </div>
-
-                    <div className="uu-tiered-body">
-                      <div className="uu-identity-split">
-                        <div className="uu-identity-col">
-                          <span className="field-label">{t.localIdEditLabel}</span>
-                          <div className="uu-device-code-row">
-                            <div className="uu-device-code tabular" aria-hidden="true">
-                              {formatGroupedDeviceId(snapshot.local_device_id)}
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => void handleCopyLocalId(snapshot.local_device_id)}
-                            >
-                              {copiedId ? t.copiedIdBtn : t.copyIdBtn}
-                            </button>
+                    <div>
+                      <span className="field-label">{t.localIdEditLabel}</span>
+                      <div className="credential">
+                        <strong className="tabular">{formatGroupedDeviceId(snapshot.local_device_id)}</strong>
+                        <button className="icon-action" title={copiedId ? t.copiedIdBtn : t.copyIdBtn}
+                          onClick={() => void copyText(snapshot.local_device_id, setCopiedId)}>
+                          {copiedId ? <Check /> : <Copy />}
+                        </button>
+                      </div>
+                    </div>
+                    {isDesktop && (
+                      <>
+                        <div>
+                          <span className="field-label">{t.otpLabel}</span>
+                          <div className="credential">
+                            {snapshot.host_auth.one_time_password_enabled ? (
+                              <>
+                                <code>{showHostOtp ? snapshot.host_auth.one_time_password : "••••••"}</code>
+                                <button className="icon-action" aria-pressed={showHostOtp}
+                                  title={`${showHostOtp ? t.hidePasswordBtn : t.showPasswordBtn} ${t.otpLabel}`}
+                                  onClick={() => setShowHostOtp(v => !v)}>
+                                  {showHostOtp ? <EyeOff /> : <Eye />}
+                                </button>
+                                <button className="icon-action" title={copiedOtp ? t.copiedPasswordBtn : t.copyPasswordBtn}
+                                  onClick={() => void copyText(snapshot.host_auth.one_time_password, setCopiedOtp)}>
+                                  {copiedOtp ? <Check /> : <Copy />}
+                                </button>
+                                <button className="icon-action" title={t.refreshOtpBtn}
+                                  onClick={() => void runAction(async () => {
+                                    const next = await bridge.refreshOneTimePassword();
+                                    setCopiedOtp(false);
+                                    setCopiedBundle(false);
+                                    setRefreshed(true);
+                                    setTimeout(() => setRefreshed(false), 1500);
+                                    return next;
+                                  })}>
+                                  {refreshed ? <Check /> : <RefreshCw />}
+                                </button>
+                              </>
+                            ) : t.otpDisabledLabel}
                           </div>
                         </div>
-
-                        {isDesktop && (
-                          <div className="uu-otp-box">
-                            <div className="uu-otp-head">
-                              <span className="field-label">{t.otpLabel}</span>
-                              <div className="uu-otp-actions">
-                                {snapshot.host_auth.one_time_password_enabled && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      aria-pressed={showHostOtp}
-                                      aria-label={`${showHostOtp ? t.hidePasswordBtn : t.showPasswordBtn} ${t.otpLabel}`}
-                                      onClick={() => setShowHostOtp((v) => !v)}
-                                    >
-                                      {showHostOtp ? t.hidePasswordBtn : t.showPasswordBtn}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        void handleCopyOtp(snapshot.host_auth.one_time_password)
-                                      }
-                                    >
-                                      {copiedOtp ? t.copiedPasswordBtn : t.copyPasswordBtn}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        void runAction(() => bridge.refreshOneTimePassword())
-                                      }
-                                    >
-                                      {t.refreshOtpBtn}
-                                    </button>
-                                  </>
-                                )}
-                              </div>
-                            </div>
-                            <div className="uu-otp-code-row">
-                              <code className="uu-otp-code tabular">
-                                {snapshot.host_auth.one_time_password_enabled
-                                  ? showHostOtp
-                                    ? snapshot.host_auth.one_time_password
-                                    : "••••••"
-                                  : t.otpDisabledLabel}
-                              </code>
-                              {snapshot.host_auth.one_time_password_enabled && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void handleCopyCredentials(
-                                      snapshot.local_device_id,
-                                      snapshot.host_auth.one_time_password,
-                                    )
-                                  }
-                                >
-                                  {copiedBundle ? t.copiedCredentialsBtn : t.copyCredentialsBtn}
-                                </button>
-                              )}
-                            </div>
-                          </div>
+                        {snapshot.host_auth.one_time_password_enabled && (
+                          <button className="bundle" onClick={() => void copyText(
+                            `${formatGroupedDeviceId(snapshot.local_device_id)} (${snapshot.host_auth.one_time_password})`, setCopiedBundle
+                          )}>
+                            {copiedBundle ? <Check /> : <Copy />}
+                            {copiedBundle ? t.copiedCredentialsBtn : t.copyCredentialsBtn}
+                          </button>
                         )}
-                      </div>
-
-                      <div className="uu-chip-row tabular">
-                        {isDesktop && (
-                          <>
-                            <span className="uu-chip">
-                              {snapshot.host_auth.has_permanent_password
-                                ? t.permanentPwSetChip
-                                : t.permanentPwUnsetChip}
-                            </span>
-                            <span className="uu-chip">
-                              {snapshot.host_auth.require_password
-                                ? t.requirePwChip
-                                : t.allowPromptChip}
-                            </span>
-                            <button
-                              type="button"
-                              className="uu-link-btn"
-                              onClick={() => navigateTab("settings")}
-                            >
-                              {t.configureAuthBtn}
-                            </button>
-                          </>
-                        )}
-                        <span className="uu-chip">
-                          {t.keyFingerprint} <code>{snapshot.device_fingerprint}</code>
-                        </span>
-                        <span className="uu-chip" title={snapshot.signal_url}>
-                          {signalHostLabel}
-                        </span>
-                      </div>
-                    </div>
+                      </>
+                    )}
                   </article>
 
                   <article className="uu-tiered-card uu-connect-card" aria-labelledby="connect-heading">
                     <div className="uu-tiered-head">
-                      <h2 id="connect-heading">{t.connectHeading}</h2>
+                      <h2 id="connect-heading"><MousePointer2 />{t.connectHeading}</h2>
                     </div>
                     <div className="uu-tiered-body">
                       <form
                         className="uu-connect-form"
                         aria-labelledby="connect-heading"
-                        onSubmit={(e) => handleCallSubmit(e, "view_only")}
+                        onSubmit={handleCallSubmit}
                       >
                         <div className="uu-connect-inline-grid">
                           <div className="uu-connect-field">
@@ -1103,10 +854,23 @@ export function App({
                               autoCorrect="off"
                               autoCapitalize="none"
                               spellCheck={false}
-                              enterKeyHint="next"
+                              enterKeyHint="go"
+                              autoComplete="off"
                               value={peerIdInput}
-                              onChange={(e) => setPeerIdInput(e.target.value)}
-                              placeholder={t.remoteIdPlaceholder}
+                              onChange={(e) => changePeer(e.target.value)}
+                              placeholder={t.pasteHint}
+                              onPaste={e => {
+                                const text = e.clipboardData.getData("text/plain").trim();
+                                const match = /^([A-Za-z0-9_ -]+)\s+\(([A-Za-z0-9]{6})\)$/.exec(text);
+                                if (!match) return;
+                                const id = match[1].replace(/\s/g, "");
+                                if (!isValidDeviceId(id)) return;
+                                e.preventDefault();
+                                changePeer(id);
+                                setShowPeerPassword(false);
+                                setPeerPasswordInput(match[2]);
+                                notify(t.pasted);
+                              }}
                               disabled={!isIdle}
                             />
                           </div>
@@ -1134,22 +898,20 @@ export function App({
                                 onClick={() => setShowPeerPassword((v) => !v)}
                                 disabled={!isIdle}
                               >
-                                {showPeerPassword ? t.hidePasswordBtn : t.showPasswordBtn}
+                                {showPeerPassword ? <EyeOff /> : <Eye />}
                               </button>
                             </div>
                           </div>
                         </div>
                         <div className="actions uu-connect-actions">
-                          <button
-                            type="button"
-                            className="primary"
-                            disabled={!isIdle || !snapshot.online}
-                            onClick={() => startOutboundCall(peerIdInput, "control")}
-                          >
-                            {t.requestControlBtn}
-                          </button>
-                          <button type="submit" disabled={!isIdle || !snapshot.online}>
-                            {t.requestViewOnlyBtn}
+                          <select aria-label={t.mode} value={scope} disabled={!isIdle}
+                            onChange={e => setScope(e.target.value as SessionScope)}>
+                            <option value="control">{t.controlMode}</option>
+                            <option value="view_only">{t.requestViewOnlyBtn}</option>
+                          </select>
+                          <button type="submit" className="primary" disabled={!isIdle || !snapshot.online}>
+                            {calling ? t.waiting : scope === "control" ? t.requestControlBtn : t.requestViewOnlyBtn}
+                            {calling ? <LoaderCircle className="spinner" /> : <ArrowRight />}
                           </button>
                         </div>
                       </form>
@@ -1157,53 +919,13 @@ export function App({
                   </article>
                 </section>
 
-                {snapshot.saved_devices.length === 0 && (
-                  <section className="card" aria-labelledby="empty-devices-heading">
-                    <div className="uu-card-header-row">
-                      <h2 id="empty-devices-heading">{t.savedDevicesHeading}</h2>
-                      <span className="uu-pill tabular">0</span>
-                    </div>
-                    <p className="uu-device-sub">{t.emptySavedDevices}</p>
-                  </section>
-                )}
-
-                <section className="card" aria-labelledby="add-device-heading">
-                  <h2 id="add-device-heading">{t.addDeviceHeading}</h2>
-                  <form
-                    className="uu-connect-bar"
-                    aria-labelledby="add-device-heading"
-                    onSubmit={handleSaveDeviceSubmit}
-                  >
-                    <div className="uu-connect-field">
-                      <label htmlFor="add-device-id">{t.addDeviceIdLabel}</label>
-                      <input
-                        id="add-device-id"
-                        name="new_device_id"
-                        type="text"
-                        autoCorrect="off"
-                        autoCapitalize="none"
-                        spellCheck={false}
-                        value={newDeviceId}
-                        onChange={(e) => setNewDeviceId(e.target.value)}
-                        placeholder={t.addDeviceIdPlaceholder}
-                      />
-                    </div>
-                    <div className="uu-connect-field">
-                      <label htmlFor="add-device-alias">{t.addDeviceAliasLabel}</label>
-                      <input
-                        id="add-device-alias"
-                        name="new_device_alias"
-                        type="text"
-                        value={newDeviceAlias}
-                        onChange={(e) => setNewDeviceAlias(e.target.value)}
-                        placeholder={t.addDeviceAliasPlaceholder}
-                      />
-                    </div>
-                    <div className="actions">
-                      <button type="submit">{t.saveDeviceBtn}</button>
-                    </div>
-                  </form>
-                </section>
+                <DeviceLibrary snapshot={snapshot} locale={locale} bridge={bridge} idle={isIdle}
+                  currentId={currentId} runAction={runAction} scope={scope}
+                  select={id => {
+                    changePeer(id);
+                    document.getElementById("peer-password-input")?.focus();
+                  }}
+                  connect={id => startOutboundCall(id, scope)} />
               </>
             )}
 
@@ -1212,15 +934,29 @@ export function App({
                 <h2 id="session-heading">{t.sessionHeading}</h2>
                 {session.kind === "idle" && (
                   <div className="uu-stage">
-                    <div className="uu-stage-canvas">{t.idleStageText}</div>
+                    <div className="uu-stage-canvas">
+                      <div className="stage-message">
+                        <MonitorSmartphone size={36} />
+                        {t.idleStageText}
+                        <button className="primary" onClick={() => {
+                          focusOnReturn.current = "peer-id-input";
+                          navigateTab("devices");
+                        }}>{t.startSession}</button>
+                      </div>
+                    </div>
                   </div>
                 )}
                 {session.kind === "calling" && (
                   <div className="uu-stage">
                     <div className="uu-stage-canvas">
                       <div className="uu-host-sharing-box">
-                        <p>{t.callingText(session.peer_id, session.requested_scope)}</p>
-                        <p className="uu-device-sub">{t.callingSubtext}</p>
+                        <LoaderCircle className="spinner" size={36} />
+                        <p role="status">{t.callingText(session.peer_id, session.requested_scope)}</p>
+                        <p className="uu-device-sub" aria-live="polite">
+                          {snapshot.connection.path === "disconnected"
+                            ? t.callingSubtext
+                            : t.pathBadge(snapshot.connection.path, snapshot.connection.endpoint)}
+                        </p>
                         <div className="actions" style={{ justifyContent: "center" }}>
                           <button
                             type="button"
@@ -1561,6 +1297,21 @@ export function App({
                       >
                         {t.returnIdleBtn}
                       </button>
+                      {lastOutbound?.sessionId === session.session_id && (
+                        <>
+                          <button onClick={() => {
+                            changePeer(lastOutbound.id);
+                            setScope(lastOutbound.scope);
+                            setPeerPasswordInput("");
+                            focusOnReturn.current = passwordRejected ? "peer-password-input" : "peer-id-input";
+                            navigateTab("devices");
+                          }}>{passwordRejected ? t.editRetry : t.editConnection}</button>
+                          {!snapshot.last_reject_reason && (
+                            <button disabled={!snapshot.online || !isIdle}
+                              onClick={() => startOutboundCall(lastOutbound.id, lastOutbound.scope)}>{t.retry}</button>
+                          )}
+                        </>
+                      )}
                     </div>
                   </>
                 )}
@@ -1596,7 +1347,7 @@ export function App({
                       aria-selected={settingsSubTab === "security"}
                       onClick={() => setSettingsSubTab("security")}
                     >
-                      {t.settingsTabSecurity}
+                      {t.settingsTabSecurity}{securityDirty && <span className="unsaved-dot" title={t.unsaved} />}
                     </button>
                   )}
                   <button
@@ -1606,7 +1357,7 @@ export function App({
                     aria-selected={settingsSubTab === "network"}
                     onClick={() => setSettingsSubTab("network")}
                   >
-                    {t.settingsTabNetwork}
+                    {t.settingsTabNetwork}{networkDirty && <span className="unsaved-dot" title={t.unsaved} />}
                   </button>
                 </div>
 
@@ -1618,6 +1369,19 @@ export function App({
                         <span className="uu-pill tabular">{t.brandSubtitle}</span>
                       </div>
                       <div className="uu-setting-list">
+                        <div className="uu-setting-row">
+                          <div className="uu-setting-row-main">
+                            <span className="uu-setting-row-icon"><Sun size={18} /></span>
+                            <span className="uu-setting-title">{t.theme}</span>
+                          </div>
+                          <div className="uu-segmented" role="group" aria-label={t.theme}>
+                            {(["system", "light", "dark"] as const).map(value => (
+                              <button key={value} aria-pressed={theme === value}
+                                className={theme === value ? "primary" : undefined}
+                                onClick={() => changeTheme(value)}>{t[value]}</button>
+                            ))}
+                          </div>
+                        </div>
                         {isDesktop && (
                           <>
                             <div className="uu-setting-row">
@@ -1690,7 +1454,6 @@ export function App({
                               </div>
                             </div>
                           </div>
-                          <span className="uu-chip tabular">{t.brandSubtitle}</span>
                         </div>
                       </div>
                     </section>
@@ -1734,7 +1497,7 @@ export function App({
                               {otpEnabledDraft ? t.switchOnText : t.switchOffText}
                             </span>
                             <input
-                              id="otp-switch"
+                              id="otp-switch" disabled={saving}
                               type="checkbox"
                               className="uu-switch"
                               checked={otpEnabledDraft}
@@ -1762,7 +1525,7 @@ export function App({
                               {requirePwDraft ? t.switchOnText : t.switchOffText}
                             </span>
                             <input
-                              id="require-pw-switch"
+                              id="require-pw-switch" disabled={saving}
                               type="checkbox"
                               className="uu-switch"
                               checked={requirePwDraft}
@@ -1795,7 +1558,7 @@ export function App({
                                 autoCorrect="off"
                                 autoCapitalize="none"
                                 spellCheck={false}
-                                value={permanentPwInput}
+                                value={permanentPwInput} disabled={saving}
                                 onChange={(e) => setPermanentPwInput(e.target.value)}
                                 placeholder={t.permanentPwPlaceholder}
                               />
@@ -1809,25 +1572,38 @@ export function App({
                               </button>
                             </div>
                             <div className="actions">
-                              <button type="submit" className="primary">
+                              {securityDirty && (
+                                <>
+                                  <span className="draft">{t.unsaved}</span>
+                                  <button type="button" disabled={saving} onClick={() => {
+                                    setPermanentPwInput("");
+                                    setShowPermanentPwInput(false);
+                                    setOtpEnabledDraft(snapshot.host_auth.one_time_password_enabled);
+                                    setRequirePwDraft(snapshot.host_auth.require_password);
+                                  }}>{t.discard}</button>
+                                </>
+                              )}
+                              <button type="submit" className="primary" disabled={saving}>
                                 {t.saveAuthConfigBtn}
                               </button>
                               {snapshot.host_auth.has_permanent_password && (
-                                <button
-                                  type="button"
-                                  className="danger"
-                                  onClick={() =>
-                                    void runAction(() =>
-                                      bridge.updateHostAuthConfig({
-                                        oneTimePasswordEnabled: otpEnabledDraft,
-                                        requirePassword: requirePwDraft,
-                                        clearPermanentPassword: true,
-                                      }),
-                                    )
-                                  }
-                                >
-                                  {t.clearPermanentPwBtn}
-                                </button>
+                                confirmClear ? (
+                                  <>
+                                    <button type="button" onClick={() => setConfirmClear(false)}>{t.cancel}</button>
+                                    <button type="button" className="danger" disabled={saving}
+                                      onClick={() => {
+                                        setConfirmClear(false);
+                                        saveSettings(() => bridge.updateHostAuthConfig({
+                                          oneTimePasswordEnabled: snapshot.host_auth.one_time_password_enabled,
+                                          requirePassword: snapshot.host_auth.require_password,
+                                          clearPermanentPassword: true,
+                                        }));
+                                      }}>{t.removePassword}</button>
+                                  </>
+                                ) : (
+                                  <button type="button" className="danger" disabled={saving}
+                                    onClick={() => setConfirmClear(true)}>{t.clearPermanentPwBtn}</button>
+                                )
                               )}
                             </div>
                           </div>
@@ -1854,7 +1630,7 @@ export function App({
                             <div className="uu-connect-field">
                               <label htmlFor="signal-url-input">{t.serverUrlLabel}</label>
                               <input
-                                id="signal-url-input"
+                                id="signal-url-input" disabled={saving}
                                 name="signal_url"
                                 type="text"
                                 inputMode="url"
@@ -1873,7 +1649,7 @@ export function App({
                             <div className="uu-connect-field">
                               <label htmlFor="local-id-input">{t.localIdEditLabel}</label>
                               <input
-                                id="local-id-input"
+                                id="local-id-input" disabled={saving}
                                 name="local_device_id"
                                 type="text"
                                 autoCorrect="off"
@@ -1884,11 +1660,21 @@ export function App({
                               />
                             </div>
                             <div className="actions">
-                              <button type="submit" className="primary">
+                              {networkDirty && (
+                                <>
+                                  <span className="draft">{t.unsaved}</span>
+                                  <button type="button" disabled={saving} onClick={() => {
+                                    setServerUrlInput(snapshot.signal_url);
+                                    setLocalIdInput(snapshot.local_device_id);
+                                  }}>{t.discard}</button>
+                                </>
+                              )}
+                              <button type="submit" className="primary" disabled={saving}>
                                 {t.saveReconnectBtn}
                               </button>
                               <button
                                 type="button"
+                                disabled={saving || networkDirty}
                                 onClick={() => void runAction(() => bridge.reconnectSignal())}
                               >
                                 {t.reconnectBtn}
@@ -1925,13 +1711,19 @@ export function App({
             {activeTab === "logs" && (
               <section className="card" aria-labelledby="logs-heading">
                 <h2 id="logs-heading">{t.logsHeading}</h2>
-                {snapshot.activity_log.length === 0 ? (
-                  <p className="uu-device-sub">{t.emptyLogsText}</p>
+                <div className="log-filters">
+                  <input type="search" value={logQuery} onChange={e => setLogQuery(e.target.value)}
+                    placeholder={t.logSearch} aria-label={t.logSearch} />
+                  <button aria-pressed={issuesOnly} className={issuesOnly ? "primary" : undefined}
+                    onClick={() => setIssuesOnly(v => !v)}>{t.errorsOnly}</button>
+                </div>
+                {logs.length === 0 ? (
+                  <p className="uu-device-sub">{snapshot.activity_log.length ? t.nothingFound : t.emptyLogsText}</p>
                 ) : (
                   <ul className="log-list tabular" aria-label={t.activityLogAria}>
-                    {snapshot.activity_log.map((entry, idx) => (
-                      <li key={`${idx}-${entry}`} data-level={classifyLogEntry(entry)}>
-                        {formatLogEntry(entry, locale)}
+                    {logs.map((entry, idx) => (
+                      <li key={`${idx}-${entry.text}`} data-level={entry.level}>
+                        {entry.text}
                       </li>
                     ))}
                   </ul>
@@ -1942,7 +1734,7 @@ export function App({
         </div>
       </main>
 
-      <nav className="uu-bottom-nav" aria-label={t.mobileNavAria}>
+      <nav inert={showPopupOverlay} className="uu-bottom-nav" aria-label={t.mobileNavAria}>
         <button
           type="button"
           className="uu-bottom-tab"

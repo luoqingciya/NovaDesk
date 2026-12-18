@@ -1,3 +1,4 @@
+import { mockWindows, mockIPC, clearMocks } from "@tauri-apps/api/mocks";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -23,6 +24,7 @@ describe("NovaDesk UI", () => {
       harness.pushRemoteAccept("control", "direct");
     });
 
+    await user.click(await screen.findByRole("button", { name: "Control center" }));
     expect(await screen.findByText("Scope: Control")).toBeInTheDocument();
     expect(screen.getByText("Path: Direct (LAN)")).toBeInTheDocument();
     expect(screen.getByText("SAS: A1B2-C3D4")).toBeInTheDocument();
@@ -30,6 +32,9 @@ describe("NovaDesk UI", () => {
       screen.getByLabelText("Click the viewport to send live mouse & keyboard input"),
     ).toBeInTheDocument();
 
+    const pin = screen.getByRole("button", { name: "Pin control center" });
+    await user.click(pin);
+    expect(pin).toHaveAttribute("aria-pressed", "true");
     await user.click(screen.getByRole("button", { name: "100% Actual" }));
     expect(await screen.findByText("Scale: 100% Actual")).toBeInTheDocument();
 
@@ -89,6 +94,7 @@ describe("NovaDesk UI", () => {
 
     expect(await screen.findByText(/No saved devices yet/)).toBeInTheDocument();
 
+    await user.click(screen.getByRole("button", { name: "Add Device" }));
     await user.type(screen.getByLabelText("Device ID"), "555666777");
     await user.type(screen.getByLabelText("Alias"), "Studio PC");
     await user.click(screen.getByRole("button", { name: "Save Device" }));
@@ -107,6 +113,141 @@ describe("NovaDesk UI", () => {
     expect(
       await screen.findByText(/Server config updated -> wss:\/\/signal\.example\.com\/ws\/v1/),
     ).toBeInTheDocument();
+  });
+
+  it("isolates credentials when switching targets or connecting from saved devices", async () => {
+    const user = userEvent.setup();
+    const { bridge } = createTestBridge(true);
+    await bridge.saveDevice("555666777", "Studio");
+    const startCall = vi.spyOn(bridge, "startCall");
+    render(<App bridge={bridge} initialLocale="en-US" />);
+    const remote = await screen.findByLabelText("Remote Device ID");
+    const password = screen.getByLabelText("Access Password (optional)");
+    await user.type(remote, "123 456 789");
+    await user.type(password, "other");
+    await user.click(screen.getByRole("button", { name: "Select 555666777" }));
+    expect(password).toHaveValue("");
+    expect(password).toHaveFocus();
+    await user.type(password, "studio");
+    await user.clear(remote);
+    expect(password).toHaveValue("");
+    await user.type(remote, "123456789");
+    await user.type(password, "other");
+    await user.click(screen.getByRole("button", { name: "Connect" }));
+    expect(startCall).toHaveBeenCalledWith("555666777", "control", "");
+  });
+
+  it("validates saved IDs and allows canceling removal", async () => {
+    const user = userEvent.setup();
+    const { bridge } = createTestBridge(true);
+    render(<App bridge={bridge} initialLocale="en-US" />);
+    await user.click(await screen.findByRole("button", { name: "Add Device" }));
+    const id = screen.getByLabelText("Device ID");
+    await user.type(id, "abc{Enter}");
+    expect(id).toHaveAttribute("aria-invalid", "true");
+    await user.clear(id);
+    await user.type(id, "555 666 777{Enter}");
+    await user.click(await screen.findByRole("button", { name: "Remove" }));
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByText("555 666 777")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Remove" }));
+    await user.click(screen.getByRole("button", { name: "Confirm removal" }));
+    expect(await screen.findByText(/No saved devices yet/)).toBeInTheDocument();
+  });
+
+  it("pastes shared credentials without calling and submits the selected scope on Enter", async () => {
+    const user = userEvent.setup();
+    const { bridge } = createTestBridge(true);
+    const start = vi.spyOn(bridge, "startCall");
+    render(<App bridge={bridge} initialLocale="en-US" />);
+    const remote = await screen.findByLabelText("Remote Device ID");
+    await user.click(remote);
+    await user.paste("123 456 789 (A1B2C3)");
+    expect(remote).toHaveValue("123456789");
+    expect(screen.getByLabelText("Access Password (optional)")).toHaveValue("A1B2C3");
+    expect(start).not.toHaveBeenCalled();
+    await user.selectOptions(screen.getByLabelText("Connection mode"), "view_only");
+    await user.click(remote);
+    await user.keyboard("{Enter}");
+    expect(start).toHaveBeenCalledWith("123456789", "view_only", "A1B2C3");
+    expect((await bridge.getSnapshot()).saved_devices).toEqual([]);
+    expect((await bridge.getSnapshot()).recent_devices).toEqual([]);
+  });
+
+  it("records only successful connections, independently of saved devices", async () => {
+    const user = userEvent.setup();
+    const harness = createTestBridge(true);
+    const { bridge } = harness;
+    await bridge.startCall("123456789", "control");
+    await bridge.endSession();
+    expect((await bridge.getSnapshot()).recent_devices).toEqual([]);
+    await bridge.startCall("555666777", "view_only");
+    harness.pushRemoteAccept("view_only");
+    await bridge.endSession();
+    render(<App bridge={bridge} initialLocale="en-US" />);
+    await user.click(await screen.findByRole("button", { name: /Recent 1/ }));
+    await user.click(screen.getByRole("button", { name: "Save to devices" }));
+    await user.type(screen.getByLabelText("Alias"), "Lab");
+    await user.click(screen.getByRole("button", { name: "Save Device" }));
+    expect(await screen.findByText("Lab")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Recent 1/ }));
+    await user.click(screen.getByRole("button", { name: "Remove from recent" }));
+    await user.click(screen.getByRole("button", { name: "Confirm removal" }));
+    expect(await screen.findByText("No successful connections yet")).toBeInTheDocument();
+    expect((await bridge.getSnapshot()).saved_devices[0].alias).toBe("Lab");
+  });
+
+  it("keeps network drafts across unrelated actions and supports discard and appearance changes", async () => {
+    const user = userEvent.setup();
+    const { bridge } = createTestBridge(true);
+    render(<App bridge={bridge} initialLocale="en-US" />);
+    await user.click(await screen.findByRole("button", { name: "Server & Settings" }));
+    const url = screen.getByLabelText("Signaling Server URL / Domain");
+    const initial = (await bridge.getSnapshot()).signal_url;
+    await user.clear(url);
+    await user.type(url, "draft.example.com");
+    await user.click(screen.getByLabelText("Minimize to tray on close"));
+    expect(url).toHaveValue("draft.example.com");
+    await user.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(url).toHaveValue(initial);
+    await user.click(screen.getByRole("button", { name: "Dark" }));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    await user.click(screen.getByRole("button", { name: "System" }));
+  });
+
+  it("offers password correction only for an outbound rejection and keeps the requested scope", async () => {
+    const user = userEvent.setup();
+    const harness = createTestBridge(true);
+    render(<App bridge={harness.bridge} initialLocale="en-US" />);
+    await user.selectOptions(await screen.findByLabelText("Connection mode"), "view_only");
+    await user.type(screen.getByLabelText("Remote Device ID"), "555666777{Enter}");
+    act(() => harness.pushRemoteReject("password_required"));
+    await user.click(await screen.findByRole("button", { name: "Re-enter password" }));
+    expect(screen.getByLabelText("Access Password (optional)")).toHaveFocus();
+    expect(screen.getByLabelText("Connection mode")).toHaveValue("view_only");
+    expect(screen.getByLabelText("Remote Device ID")).toHaveValue("555666777");
+  });
+
+  it("filters, renames and pins saved devices without changing the target", async () => {
+    const user = userEvent.setup();
+    const { bridge } = createTestBridge(true);
+    await bridge.saveDevice("555666777", "Office");
+    await bridge.saveDevice("111222333", "Home");
+    render(<App bridge={bridge} initialLocale="en-US" />);
+    const search = await screen.findByRole("searchbox");
+    await user.type(search, "555 666");
+    expect(screen.queryByText("Home")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Pin" }));
+    await user.clear(search);
+    expect(screen.getAllByRole("button", { name: /^Select / })[0]).toHaveAccessibleName("Select 555666777");
+    await user.click(screen.getByRole("button", { name: "Unpin" }));
+    await user.type(search, "office");
+    await user.click(screen.getByRole("button", { name: "Edit alias" }));
+    const alias = screen.getByLabelText("Alias");
+    await user.clear(alias);
+    await user.type(alias, "Studio{Enter}");
+    expect(await screen.findByText("Studio")).toBeInTheDocument();
+    expect(screen.getByLabelText("Remote Device ID")).toHaveValue("");
   });
 
   it("auto-normalizes bare domains and shows P2P UDP / IPv6 path badges", async () => {
@@ -130,6 +271,7 @@ describe("NovaDesk UI", () => {
       harness.pushRemoteAccept("control", "direct", "p2p-udp://203.0.113.10:51234");
     });
     expect(await screen.findByText("Path: P2P Hole Punch (UDP)")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Control center" }));
 
     await user.click(screen.getByRole("button", { name: "End Session" }));
     await user.click(screen.getByRole("button", { name: "Return to Idle" }));
@@ -417,6 +559,51 @@ describe("NovaDesk UI", () => {
     expect(screen.queryByRole("button", { name: "收起远控窗口" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "显示远控窗口" }));
     expect(await screen.findByRole("button", { name: "收起远控窗口" })).toBeInTheDocument();
+  });
+
+  it("uses native title bar controls and keeps the stream attached while scaling", async () => {
+    window.history.pushState({}, "", "/?view=remote");
+    const user = userEvent.setup();
+    const commands: string[] = [];
+    let maximized = false;
+    mockWindows("remote-viewer");
+    mockIPC(cmd => {
+      commands.push(cmd);
+      if (cmd === "plugin:window|toggle_maximize") maximized = !maximized;
+      if (cmd === "plugin:window|is_maximized") return maximized;
+      return false;
+    });
+    try {
+      const harness = createTestBridge(true);
+      const { bridge } = harness;
+      bridge.isNativeDesktopWindow = true;
+      const attach = vi.spyOn(bridge, "attachVideoChannel");
+      const close = vi.spyOn(bridge, "closeRemoteWindow");
+      await bridge.saveDevice("918273645", "Studio");
+      await bridge.startCall("918273645", "control");
+      harness.pushRemoteAccept("control");
+      render(<App bridge={bridge} initialLocale="en-US" />);
+      expect(await screen.findByText("Studio")).toBeInTheDocument();
+      expect(screen.getByText("Display 1 (Primary)")).toBeInTheDocument();
+      await user.click(screen.getByTitle("Maximize"));
+      await user.click(await screen.findByTitle("Restore"));
+      expect(maximized).toBe(false);
+      await user.click(screen.getByTitle("Minimize Window"));
+      expect(commands).toContain("plugin:window|minimize");
+      await user.click(screen.getByRole("button", { name: "Control center" }));
+      await user.click(screen.getByRole("button", { name: "100% Actual" }));
+      expect(attach).toHaveBeenCalledTimes(1);
+      await user.click(screen.getByRole("button", { name: "Fullscreen" }));
+      expect(commands).toContain("plugin:window|set_fullscreen");
+      await user.keyboard("{Escape}");
+      expect(commands.filter(c => c === "plugin:window|set_fullscreen")).toHaveLength(2);
+      await user.click(screen.getByTitle("Close window (keep session active)"));
+      expect(close).toHaveBeenCalledTimes(1);
+      expect((await bridge.getSnapshot()).session.kind).toBe("active");
+    } finally {
+      clearMocks();
+      window.history.pushState({}, "", "/");
+    }
   });
 
   it("renders dedicated full-bleed viewer when launched with ?view=remote", async () => {

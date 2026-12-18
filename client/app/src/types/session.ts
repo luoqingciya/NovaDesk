@@ -111,11 +111,13 @@ export interface ClientSnapshot {
   scale_mode: ScaleMode;
   video_quality: VideoQuality;
   video_stats: VideoStats;
+  controller_elapsed_ms: number;
   connection: ConnectionStatus;
   mobile: MobileControlState;
   capabilities: DeviceCapabilities;
   session: SessionState;
   saved_devices: SavedDevice[];
+  recent_devices: SavedDevice[];
   activity_log: string[];
   close_to_tray: boolean;
   locale: string;
