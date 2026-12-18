@@ -1,14 +1,15 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  Activity, Copy, Gauge, Keyboard, Maximize, Minimize, Minus, Monitor,
+  PanelsTopLeft, ChevronDown, ZoomIn, ZoomOut, Activity, Copy, Gauge, Keyboard, Maximize, Minimize, Minus, Monitor,
   Pin, PinOff, Signal, SlidersHorizontal, Square, X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ClientBridge } from "../api/clientBridge";
 import appIcon from "../assets/novadesk-icon.png";
 import { MESSAGES, type Locale } from "../i18n";
 import type { ClientSnapshot } from "../types/session";
 import { VK_CODES } from "../utils/keyMap";
+import { phoneLabels } from "./MobileDevices";
 import { RemoteCanvas } from "./RemoteCanvas";
 import { useViewerStats } from "./useViewerStats";
 import "../styles/viewer.css";
@@ -18,6 +19,10 @@ interface RemoteViewerWindowProps {
   snapshot: ClientSnapshot;
   locale: Locale;
   isPopupOverlay: boolean;
+  actionError?: string | null;
+  onDismissError?: () => void;
+  initialTool?: "panel" | "keyboard";
+  onPreview?: (blob: Blob) => void;
   onMinimizePopup?: () => void;
   onRunAction: (fn: () => Promise<ClientSnapshot>) => Promise<void>;
   onSendComboKey: (modifiers: number[], key: number) => Promise<void>;
@@ -45,23 +50,52 @@ export function RemoteViewerWindow(props: RemoteViewerWindowProps) {
 type ActiveSession = Extract<ClientSnapshot["session"], { kind: "active" }>;
 
 function ConnectedViewer({
-  bridge, snapshot, session, locale, isPopupOverlay, onMinimizePopup,
-  onRunAction, onSendComboKey, onEndSession,
+  bridge, snapshot, session, locale, isPopupOverlay, onMinimizePopup, initialTool, onPreview,
+  onRunAction, onSendComboKey, onEndSession, actionError, onDismissError,
 }: RemoteViewerWindowProps & { session: ActiveSession }) {
   const t = MESSAGES[locale];
   const { connection, mobile } = snapshot;
-  const native = !!bridge.isNativeDesktopWindow && !isPopupOverlay;
+  const phone = snapshot.capabilities.platform === "android";
+  const native = !phone && !!bridge.isNativeDesktopWindow && !isPopupOverlay;
   const peer = snapshot.saved_devices.find(d => d.id === session.peer_id)?.alias || session.peer_id;
   const root = useRef<HTMLDivElement>(null);
   const centerButton = useRef<HTMLButtonElement>(null);
-  const [panel, setPanel] = useState(false);
+  const [panel, setPanel] = useState(phone && initialTool === "panel");
   const [pinned, setPinned] = useState(false);
-  const [stats, setStats] = useState(true);
+  const [stats, setStats] = useState(!phone);
+  const [focusMode, setFocusMode] = useState(false);
+  const [confirmEnd, setConfirmEnd] = useState(false);
+  const composing = useRef(false);
+  const [typing, setTyping] = useState(phone && initialTool === "keyboard" && session.input_enabled);
+  const [reset, setReset] = useState(0);
   const [softKeyText, setSoftKeyText] = useState("");
   const [maximized, setMaximized] = useState(false);
   const [full, setFull] = useState(false);
   const [windowError, setWindowError] = useState(false);
   const { sample, onFrame } = useViewerStats(snapshot.controller_elapsed_ms);
+  const lastFrame = useRef<Uint8Array | VideoFrame | null>(null);
+  const recordFrame = useCallback((frame: Parameters<typeof onFrame>[0], ms: number, render: number, video?: VideoFrame) => {
+    if (phone) lastFrame.current = video ?? frame.encodedBytes;
+    onFrame(frame, ms, render);
+  }, [phone, onFrame]);
+  const minimize = () => {
+    const frame = lastFrame.current;
+    if (phone && frame instanceof Uint8Array) {
+      onPreview?.(new Blob([frame.slice()], { type: "image/jpeg" }));
+    } else if (phone && frame && "displayWidth" in frame) {
+      const canvas = document.createElement("canvas");
+      canvas.width = 480;
+      canvas.height = Math.max(1, Math.min(960, Math.round(480 * frame.displayHeight / frame.displayWidth)));
+      const context = canvas.getContext("2d");
+      if (context) {
+        context.drawImage(frame, 0, 0, canvas.width, canvas.height);
+        const url = canvas.toDataURL("image/jpeg", 0.75);
+        const bytes = Uint8Array.from(atob(url.split(",")[1]), c => c.charCodeAt(0));
+        onPreview?.(new Blob([bytes], { type: "image/jpeg" }));
+      }
+    }
+    onMinimizePopup?.();
+  };
   const path = t.pathBadge(connection.path, connection.endpoint);
   const resolution = sample.width ? `${sample.width} × ${sample.height}` : "";
   const rtt = connection.rtt_ms;
@@ -121,31 +155,113 @@ function ConnectedViewer({
   };
 
   const closePanel = () => {
+    setConfirmEnd(false);
     setPanel(false);
     centerButton.current?.focus();
   };
   useEffect(() => {
+    if (!phone) return;
+    const element = root.current!;
+    const viewport = window.visualViewport;
+    const resize = () => {
+      element.style.height = (viewport?.height ?? window.innerHeight) + "px";
+      element.style.top = (viewport?.offsetTop ?? 0) + "px";
+    };
+    resize();
+    viewport?.addEventListener("resize", resize);
+    viewport?.addEventListener("scroll", resize);
+    // Defer installation so a StrictMode probe never queues a history traversal.
+    let disposed = false;
+    queueMicrotask(() => {
+      if (!disposed) history.pushState({ viewer: session.session_id }, "");
+    });
+    return () => {
+      disposed = true;
+      viewport?.removeEventListener("resize", resize);
+      viewport?.removeEventListener("scroll", resize);
+      if (history.state?.viewer === session.session_id) history.back();
+    };
+  }, [phone, session.session_id]);
+
+  useEffect(() => {
+    if (!session.input_enabled) setTyping(false);
+    if (!session.input_enabled || (phone && !typing)) setSoftKeyText("");
+  }, [session.input_enabled, typing, phone]);
+
+  useEffect(() => {
+    const back = () => {
+      if (confirmEnd) setConfirmEnd(false);
+      else if (panel) closePanel();
+      else if (typing) setTyping(false);
+      else if (focusMode) setFocusMode(false);
+      else {
+        minimize();
+        return false;
+      }
+      return true;
+    };
+    const pop = () => {
+      if (back()) history.pushState({ viewer: session.session_id }, "");
+    };
+    if (phone) window.addEventListener("popstate", pop);
     // Title-bar actions may leave focus on the document body after a popup closes.
     const handleEscape = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || (!panel && !full)) return;
+      if (e.key !== "Escape" || (!phone && !panel && !full)) return;
       e.preventDefault();
       e.stopPropagation();
-      if (panel) closePanel();
+      if (phone) back();
+      else if (panel) closePanel();
       else void windowAction("full");
     };
     document.addEventListener("keydown", handleEscape, true);
-    return () => document.removeEventListener("keydown", handleEscape, true);
+    return () => {
+      window.removeEventListener("popstate", pop);
+      document.removeEventListener("keydown", handleEscape, true);
+    };
   });
 
-  const adjustZoom = (delta: number) => void onRunAction(() =>
-    bridge.setViewportTransform(mobile.orientation, delta ? Math.min(5, Math.max(1, mobile.zoom + delta)) : 1)
+  const changeZoom = (zoom: number) => onRunAction(() =>
+    bridge.setViewportTransform(mobile.orientation, zoom)
+  );
+  const adjustZoom = (delta: number) => {
+    if (!delta) setReset(n => n + 1);
+    void changeZoom(Math.min(5, Math.max(1, delta ? mobile.zoom + delta : 1)));
+  };
+  const keyboardForm = (
+    <form className="center-row" aria-label={t.softKeyboardAria} onSubmit={e => {
+      e.preventDefault();
+      if (composing.current || !softKeyText || !session.input_enabled) return;
+      void onRunAction(() => bridge.sendSoftKeyboardText(softKeyText));
+      setSoftKeyText("");
+    }}>
+      <input autoFocus={phone} autoComplete="off" aria-label={t.softKeyboardInputAria} type="text" value={softKeyText}
+        onCompositionStart={() => { composing.current = true; }}
+        onCompositionEnd={() => { composing.current = false; }}
+        onBlur={() => { composing.current = false; }}
+        disabled={!session.input_enabled} placeholder={t.softKeyboardPlaceholder}
+        onChange={e => setSoftKeyText(e.target.value)} />
+      <button disabled={!session.input_enabled || !softKeyText}>{t.sendSoftKeyboardBtn}</button>
+      {phone && <button type="button" aria-label={t.closePanel} onClick={() => setTyping(false)}><X size={18} /></button>}
+    </form>
   );
 
   return (
-    <div ref={root} className={`viewer-shell ${isPopupOverlay ? "popup" : ""} ${maximized ? "maximized" : ""}`}
+    <div ref={root} className={`viewer-shell ${phone ? "mobile-viewer" : isPopupOverlay ? "popup" : ""} ${maximized ? "maximized" : ""}`}
       role={isPopupOverlay ? "dialog" : "region"} aria-modal={isPopupOverlay || undefined}
       aria-label={t.remoteWindowTitle(session.peer_id)}>
-      <div className="viewer">
+      <div className={phone && focusMode ? "viewer immersive" : "viewer"}>
+        {phone ? !focusMode && (
+          <header className="phone-bar" inert={panel}>
+            <button aria-label={t.minimizeRemoteWindowBtn} onClick={minimize}><ChevronDown /></button>
+            <strong>{peer}</strong>
+            {!session.input_enabled && <span className="phone-readonly">{t.requestViewOnlyBtn}</span>}
+            <button aria-label={t.performance} aria-pressed={stats} onClick={() => setStats(v => !v)}>
+              <Signal size={17} className={quality} /><time aria-label={t.elapsed}>{sample.time}</time>
+            </button>
+            <button ref={centerButton} aria-label={t.controlCenter} aria-expanded={panel}
+              onClick={() => { setTyping(false); setPanel(true); }}><SlidersHorizontal size={20} /></button>
+          </header>
+        ) : (
         <header className="viewer-bar" onMouseDown={e => {
           if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
           if (e.detail === 2) void windowAction("max");
@@ -182,10 +298,13 @@ function ConnectedViewer({
             else onEndSession();
           }}><X size={16} /></button>
         </header>
+        )}
 
-        <div className="viewer-screen">
-          <RemoteCanvas embedded bridge={bridge} inputEnabled={session.input_enabled}
-            scaleMode={snapshot.scale_mode} zoom={mobile.zoom} onDecodedFrame={onFrame}
+        <div className="viewer-screen" inert={phone && panel}>
+          {phone && focusMode && <button className="restore-tools" aria-label={t.exitFocus}
+            onClick={() => setFocusMode(false)}><SlidersHorizontal size={20} /></button>}
+          <RemoteCanvas embedded onTouchZoom={phone ? changeZoom : undefined} resetView={reset} bridge={bridge} inputEnabled={session.input_enabled}
+            scaleMode={snapshot.scale_mode} zoom={mobile.zoom} onDecodedFrame={recordFrame}
             waitingText={t.canvasWaitingFrame} readOnlyHint={t.canvasReadOnlyHint}
             controlHint={t.canvasControlHint} fullscreenBtnLabel={t.fullscreenBtn}
             exitFullscreenBtnLabel={t.exitFullscreenBtn} />
@@ -194,52 +313,99 @@ function ConnectedViewer({
               <span>{sample.time}</span>
               <span>{path}</span>
               {sample.width > 0 && <>
-                <span>{sample.fps} FPS</span>
+                <span>{sample.codec} · {sample.fps}{sample.target ? ` / ${sample.target}` : ""} FPS</span>
+                {sample.tier > 0 && <span>{t.adaptive} −{sample.tier}</span>}
                 <span>{sample.kbps} Kbps</span>
-                {sample.fps > 0 && <span>{t.frameTime} {sample.decode} ms</span>}
+                {sample.fps > 0 && <>
+                  {sample.target > 0 && <span>{t.capture} {sample.capture} · {t.encode} {sample.encode} ms</span>}
+                  {sample.delivery !== null && <span>{t.delivery} ≈ {sample.delivery} ms</span>}
+                  <span>{t.frameTime} {sample.decode} · {t.render} {sample.render} ms</span>
+                  {sample.total !== null && <span>{t.total} ≈ {sample.total} ms</span>}
+                </>}
               </>}
               {rtt !== null && <span>{t.metricRtt(rtt)}</span>}
               {resolution && <span>{resolution}</span>}
             </div>
           )}
           {windowError && <button className="viewer-error" onClick={() => setWindowError(false)}>{t.windowFailed} ×</button>}
-          {panel && !pinned && <div className="viewer-dismiss" onPointerDown={closePanel} />}
+          {phone && !panel && actionError && <button className="viewer-error" onClick={onDismissError}>{actionError} ×</button>}
+          {!phone && panel && !pinned && <div className="viewer-dismiss" onPointerDown={closePanel} />}
         </div>
 
+        {phone && !focusMode && !typing && (
+          <nav className="landscape-tools" inert={panel} aria-label={t.showControls}>
+            <button aria-label={t.controlCenter} onClick={() => setPanel(true)}><SlidersHorizontal />{phoneLabels[locale].actions}</button>
+            <button disabled={!session.input_enabled} onClick={() => setTyping(true)}><Keyboard />{t.keyboard}</button>
+            <button disabled={!session.input_enabled} onClick={() => void onSendComboKey([VK_CODES.ALT], VK_CODES.TAB)}>
+              <PanelsTopLeft />{phoneLabels[locale].windows}
+            </button>
+          </nav>
+        )}
+        {phone && !focusMode && (
+          <footer className="phone-tools" inert={panel}>
+            {typing && session.input_enabled ? keyboardForm : <>
+              <small>{session.input_enabled ? t.touchHelp : t.readonlyHelp}</small>
+              <div role="group" aria-label={t.showControls}>
+                <button disabled={!session.input_enabled} aria-label={t.keyboard} onClick={() => setTyping(true)}><Keyboard /></button>
+                <button disabled={mobile.zoom <= 1} aria-label={t.zoomOutBtn} onClick={() => adjustZoom(-0.5)}><ZoomOut /></button>
+                <button aria-label={t.resetZoomBtn} onClick={() => adjustZoom(0)}>{mobile.zoom.toFixed(1)}×</button>
+                <button disabled={mobile.zoom >= 5} aria-label={t.zoomInBtn} onClick={() => adjustZoom(0.5)}><ZoomIn /></button>
+                <button aria-label={t.focusMode} onClick={() => setFocusMode(true)}><Maximize size={20} /></button>
+              </div>
+            </>}
+          </footer>
+        )}
+        {phone && panel && <div className="viewer-dismiss" onClick={closePanel} />}
         {panel && (
           <aside className="viewer-center" aria-label={t.controlCenter}>
+            {phone && actionError && <button className="viewer-error" onClick={onDismissError}>{actionError} ×</button>}
             <div className="center-title">
               <strong>{t.controlCenter}</strong>
-              <button title={pinned ? t.viewerUnpin : t.viewerPin} aria-pressed={pinned}
-                onClick={() => setPinned(v => !v)}>{pinned ? <PinOff size={16} /> : <Pin size={16} />}</button>
-              <button title={t.closePanel} onClick={closePanel}><X size={17} /></button>
+              {!phone && <button title={pinned ? t.viewerUnpin : t.viewerPin} aria-pressed={pinned}
+                onClick={() => setPinned(v => !v)}>{pinned ? <PinOff size={16} /> : <Pin size={16} />}</button>}
+              <button autoFocus={phone} title={t.closePanel} onClick={closePanel}><X size={17} /></button>
             </div>
+            {confirmEnd ? (
+              <div className="center-content">
+                <strong role="alert">{t.confirmEnd}</strong>
+                <div className="center-row">
+                  <button autoFocus onClick={() => setConfirmEnd(false)}>{t.cancel}</button>
+                  <button className="disconnect" onClick={onEndSession}>{t.endSessionBtn}</button>
+                </div>
+              </div>
+            ) : (
             <div className="center-content">
               <div className="center-status">
                 <strong>{t.metricPeer(session.peer_id)}</strong>
+                {phone && <button onClick={minimize}><ChevronDown size={16} />{t.minimizeRemoteWindowBtn}</button>}
+                {phone && <span>{path}</span>}
                 <span>{t.metricScope(session.granted_scope)}</span>
                 <span>{t.metricInput(session.input_enabled)}</span>
                 {connection.short_auth_code && <span>{t.metricSas(connection.short_auth_code)}</span>}
                 {connection.fallback_reason && <span>{t.fallbackReasonBanner(connection.fallback_reason)}</span>}
               </div>
               <div className="center-row">
-                <button onClick={() => void windowAction("full")}>
+                {phone ? <button onClick={() => { closePanel(); setFocusMode(true); }}>
+                  <Maximize size={16} />{t.focusMode}
+                </button> : <button onClick={() => void windowAction("full")}>
                   {full ? <Minimize size={16} /> : <Maximize size={16} />}
                   {full ? t.exitFullscreenBtn : t.fullscreenBtn}
-                </button>
+                </button>}
                 <button aria-pressed={stats} onClick={() => setStats(v => !v)}>
                   <Activity size={16} />{t.performance}
                 </button>
               </div>
               <h3><Gauge size={16} />{t.qualityGroupAria}</h3>
               <div className="center-row" role="group" aria-label={t.qualityGroupAria}>
-                {(["smooth", "balanced", "sharp"] as const).map((value, i) => (
+                {(["smooth", "balanced", "sharp", "low_latency"] as const).map((value, i) => (
                   <button key={value} aria-pressed={snapshot.video_quality === value}
                     onClick={() => void onRunAction(() => bridge.setVideoQuality(value))}>
-                    {[t.qualitySmoothBtn, t.qualityBalancedBtn, t.qualitySharpBtn][i]}
+                    {[t.qualitySmoothBtn, t.qualityBalancedBtn, t.qualitySharpBtn, t.lowLatency][i]}
                   </button>
                 ))}
               </div>
+              {snapshot.video_quality === "low_latency" &&
+                <small>{t.lowLatencyHint} {sample.width > 0 && (sample.target ? `${sample.codec} · ${sample.target} FPS` : t.legacyStream)}</small>}
               <h3><Monitor size={16} />{t.metricScale(snapshot.scale_mode)}</h3>
               <div className="center-row" role="group" aria-label={t.scaleGroupAria}>
                 {(["fit", "actual", "stretch"] as const).map((value, i) => (
@@ -264,34 +430,25 @@ function ConnectedViewer({
                   </button>
                 ))}
               </div>
-              <form className="center-row" aria-label={t.softKeyboardAria} onSubmit={e => {
-                e.preventDefault();
-                if (!softKeyText || !session.input_enabled) return;
-                void onRunAction(() => bridge.sendSoftKeyboardText(softKeyText));
-                setSoftKeyText("");
-              }}>
-                <input aria-label={t.softKeyboardInputAria} type="text" value={softKeyText}
-                  disabled={!session.input_enabled} placeholder={t.softKeyboardPlaceholder}
-                  onChange={e => setSoftKeyText(e.target.value)} />
-                <button disabled={!session.input_enabled || !softKeyText}>{t.sendSoftKeyboardBtn}</button>
-              </form>
+              {!phone && keyboardForm}
               <div className="center-row">
                 <button onClick={() => void bridge.releaseAllInputs().catch(() => setWindowError(true))}>{t.backgroundBtn}</button>
                 {session.granted_scope === "control" && (
                   <button onClick={() => void onRunAction(() => bridge.revokeControl())}>{t.revokeControlBtn}</button>
                 )}
               </div>
-              <button className="disconnect" onClick={onEndSession}>{t.endSessionBtn}</button>
+              <button className="disconnect" onClick={phone ? () => setConfirmEnd(true) : onEndSession}>{t.endSessionBtn}</button>
               <details>
                 <summary>{t.details}</summary>
                 <span>{t.metricSession(session.session_id)}</span>
                 <span>{t.metricRole(session.role)}</span>
-                {!stats && <span>{path}</span>}
+                {!phone && !stats && <span>{path}</span>}
                 {connection.endpoint && <span>{t.metricEndpoint(connection.endpoint)}</span>}
                 {resolution && <span>{resolution} · {sample.fps} FPS</span>}
                 {rtt !== null && <span>{t.metricRtt(rtt)}</span>}
               </details>
             </div>
+            )}
           </aside>
         )}
       </div>

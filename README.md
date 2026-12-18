@@ -109,7 +109,7 @@ NovaDesk/
   --runtime docker \
   --domain desk.example.com \
   --tls auto \
-  --version v0.1.0-Alpha.9 \
+  --version v0.1.0-Alpha.10 \
   --non-interactive
 
 # 方式 B：直接传入自己的 SSL 证书（阿里云/腾讯云/Let's Encrypt fullchain.pem + privkey.pem）：
@@ -119,7 +119,7 @@ NovaDesk/
   --tls custom \
   --tls-cert /path/to/fullchain.pem \
   --tls-key /path/to/privkey.pem \
-  --version v0.1.0-Alpha.9 \
+  --version v0.1.0-Alpha.10 \
   --non-interactive
 
 # 方式 C：本地源码 Compose 快速验证（开发/测试）：
@@ -132,11 +132,11 @@ docker compose -f deploy/docker/compose.yaml --env-file deploy/docker/.env up -d
 
 ```bash
 # 联网机打包完整离线包（或从 GitHub Release 下载 NovaDesk-server-offline-<version>-linux-amd64.tar.gz）：
-./scripts/deploy/build-offline-bundle.sh --version v0.1.0-Alpha.9 --with-docker-images
+./scripts/deploy/build-offline-bundle.sh --version v0.1.0-Alpha.10 --with-docker-images
 
 # 离线服务器解压并一键安装（支持 --runtime docker | systemd | binary，支持 --domain 与 --tls custom）：
-tar -xzf NovaDesk-server-offline-0.1.0-Alpha.9-linux-amd64.tar.gz
-cd NovaDesk-server-offline-0.1.0-Alpha.9-linux-amd64
+tar -xzf NovaDesk-server-offline-0.1.0-Alpha.10-linux-amd64.tar.gz
+cd NovaDesk-server-offline-0.1.0-Alpha.10-linux-amd64
 sudo ./install-offline.sh --runtime docker --public-host <内网IP或域名>
 ```
 
@@ -164,6 +164,23 @@ cd app && pnpm dlx @tauri-apps/cli@^2 build
 - 「最近连接」按时间列出最近 32 台成功连接过的远端设备。点击星标并保存即可加入「常用设备」。两份列表可以独立移除，连接记录不保存访问密码。
 - 桌面远控窗口顶部显示设备名、主显示屏和连接时长。点击信号图标可切换性能浮窗。打开「控制中心」可调节画质和缩放、发送快捷键、核对校验码或结束会话。点击图钉后，操作远程画面时面板会保持展开。关闭桌面窗口会保留连接，可从主窗口重新打开。
 
+#### Android 连接与返回
+
+1. 打开「远程协助」，输入伙伴的设备 ID。需要密码时一并填写，选择远程控制或仅查看后发起连接。也可以从「我的设备」选择收藏或最近连接的设备。
+2. 连接成功后自动进入应用内全屏窗口。轻点执行左键，长按后松开执行右键，单指拖动，双指缩放或平移。仅查看时仍可缩放和平移。横屏右侧的「切换窗口」会向远端发送 Alt+Tab。
+3. 返回键优先关闭面板或输入栏。在远控画面返回会收起窗口并保留连接。点「返回远控」或在设备详情中点「进入桌面」即可继续。只有当前已连接设备显示在线标识，收起时的预览图在会话结束后清除。
+4. 要断开连接，打开「控制中心」（横屏点「操作」），选择「结束会话」并确认。切换语言和查看运行日志可进入「我的」。
+
+#### 低延迟模式
+
+连接后打开「控制中心」，在「画质与帧率预设」中选择「低延迟」。新版本两端会协商最高 1280 像素宽、60 FPS 的视频流。实际帧率取决于桌面变化、采集速度、编解码和网络。静止画面会跳过重复帧。老版本对端沿用 JPEG，无法协商时以被控端设置为准。
+
+- 被控端可选安装带硬件编码器的 FFmpeg，确保启动 NovaDesk 的环境能找到 `ffmpeg`。Linux 依次尝试 VA-API（`/dev/dri/renderD128`）、NVENC 和 QSV，Windows 依次尝试 NVENC、QSV 和 AMF。安装包未内置 FFmpeg。控制端通过 WebCodecs 优先请求硬件解码，系统也可能选择软件解码。编码器不可用、解码不支持或解码失败时自动使用 JPEG。
+- 使用可独立解码的 H.264 帧，便于丢弃过时画面。高运动场景下带宽需求可能较大。每 500 毫秒探测一次加密链路，拥塞时分档降低码率、帧率和分辨率。连续 6 次探测良好后恢复一档。
+- 点击「性能浮窗」查看编码格式、实际与目标帧率、码率、往返延迟和分段耗时。传输及采集到绘制的延迟根据两端时钟偏差估算，路径不对称会影响精度。绘制计时止于画布提交，未计入显示器刷新。Wayland 从读取到完整的 PipeWire 管线输出帧开始计时。
+
+在有可用 GPU 的被控端，可进入 `client` 目录执行 `cargo test -p novadesk-app --lib gpu_encodes_independent_frames -- --ignored`，单独验证硬件编码器。
+
 ### 3. 校验下载产物与触发正式预发布
 
 从 GitHub Release 下载桌面端/Android/服务端安装包与 `SHA256SUMS.txt`、`release-manifest.json` 后可执行本地完整性校验：
@@ -174,22 +191,22 @@ python3 scripts/release/verify_release.py \
   --manifest release-manifest.json \
   --checksums SHA256SUMS.txt \
   --artifacts-dir ./artifacts \
-  --expected-version v0.1.0-Alpha.9
+  --expected-version v0.1.0-Alpha.10
 ```
 
 仓库维护者可通过以下**任意一种方式**触发 [Release 工作流](.github/workflows/release.yml)（自动校验产物、从 [CHANGELOG.md](CHANGELOG.md) 提取更新说明并发布全平台安装器、`SHA256SUMS.txt` 与 GHCR 镜像）：
 
 1. **方式一：合并发版 PR 自动发版（推荐）**
    - 创建专门的发版 PR（更新 `CHANGELOG.md` 新增 `## [v<version>] - YYYY-MM-DD` 章节并将 `[Unreleased]` 内容归档其中）；
-   - 将该 PR 分支命名为 `release/v<version>`（例如 `release/v0.1.0-Alpha.9`），**或**为 PR 打上 `release` 标签；
+   - 将该 PR 分支命名为 `release/v<version>`（例如 `release/v0.1.0-Alpha.10`），**或**为 PR 打上 `release` 标签；
    - PR 合并前会自动运行 `validate-release-pr` 校验分支版本号与 `CHANGELOG.md` 一致且不重复；合入 `main` 后由 [release-on-pr.yml](.github/workflows/release-on-pr.yml) 自动创建并推送 Tag，随即触发全平台构建与 GitHub Release 发布。
 
 2. **方式二：手动推送受保护版本标签（兜底方式）**
 
 ```bash
 git checkout main && git pull --ff-only git@github.com:luoqingciya/NovaDesk.git main
-git tag -a v0.1.0-Alpha.9 -m "NovaDesk v0.1.0-Alpha.9"
-git push git@github.com:luoqingciya/NovaDesk.git refs/tags/v0.1.0-Alpha.9
+git tag -a v0.1.0-Alpha.10 -m "NovaDesk v0.1.0-Alpha.10"
+git push git@github.com:luoqingciya/NovaDesk.git refs/tags/v0.1.0-Alpha.10
 ```
 
 ## 文档与验收报告索引

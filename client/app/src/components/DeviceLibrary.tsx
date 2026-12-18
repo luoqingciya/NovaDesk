@@ -9,6 +9,7 @@ export function formatGroupedDeviceId(id: string): string {
 }
 
 interface Props {
+  initialRecent?: boolean;
   snapshot: ClientSnapshot;
   locale: Locale;
   bridge: ClientBridge;
@@ -29,9 +30,9 @@ function readPins(): string[] {
   }
 }
 
-export function DeviceLibrary({ snapshot, locale, bridge, currentId, idle, scope, select, connect, runAction }: Props) {
+export function DeviceLibrary({ initialRecent = false, snapshot, locale, bridge, currentId, idle, scope, select, connect, runAction }: Props) {
   const t = MESSAGES[locale];
-  const [recent, setRecent] = useState(false);
+  const [recent, setRecent] = useState(initialRecent);
   const [query, setQuery] = useState("");
   const [pins, setPins] = useState(readPins);
   const [removing, setRemoving] = useState("");

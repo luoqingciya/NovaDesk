@@ -5,6 +5,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
+  type TouchEvent as ReactTouchEvent,
   type WheelEvent as ReactWheelEvent,
 } from "react";
 import type { ClientBridge } from "../api/clientBridge";
@@ -14,6 +15,8 @@ import type {
   ScaleMode,
   VideoFrameMessage,
 } from "../types/session";
+import { AvcDecoder } from "./avc";
+import { TouchViewport } from "./touchViewport";
 import { keyboardEventToVk } from "../utils/keyMap";
 
 interface RemoteCanvasProps {
@@ -21,13 +24,15 @@ interface RemoteCanvasProps {
   inputEnabled: boolean;
   scaleMode: ScaleMode;
   zoom: number;
+  onTouchZoom?: (zoom: number) => Promise<void>;
+  resetView?: number;
   waitingText: string;
   readOnlyHint: string;
   controlHint: string;
   fullscreenBtnLabel: string;
   exitFullscreenBtnLabel: string;
   embedded?: boolean;
-  onDecodedFrame?: (frame: VideoFrameMessage, decodeMs: number) => void;
+  onDecodedFrame?: (frame: VideoFrameMessage, decodeMs: number, renderMs: number, video?: VideoFrame) => void;
 }
 
 interface DrawRect {
@@ -85,6 +90,8 @@ export function RemoteCanvas({
   inputEnabled,
   scaleMode,
   zoom,
+  onTouchZoom,
+  resetView,
   waitingText,
   readOnlyHint,
   controlHint,
@@ -95,6 +102,7 @@ export function RemoteCanvas({
 }: RemoteCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [touch] = useState(() => new TouchViewport());
   const drawRectRef = useRef<DrawRect>({
     dx: 0,
     dy: 0,
@@ -103,9 +111,7 @@ export function RemoteCanvas({
     srcW: 1920,
     srcH: 1080,
   });
-  const latestBitmapRef = useRef<ImageBitmap | HTMLImageElement | null>(null);
-  const decodingRef = useRef(false);
-  const queuedFrameRef = useRef<VideoFrameMessage | null>(null);
+  const latestBitmapRef = useRef<ImageBitmap | HTMLImageElement | VideoFrame | null>(null);
   const pendingMoveRef = useRef<{ nx: number; ny: number } | null>(null);
   const lastMoveSentAtRef = useRef(0);
   const moveTimerRef = useRef<number | null>(null);
@@ -113,20 +119,21 @@ export function RemoteCanvas({
   const [hasFrame, setHasFrame] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
-  const releaseDrawable = (img: ImageBitmap | HTMLImageElement | null) => {
+  const releaseDrawable = (img: ImageBitmap | HTMLImageElement | VideoFrame | null) => {
     if (img && "close" in img && typeof img.close === "function") {
       img.close();
     }
   };
 
+  const mobileCanvas = !!onTouchZoom;
   const drawCurrentBitmap = useCallback(() => {
     const canvas = canvasRef.current;
     const bmp = latestBitmapRef.current;
     if (!canvas || !bmp) {
       return;
     }
-    const imgW = "naturalWidth" in bmp ? bmp.naturalWidth : bmp.width;
-    const imgH = "naturalHeight" in bmp ? bmp.naturalHeight : bmp.height;
+    const imgW = "displayWidth" in bmp ? bmp.displayWidth : "naturalWidth" in bmp ? bmp.naturalWidth : bmp.width;
+    const imgH = "displayHeight" in bmp ? bmp.displayHeight : "naturalHeight" in bmp ? bmp.naturalHeight : bmp.height;
     const dpr = window.devicePixelRatio || 1;
     const cssW = canvas.clientWidth || imgW;
     const cssH = canvas.clientHeight || imgH;
@@ -141,7 +148,7 @@ export function RemoteCanvas({
       return;
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = "#080d16";
+    ctx.fillStyle = mobileCanvas ? "#000" : "#080d16";
     ctx.fillRect(0, 0, cssW, cssH);
 
     const rect = computeDrawRect(
@@ -150,8 +157,9 @@ export function RemoteCanvas({
       imgW,
       imgH,
       scaleMode,
-      zoom,
+      touch.zoom ?? zoom,
     );
+    touch.position(rect);
     drawRectRef.current = {
       ...rect,
       srcW: imgW,
@@ -160,9 +168,14 @@ export function RemoteCanvas({
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "medium";
     ctx.drawImage(bmp, rect.dx, rect.dy, rect.dw, rect.dh);
-  }, [scaleMode, zoom]);
+  }, [scaleMode, zoom, touch, mobileCanvas]);
 
   const drawRef = useRef(drawCurrentBitmap);
+  useEffect(() => {
+    touch.reset();
+    drawRef.current();
+  }, [touch, resetView, scaleMode]);
+
   useEffect(() => {
     drawRef.current = drawCurrentBitmap;
     drawCurrentBitmap();
@@ -197,6 +210,15 @@ export function RemoteCanvas({
   useEffect(() => {
     let mounted = true;
     let detach: (() => void) | undefined;
+    let failed = false;
+    const advertise = (available: boolean) => {
+      if (mounted) void bridge.setDecoderAvailable?.(available).catch(() => {});
+    };
+    const avc = new AvcDecoder(() => {
+      failed = true;
+      advertise(false);
+    });
+    void avc.available().then(supported => advertise(supported && !failed));
 
     const decodeBlobFallback = (blob: Blob): Promise<HTMLImageElement> =>
       new Promise((resolve, reject) => {
@@ -224,39 +246,42 @@ export function RemoteCanvas({
       return decodeBlobFallback(blob);
     };
 
+    // Keep pending work local to this subscription. A failed decode must
+    // still drain the newest arrival, even if the desktop then stays static.
+    let decoding = false;
+    let pending: VideoFrameMessage | null = null;
     const processFrame = async (frame: VideoFrameMessage) => {
-      if (!mounted) {
-        return;
-      }
-      if (decodingRef.current) {
-        queuedFrameRef.current = frame;
-        return;
-      }
-      decodingRef.current = true;
+      if (!mounted) return;
+      pending = frame;
+      if (decoding) return;
+      decoding = true;
       try {
-        let current: VideoFrameMessage | null = frame;
-        while (current && mounted) {
-          queuedFrameRef.current = null;
-          const copy = new Uint8Array(current.jpegBytes.byteLength);
-          copy.set(current.jpegBytes);
-          const blob = new Blob([copy], { type: "image/jpeg" });
+        while (mounted && pending) {
+          const current: VideoFrameMessage = pending;
+          pending = null;
+          const bytes = current.encodedBytes;
+          // Blob snapshots the view itself. Only shared buffers require a copy.
+          const view = bytes.buffer instanceof ArrayBuffer
+            ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+            : bytes.slice();
           const started = performance.now();
-          const decoded = await decodeBlob(blob);
+          const decoded = current.stream?.codec === "H.264"
+            ? await avc.decode(view)
+            : await decodeBlob(new Blob([view], { type: "image/jpeg" })).catch(() => null);
+          if (!decoded) continue;
           if (!mounted) {
             releaseDrawable(decoded);
             break;
           }
           releaseDrawable(latestBitmapRef.current);
           latestBitmapRef.current = decoded;
-          onDecodedFrame?.(current, performance.now() - started);
-          setHasFrame(true);
+          const ready = performance.now();
           drawRef.current();
-          current = queuedFrameRef.current;
+          onDecodedFrame?.(current, ready - started, performance.now() - ready, "displayWidth" in decoded ? decoded : undefined);
+          setHasFrame(true);
         }
-      } catch {
-        // Skip malformed frame
       } finally {
-        decodingRef.current = false;
+        decoding = false;
       }
     };
 
@@ -275,6 +300,8 @@ export function RemoteCanvas({
 
     return () => {
       mounted = false;
+      avc.close();
+      pending = null;
       detach?.();
       releaseDrawable(latestBitmapRef.current);
       latestBitmapRef.current = null;
@@ -283,6 +310,9 @@ export function RemoteCanvas({
 
   useEffect(() => {
     const handleBlurOrHidden = () => {
+      pendingMoveRef.current = null;
+      touch.cancel();
+      drawRef.current();
       if (inputEnabled) {
         void bridge.releaseAllInputs().catch(() => {});
       }
@@ -299,6 +329,8 @@ export function RemoteCanvas({
     document.addEventListener("visibilitychange", onVisibility);
     document.addEventListener("fullscreenchange", onFsChange);
     return () => {
+      pendingMoveRef.current = null;
+      touch.cancel();
       window.removeEventListener("blur", handleBlurOrHidden);
       document.removeEventListener("visibilitychange", onVisibility);
       document.removeEventListener("fullscreenchange", onFsChange);
@@ -307,7 +339,7 @@ export function RemoteCanvas({
         moveTimerRef.current = null;
       }
     };
-  }, [bridge, inputEnabled]);
+  }, [bridge, inputEnabled, touch]);
 
   const sendInput = useCallback(
     (ev: RemoteInputEvent) => {
@@ -318,6 +350,20 @@ export function RemoteCanvas({
     },
     [bridge, inputEnabled],
   );
+
+  const handleTouch = (e: ReactTouchEvent<HTMLCanvasElement>) => {
+    if (!onTouchZoom || !hasFrame) return;
+    const bounds = e.currentTarget.getBoundingClientRect();
+    const points = Array.from(e.touches, p => ({ x: p.clientX - bounds.left, y: p.clientY - bounds.top }));
+    touch.update(e.type, points, e.timeStamp, drawRectRef.current, zoom, sendInput);
+    if (!points.length && touch.zoom !== undefined) {
+      const next = touch.zoom;
+      touch.zoom = undefined;
+      void onTouchZoom(next).finally(() => drawRef.current());
+    } else if (touch.zoom !== undefined || e.type === "touchcancel") {
+      drawRef.current();
+    }
+  };
 
   const clientToNorm = (e: ReactPointerEvent<HTMLCanvasElement>): [number, number] | null => {
     const canvas = canvasRef.current;
@@ -336,72 +382,40 @@ export function RemoteCanvas({
     return [nx, ny];
   };
 
-  const handlePointerMove = (e: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (!inputEnabled) {
-      return;
-    }
-    const coords = clientToNorm(e);
-    if (!coords) {
-      return;
-    }
-    const now = performance.now();
-    const elapsed = now - lastMoveSentAtRef.current;
-    if (elapsed >= 16) {
-      lastMoveSentAtRef.current = now;
-      pendingMoveRef.current = null;
-      if (moveTimerRef.current !== null) {
-        window.clearTimeout(moveTimerRef.current);
-        moveTimerRef.current = null;
-      }
-      sendInput({
-        kind: "pointer_move",
-        norm_x: coords[0],
-        norm_y: coords[1],
-        monitor_id: 1,
-      });
-      return;
-    }
-
-    pendingMoveRef.current = { nx: coords[0], ny: coords[1] };
-    if (moveTimerRef.current === null) {
-      const waitMs = Math.max(1, Math.ceil(16 - elapsed));
-      moveTimerRef.current = window.setTimeout(() => {
-        moveTimerRef.current = null;
-        const p = pendingMoveRef.current;
-        if (p) {
-          pendingMoveRef.current = null;
-          lastMoveSentAtRef.current = performance.now();
-          sendInput({
-            kind: "pointer_move",
-            norm_x: p.nx,
-            norm_y: p.ny,
-            monitor_id: 1,
-          });
-        }
-      }, waitMs);
-    }
-  };
-
-  const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
-    canvasRef.current?.focus();
-    if (!inputEnabled) {
-      return;
-    }
+  const flushMove = () => {
     if (moveTimerRef.current !== null) {
       window.clearTimeout(moveTimerRef.current);
       moveTimerRef.current = null;
     }
+    const point = pendingMoveRef.current;
     pendingMoveRef.current = null;
+    if (!point) return;
+    lastMoveSentAtRef.current = performance.now();
+    sendInput({ kind: "pointer_move", norm_x: point.nx, norm_y: point.ny, monitor_id: 1 });
+  };
+
+  const handlePointerMove = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!inputEnabled || (onTouchZoom && e.pointerType === "touch")) return;
     const coords = clientToNorm(e);
-    if (coords) {
-      lastMoveSentAtRef.current = performance.now();
-      sendInput({
-        kind: "pointer_move",
-        norm_x: coords[0],
-        norm_y: coords[1],
-        monitor_id: 1,
-      });
+    if (!coords) return;
+    pendingMoveRef.current = { nx: coords[0], ny: coords[1] };
+    // Cap high-polling mice at 125 Hz while preserving the final drag position.
+    const wait = 8 - (performance.now() - lastMoveSentAtRef.current);
+    if (wait <= 0) flushMove();
+    else if (moveTimerRef.current === null) {
+      moveTimerRef.current = window.setTimeout(flushMove, Math.ceil(wait));
     }
+  };
+
+  const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (onTouchZoom && e.pointerType === "touch") return;
+    canvasRef.current?.focus();
+    if (!inputEnabled) {
+      return;
+    }
+    const coords = clientToNorm(e);
+    pendingMoveRef.current = coords ? { nx: coords[0], ny: coords[1] } : null;
+    flushMove();
     const btn =
       e.pointerType === "touch" ? "left" : mapPointerButton(e.button);
     if (btn) {
@@ -410,12 +424,14 @@ export function RemoteCanvas({
   };
 
   const handlePointerUp = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (onTouchZoom && e.pointerType === "touch") return;
     if (!inputEnabled) {
       return;
     }
     const btn =
       e.pointerType === "touch" ? "left" : mapPointerButton(e.button);
     if (btn) {
+      flushMove();
       sendInput({ kind: "pointer_button", button: btn, pressed: false });
     }
   };
@@ -490,11 +506,15 @@ export function RemoteCanvas({
           tabIndex={0}
           aria-label={inputEnabled ? controlHint : readOnlyHint}
           className={`uu-remote-canvas${inputEnabled ? " is-interactive" : ""}`}
+          onTouchStart={handleTouch}
+          onTouchMove={handleTouch}
+          onTouchEnd={handleTouch}
+          onTouchCancel={handleTouch}
           onPointerMove={handlePointerMove}
           onPointerDown={handlePointerDown}
           onPointerUp={handlePointerUp}
           onWheel={handleWheel}
-          onBlur={() => { if (inputEnabled) void bridge.releaseAllInputs().catch(() => {}); }}
+          onBlur={() => { pendingMoveRef.current = null; if (inputEnabled) void bridge.releaseAllInputs().catch(() => {}); }}
           onKeyDown={handleKeyDown}
           onKeyUp={handleKeyUp}
           onContextMenu={(e) => e.preventDefault()}

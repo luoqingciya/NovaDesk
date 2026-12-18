@@ -2,6 +2,7 @@ use crate::config::{
     encode_hex, normalize_device_id_input, PersistedConfig, SavedDevice, VideoQuality,
 };
 use crate::host_runtime::{CaptureStopHandle, LiveHostInjector, LiveHostRuntime};
+use crate::stream;
 use novadesk_domain::{
     CallDecision, ConnectionStatus, DeviceCapabilities, DeviceId, EndReason, RemoteInputEvent,
     ScaleMode, SessionRole, SessionScope, SessionState,
@@ -302,6 +303,7 @@ pub struct AppState {
     active_ctrl_tx: Mutex<Option<mpsc::UnboundedSender<OutgoingControl>>>,
     ctrl_input_seq: AtomicU64,
     quality_atomic: Arc<AtomicU8>,
+    decoder_available: AtomicBool,
     fps_atomic: Arc<AtomicU32>,
     res_w_atomic: Arc<AtomicU32>,
     res_h_atomic: Arc<AtomicU32>,
@@ -354,6 +356,7 @@ impl AppState {
             active_ctrl_tx: Mutex::new(None),
             ctrl_input_seq: AtomicU64::new(1),
             quality_atomic: Arc::new(AtomicU8::new(quality_u8)),
+            decoder_available: AtomicBool::new(false),
             fps_atomic: Arc::new(AtomicU32::new(0)),
             res_w_atomic: Arc::new(AtomicU32::new(0)),
             res_h_atomic: Arc::new(AtomicU32::new(0)),
@@ -455,6 +458,10 @@ impl AppState {
             fps: self.fps_atomic.load(Ordering::Relaxed),
         };
         Ok(guard.snapshot(&self.logs))
+    }
+
+    pub fn set_decoder_available(&self, available: bool) {
+        self.decoder_available.store(available, Ordering::Relaxed);
     }
 
     pub fn attach_video_channel_sync(
@@ -1875,6 +1882,7 @@ impl AppState {
 
         // Dedicated OS capture thread: never blocks Tokio executor or contends with input injection
         let quality_cap = Arc::clone(&self.quality_atomic);
+        let (profile_tx, profile_rx) = tokio::sync::watch::channel(None::<stream::Profile>);
         let fps_cap = Arc::clone(&self.fps_atomic);
         let res_w_cap = Arc::clone(&self.res_w_atomic);
         let res_h_cap = Arc::clone(&self.res_h_atomic);
@@ -1885,16 +1893,22 @@ impl AppState {
             let mut sec_started = Instant::now();
             let mut last_err_logged: Option<Instant> = None;
             while !capture.should_stop() {
-                let q = decode_quality(quality_cap.load(Ordering::Relaxed));
-                let (max_w, jpeg_q, target_fps) = q.params();
-                let frame_interval = Duration::from_millis(1000 / target_fps.max(1));
+                let profile = profile_rx.borrow().unwrap_or_else(|| {
+                    stream::Profile::new(decode_quality(quality_cap.load(Ordering::Relaxed)), None)
+                });
+                let mut frame_interval = profile.interval(0);
                 let tick_start = Instant::now();
 
-                match capture.capture_packet(max_w, jpeg_q) {
+                match capture.capture_packet(profile, frame_interval) {
                     Ok(Some(pkt)) => {
-                        if let Ok(hdr) = JpegVideoPacket::decode_header(&pkt) {
-                            res_w_cap.store(hdr.src_width, Ordering::Relaxed);
-                            res_h_cap.store(hdr.src_height, Ordering::Relaxed);
+                        frame_interval = profile.interval(pkt.len());
+                        if let Some((w, h)) = stream::dimensions(&pkt).or_else(|| {
+                            JpegVideoPacket::decode_header(&pkt)
+                                .ok()
+                                .map(|f| (f.src_width, f.src_height))
+                        }) {
+                            res_w_cap.store(w, Ordering::Relaxed);
+                            res_h_cap.store(h, Ordering::Relaxed);
                         }
                         if let Ok(mut slot) = latest_video_cap.0.lock() {
                             *slot = Some(pkt);
@@ -1980,6 +1994,7 @@ impl AppState {
             }
         });
 
+        let reply_tx = ctrl_tx.clone();
         // Input & Control Receiver task
         let input_enabled_in = Arc::clone(&host_ctrl.input_enabled);
         let last_seq_in = Arc::clone(&host_ctrl.last_input_seq);
@@ -1987,8 +2002,25 @@ impl AppState {
         let engine_reader = Arc::clone(self);
         let reader_task = tokio::spawn(async move {
             let mut rx = rx;
+            let mut last_request = None::<Instant>;
             loop {
                 match rx.recv_packet().await {
+                    Ok(E2EPacket::Video(bytes)) => {
+                        if last_request.is_some_and(|at| at.elapsed() < Duration::from_millis(250))
+                        {
+                            continue;
+                        }
+                        if let Some((mode, h264, tier, reply)) =
+                            stream::answer(&bytes, stream::now())
+                        {
+                            last_request = Some(Instant::now());
+                            profile_tx.send_replace(Some(stream::Profile::new(
+                                decode_quality(mode),
+                                Some((h264, tier)),
+                            )));
+                            let _ = reply_tx.send(OutgoingControl::Packet(E2EPacket::Video(reply)));
+                        }
+                    }
                     Ok(E2EPacket::Input(pkt)) => {
                         if !input_enabled_in.load(Ordering::SeqCst) {
                             continue;
@@ -2064,6 +2096,7 @@ impl AppState {
             *guard = Some(ctrl_tx.clone());
         }
         self.ctrl_input_seq.store(1, Ordering::Relaxed);
+        self.set_decoder_available(false);
 
         {
             if let Ok(mut guard) = self.inner.lock() {
@@ -2099,14 +2132,21 @@ impl AppState {
 
         let sid_writer = pending.session_id.clone();
         let engine_writer = Arc::clone(self);
+        let tier = Arc::new(AtomicU8::new(0));
+        let writer_tier = Arc::clone(&tier);
         let writer_task = tokio::spawn(async move {
+            let mut probe = tokio::time::interval(Duration::from_millis(500));
+            probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut stashed: Option<OutgoingControl> = None;
             loop {
                 let first = match stashed.take() {
                     Some(cmd) => cmd,
-                    None => match ctrl_rx.recv().await {
-                        Some(cmd) => cmd,
-                        None => break,
+                    None => tokio::select! {
+                        _=probe.tick()=>OutgoingControl::Packet(E2EPacket::Video(stream::request(
+                            engine_writer.quality_atomic.load(Ordering::Relaxed),
+                            engine_writer.decoder_available.load(Ordering::Relaxed),
+                            writer_tier.load(Ordering::Relaxed),stream::now()))),
+                        cmd=ctrl_rx.recv()=>match cmd {Some(cmd)=>cmd,None=>break},
                     },
                 };
                 match first {
@@ -2158,37 +2198,49 @@ impl AppState {
         let sid_reader = pending.session_id.clone();
         let engine_reader = Arc::clone(self);
         let reader_task = tokio::spawn(async move {
+            let mut network = stream::Network::default();
             let mut frames_in_sec = 0u32;
             let mut sec_started = Instant::now();
             loop {
                 match rx.recv_packet().await {
-                    Ok(E2EPacket::Video(pkt)) => {
-                        if let Ok(frame) = JpegVideoPacket::decode_header(&pkt) {
-                            res_w_atomic.store(frame.src_width, Ordering::Relaxed);
-                            res_h_atomic.store(frame.src_height, Ordering::Relaxed);
-
-                            // Binary payload layout: [src_w:u32 LE][src_h:u32 LE][pts_ms:u64 LE][jpeg_bytes...]
-                            let mut payload = Vec::with_capacity(16 + frame.jpeg_data.len());
-                            payload.extend_from_slice(&frame.src_width.to_le_bytes());
-                            payload.extend_from_slice(&frame.src_height.to_le_bytes());
-                            payload.extend_from_slice(&frame.pts_ms.to_le_bytes());
-                            payload.extend_from_slice(frame.jpeg_data);
-
-                            if let Ok(mut last_guard) = last_video_arc.lock() {
-                                *last_guard = Some(payload.clone());
+                    Ok(E2EPacket::Video(mut pkt)) => {
+                        let received = stream::now();
+                        if let Some(rtt) = network.observe(&pkt, received) {
+                            tier.store(network.tier, Ordering::Relaxed);
+                            if let Ok(mut guard) = engine_reader.inner.lock() {
+                                guard.connection.rtt_ms = Some(rtt);
                             }
-                            if let Ok(ch_guard) = video_ch_arc.lock() {
-                                if let Some(ch) = ch_guard.as_ref() {
-                                    let _ = ch.send(InvokeResponseBody::Raw(payload));
-                                }
+                            continue;
+                        }
+                        let (width, height, payload) =
+                            if let Some((w, h)) = network.receive(&mut pkt, received) {
+                                (w, h, pkt)
+                            } else if let Ok(frame) = JpegVideoPacket::decode_header(&pkt) {
+                                let mut payload = Vec::with_capacity(16 + frame.jpeg_data.len());
+                                payload.extend_from_slice(&frame.src_width.to_le_bytes());
+                                payload.extend_from_slice(&frame.src_height.to_le_bytes());
+                                payload.extend_from_slice(&frame.pts_ms.to_le_bytes());
+                                payload.extend_from_slice(frame.jpeg_data);
+                                (frame.src_width, frame.src_height, payload)
+                            } else {
+                                continue;
+                            };
+                        res_w_atomic.store(width, Ordering::Relaxed);
+                        res_h_atomic.store(height, Ordering::Relaxed);
+                        if let Ok(mut last_guard) = last_video_arc.lock() {
+                            *last_guard = Some(payload.clone());
+                        }
+                        if let Ok(ch_guard) = video_ch_arc.lock() {
+                            if let Some(ch) = ch_guard.as_ref() {
+                                let _ = ch.send(InvokeResponseBody::Raw(payload));
                             }
-                            frames_in_sec += 1;
-                            if sec_started.elapsed() >= Duration::from_secs(1) {
-                                fps_atomic.store(frames_in_sec, Ordering::Relaxed);
-                                frames_in_sec = 0;
-                                sec_started = Instant::now();
-                                engine_reader.emit_snapshot();
-                            }
+                        }
+                        frames_in_sec += 1;
+                        if sec_started.elapsed() >= Duration::from_secs(1) {
+                            fps_atomic.store(frames_in_sec, Ordering::Relaxed);
+                            frames_in_sec = 0;
+                            sec_started = Instant::now();
+                            engine_reader.emit_snapshot();
                         }
                     }
                     Ok(E2EPacket::Control(ctrl)) => match ctrl {
@@ -2310,6 +2362,7 @@ fn encode_quality(q: VideoQuality) -> u8 {
         VideoQuality::Smooth => 0,
         VideoQuality::Balanced => 1,
         VideoQuality::Sharp => 2,
+        VideoQuality::LowLatency => 3,
     }
 }
 
@@ -2317,6 +2370,7 @@ fn decode_quality(v: u8) -> VideoQuality {
     match v {
         0 => VideoQuality::Smooth,
         2 => VideoQuality::Sharp,
+        3 => VideoQuality::LowLatency,
         _ => VideoQuality::Balanced,
     }
 }

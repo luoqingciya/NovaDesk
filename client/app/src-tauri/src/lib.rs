@@ -1,6 +1,9 @@
 pub mod config;
 pub mod engine;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod hardware;
 pub mod host_runtime;
+mod stream;
 
 use crate::config::VideoQuality;
 use crate::engine::{AppState, ClientSnapshot};
@@ -98,6 +101,11 @@ async fn end_session(
 #[tauri::command]
 fn reset_session(state: State<'_, Arc<AppState>>) -> Result<ClientSnapshot, String> {
     state.reset_session_sync()
+}
+
+#[tauri::command]
+fn set_decoder_available(state: State<'_, Arc<AppState>>, available: bool) {
+    state.set_decoder_available(available);
 }
 
 #[tauri::command]
@@ -451,6 +459,7 @@ pub fn run() {
             end_session,
             reset_session,
             attach_video_channel,
+            set_decoder_available,
             send_remote_input,
             send_soft_keyboard_text,
             release_all_inputs,

@@ -43,6 +43,7 @@ export interface ClientBridge {
   revokeControl(): Promise<ClientSnapshot>;
   endSession(reason?: EndReason): Promise<ClientSnapshot>;
   resetSession(): Promise<ClientSnapshot>;
+  setDecoderAvailable?: (available: boolean) => Promise<void>;
   attachVideoChannel(
     onFrame: (frame: VideoFrameMessage) => void,
   ): Promise<() => void>;
@@ -90,13 +91,26 @@ export function decodeVideoFrameBuffer(raw: unknown): VideoFrameMessage | null {
     return null;
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // NDS1 contains host timing, clock-corrected by the native receiver.
+  if (view.getUint32(0) === 0x4e445331) {
+    if (bytes.length <= 40 || bytes[4] > 1 || bytes[7] > 3) return null;
+    return {
+      srcWidth: view.getUint32(8, true), srcHeight: view.getUint32(12, true),
+      ptsMs: Number(view.getBigUint64(16, true)), encodedBytes: bytes.subarray(40),
+      stream: {
+        codec: bytes[4] ? "H.264" : "JPEG", targetFps: bytes[5], tier: bytes[7],
+        captureMs: view.getUint32(24, true) / 1000, encodeMs: view.getUint32(28, true) / 1000,
+        receivedMs: Number(view.getBigUint64(32, true)),
+      },
+    };
+  }
   const srcWidth = view.getUint32(0, true);
   const srcHeight = view.getUint32(4, true);
   const low = view.getUint32(8, true);
   const high = view.getUint32(12, true);
   const ptsMs = high * 4294967296 + low;
-  const jpegBytes = bytes.subarray(16);
-  return { srcWidth, srcHeight, ptsMs, jpegBytes };
+  const encodedBytes = bytes.subarray(16);
+  return { srcWidth, srcHeight, ptsMs, encodedBytes };
 }
 
 export interface TestBridgeHandle {
@@ -629,6 +643,7 @@ export function createClientBridge(): ClientBridge {
   }
   return {
     isNativeDesktopWindow: true,
+    setDecoderAvailable: available => invoke<void>("set_decoder_available", { available }),
     getSnapshot: () => invoke<ClientSnapshot>("get_snapshot"),
     updateServerConfig: (signalUrl, localDeviceId) =>
       invoke<ClientSnapshot>("update_server_config", {

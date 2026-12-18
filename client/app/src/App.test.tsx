@@ -39,6 +39,10 @@ describe("NovaDesk UI", () => {
     expect(await screen.findByText("Scale: 100% Actual")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Sharp" }));
+    const lowLatency = screen.getByRole("button", { name: "Low latency" });
+    await user.click(lowLatency);
+    expect(lowLatency).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText(/Up to 60 FPS/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Ctrl+C" }));
     expect(harness.sentInputs.length).toBeGreaterThanOrEqual(4);
 
@@ -294,26 +298,87 @@ describe("NovaDesk UI", () => {
       screen.queryByRole("checkbox", { name: "Minimize to tray on close" }),
     ).not.toBeInTheDocument();
 
+    const nav = within(screen.getByRole("navigation", { name: "Mobile pagination navigation" }));
+    await user.click(nav.getByRole("button", { name: "Remote assistance" }));
+    expect(screen.getByRole("button", { name: "Start control" })).toBeDisabled();
     await user.type(screen.getByLabelText("Remote Device ID"), "482910374");
-    await user.click(screen.getByRole("button", { name: "Request Control" }));
+    await user.click(screen.getByRole("button", { name: "Start control" }));
     act(() => {
       harness.pushRemoteAccept("control", "relay");
     });
-    expect(await screen.findByText("Path: Encrypted Relay")).toBeInTheDocument();
-
+    expect(await screen.findByRole("dialog")).toHaveClass("mobile-viewer");
+    await user.click(screen.getAllByRole("button", { name: "Keyboard" })[0]);
     const kbInput = screen.getByLabelText("Remote text input");
     await user.type(kbInput, "TopSecret42");
     await user.click(screen.getByRole("button", { name: "Send Text" }));
 
+    await user.click(screen.getByRole("button", { name: "Minimize Window" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByText("Session is still active")).toBeInTheDocument();
+    await user.click(screen.getByText("Session is still active"));
+    await user.click(screen.getByRole("button", { name: "Keyboard" }));
+    expect(await screen.findByLabelText("Remote text input")).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: "Minimize Window" }));
+    await user.click(nav.getByRole("button", { name: "Me" }));
     await user.click(screen.getByRole("button", { name: "Activity Log" }));
     expect(await screen.findByText(/Sent soft keyboard batch/)).toBeInTheDocument();
     expect(screen.queryByText(/TopSecret42/)).not.toBeInTheDocument();
 
+    await user.click(nav.getByRole("button", { name: "Me" }));
     await user.click(screen.getByRole("button", { name: "简体中文" }));
+    await user.click(screen.getByRole("button", { name: "运行日志" }));
     expect(
       await screen.findByRole("heading", { name: "运行与安全审计日志", level: 1 }),
     ).toBeInTheDocument();
     expect(screen.queryByText("Runtime & Security Audit Log")).not.toBeInTheDocument();
+  });
+
+  it("opens a saved Android device in view-only mode without assuming it is online", async () => {
+    const user = userEvent.setup();
+    const harness = createTestBridge(false);
+    await harness.bridge.saveDevice("482910374", "Office");
+    const start = vi.spyOn(harness.bridge, "startCall");
+    render(<App bridge={harness.bridge} initialLocale="en-US" />);
+    await user.click(await screen.findByText("Office"));
+    expect(screen.queryByText("Online")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "View only" }));
+    expect(screen.getByLabelText("Remote Device ID")).toHaveValue("482910374");
+    await user.click(screen.getByRole("button", { name: "Start viewing" }));
+    expect(start).toHaveBeenCalledWith("482910374", "view_only", "");
+  });
+
+  it("opens the Android viewer without desktop APIs and confirms disconnection", async () => {
+    const user = userEvent.setup();
+    const harness = createTestBridge(false);
+    harness.bridge.isNativeDesktopWindow = true;
+    const open = vi.spyOn(harness.bridge, "openRemoteWindow");
+    const close = vi.spyOn(harness.bridge, "closeRemoteWindow");
+    const end = vi.spyOn(harness.bridge, "endSession");
+    render(<App bridge={harness.bridge} initialLocale="en-US" />);
+    const nav = within(await screen.findByRole("navigation", { name: "Mobile pagination navigation" }));
+    await user.click(nav.getByRole("button", { name: "Remote assistance" }));
+    await user.type(await screen.findByLabelText("Remote Device ID"), "482910374");
+    const button = (name: string) => screen.getByRole("button", { name });
+    await user.click(button("Start control"));
+    act(() => harness.pushRemoteAccept("view_only"));
+    expect(await screen.findByRole("dialog")).toHaveClass("mobile-viewer");
+    for (const key of screen.getAllByRole("button", { name: "Keyboard" })) expect(key).toBeDisabled();
+    await user.click(button("Minimize Window"));
+    expect(harness.sentInputs).toContainEqual({ kind: "release_all" });
+    await user.click(screen.getByText("Session is still active"));
+    await user.click(button("Enter desktop"));
+    expect(await screen.findByRole("dialog")).toHaveClass("mobile-viewer");
+    expect(open).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    await user.click(screen.getAllByRole("button", { name: "Control center" })[0]);
+    await user.click(button("End Session"));
+    expect(screen.getByText("End this remote session?")).toBeInTheDocument();
+    await user.click(button("Cancel"));
+    expect(end).not.toHaveBeenCalled();
+    await user.click(button("End Session"));
+    await user.click(button("End Session"));
+    expect(end).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
   it("exposes desktop tray residency controls when running on desktop", async () => {
@@ -353,9 +418,26 @@ describe("NovaDesk UI", () => {
       expect(decoded?.srcWidth).toBe(1920);
       expect(decoded?.srcHeight).toBe(1080);
       expect(decoded?.ptsMs).toBe(12345);
-      expect(Array.from(decoded?.jpegBytes ?? [])).toEqual([0xff, 0xd8, 0xff, 0xd9]);
+      expect(Array.from(decoded?.encodedBytes ?? [])).toEqual([0xff, 0xd8, 0xff, 0xd9]);
     }
     expect(decodeVideoFrameBuffer(new Uint8Array(10))).toBeNull();
+  });
+
+  it("reads negotiated video timestamps from a subarray and rejects truncated frames", () => {
+    const bytes = new Uint8Array(51).subarray(3);
+    const view = new DataView(bytes.buffer, bytes.byteOffset);
+    bytes.set([78, 68, 83, 49, 1, 45, 52, 1]);
+    view.setUint32(8, 1920, true);
+    view.setUint32(12, 1080, true);
+    view.setBigUint64(16, 1700000000000n, true);
+    view.setUint32(24, 2300, true);
+    view.setUint32(28, 5100, true);
+    view.setBigUint64(32, 1700000000015n, true);
+    expect(decodeVideoFrameBuffer(bytes)).toMatchObject({
+      srcWidth: 1920, srcHeight: 1080, ptsMs: 1700000000000,
+      stream: { codec: "H.264", targetFps: 45, tier: 1, captureMs: 2.3, encodeMs: 5.1, receivedMs: 1700000000015 },
+    });
+    expect(decodeVideoFrameBuffer(bytes.subarray(0, 40))).toBeNull();
   });
 
   it("locks incoming call buttons while accept promise is pending and supports mobile pagination tabs", async () => {
@@ -374,12 +456,12 @@ describe("NovaDesk UI", () => {
     await screen.findByText(/Device ID: 719283645/);
 
     const mobileNav = screen.getByRole("navigation", { name: "Mobile pagination navigation" });
-    await user.click(within(mobileNav).getByRole("button", { name: "Settings" }));
+    await user.click(within(mobileNav).getByRole("button", { name: "Me" }));
     expect(
       await screen.findByRole("heading", { name: "Server & Device Settings", level: 1 }),
     ).toBeInTheDocument();
 
-    await user.click(within(mobileNav).getByRole("button", { name: "Logs" }));
+    await user.click(screen.getByRole("button", { name: "Activity Log" }));
     expect(
       await screen.findByRole("heading", { name: "Runtime & Security Audit Log", level: 1 }),
     ).toBeInTheDocument();

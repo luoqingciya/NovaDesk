@@ -21,6 +21,7 @@ pub enum VideoQuality {
     #[default]
     Balanced,
     Sharp,
+    LowLatency,
 }
 
 impl VideoQuality {
@@ -30,6 +31,7 @@ impl VideoQuality {
             Self::Smooth => (960, 52, 30),
             Self::Balanced => (1280, 68, 35),
             Self::Sharp => (1920, 80, 30),
+            Self::LowLatency => (1280, 60, 60),
         }
     }
 }

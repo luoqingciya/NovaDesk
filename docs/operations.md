@@ -45,7 +45,7 @@
      --manifest release-manifest.json \
      --checksums SHA256SUMS.txt \
      --artifacts-dir ./artifacts \
-     --expected-version v0.1.0-Alpha.9
+     --expected-version v0.1.0-Alpha.10
    ```
 2. **桌面端（Windows / Linux）**：
    - Windows 使用 `NovaDesk-<version>-windows-x64-setup.exe`（NSIS）或 `NovaDesk-<version>-windows-x64.msi` 安装、升级与系统“应用与功能”卸载。
@@ -62,5 +62,8 @@
 | 无法 P2P 打洞，每次都走加密中继 | 1. UDP `3478`（STUN）被防火墙/安全组拦截；2. 对端处于对称 NAT（Symmetric NAT）；3. 双方未开通 IPv6 | 确认服务器防火墙与云安全组放行 `3478/udp` 并核验 `/info` 中 `stun_listen_addr`；对称 NAT 环境下自动走加密中继属正常保护行为 |
 | 中继认证报错 `invalid_voucher` | `signal` 与 `relay` `/info` 中的 `voucher_key_fingerprint` 不一致或系统时钟偏差 | 运行 `novadesk-ctl doctor` 检查双端公钥对齐情况与 NTP 时钟 |
 | 呼叫返回 `hosting_not_supported` | 目标设备为 Android 仅主控端或注册能力未开启 `can_host` | 仅可从主控端发起呼叫指向 Windows/Linux 桌面端 |
+| 选择低延迟后仍显示 JPEG | 两端版本、被控端硬件编码器和主控端 WebCodecs 支持情况 | 将两端更新到 Alpha.10 或更高版本。在被控端运行 `ffmpeg -hide_banner -encoders` 检查可用编码器，并确认运行 NovaDesk 的用户能访问 GPU。未安装 FFmpeg 仍可使用 JPEG |
+| 实际帧率低于 60 FPS | 静态画面会跳帧，拥塞时会主动降档 | 持续拖动窗口并打开性能浮窗，比较实际和目标帧率。若传输耗时偏高，先检查直连状态和上行带宽。若编码或解码耗时偏高，尝试「流畅」 |
+| 手机返回后会话仍在线 | 返回只收起远控窗口 | 点击「返回远控」，在「控制中心」中选择「结束会话」并确认 |
 | Wayland 下升级或重连提示重新选屏 | 桌面环境回收恢复令牌、会话类型变更（仅查看 <-> 控制）或权限被撤销 | 按系统弹窗重新授权，或清除本地恢复令牌文件后重连 |
 | 客户端重启服务端后未恢复 | 客户端未在断线后重新执行 `Hello` + `RegisterRequest` | 点击设置页「立即重连」或等待客户端自动退避重连 |

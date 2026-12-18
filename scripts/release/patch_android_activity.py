@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Patch Tauri-generated MainActivity.kt to apply Android system-bar safe-area insets."""
+"""Patch Tauri-generated MainActivity.kt to support WebView back navigation and Android window insets."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ import androidx.core.view.WindowInsetsCompat
 
 // {marker}
 class MainActivity : TauriActivity() {{
+  override val handleBackNavigation: Boolean = true
+
   override fun onCreate(savedInstanceState: Bundle?) {{
     super.onCreate(savedInstanceState)
     WindowCompat.setDecorFitsSystemWindows(window, true)
@@ -31,7 +33,7 @@ class MainActivity : TauriActivity() {{
     val content = findViewById<View>(android.R.id.content) ?: return
     ViewCompat.setOnApplyWindowInsetsListener(content) {{ view, windowInsets ->
       val bars = windowInsets.getInsets(
-        WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+        WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime()
       )
       view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
       WindowInsetsCompat.CONSUMED
@@ -44,6 +46,18 @@ class MainActivity : TauriActivity() {{
 
 def patch_main_activity_text(source: str) -> str:
     if MARKER in source:
+        if "override val handleBackNavigation" not in source:
+            source = source.replace(
+                "  override fun onCreate",
+                "  override val handleBackNavigation: Boolean = true\n\n  override fun onCreate",
+                1,
+            )
+        if "WindowInsetsCompat.Type.ime()" not in source:
+            source = source.replace(
+                "WindowInsetsCompat.Type.displayCutout()",
+                "WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime()",
+                1,
+            )
         return source
     match = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)", source, flags=re.MULTILINE)
     if not match:

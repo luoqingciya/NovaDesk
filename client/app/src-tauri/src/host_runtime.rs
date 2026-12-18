@@ -2,7 +2,10 @@ use novadesk_domain::{DisplayTopology, RemoteInputEvent, SessionScope};
 #[cfg(not(target_os = "android"))]
 use novadesk_host::HostInputInjector;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-use novadesk_media::codec::{frame_quick_hash, FrameSource, JpegVideoPacket};
+use novadesk_media::{
+    codec::{FrameSource, JpegVideoPacket},
+    RawFrame,
+};
 #[cfg(target_os = "linux")]
 use novadesk_platform_linux::{
     probe::LinuxHostProbe,
@@ -39,21 +42,90 @@ pub enum LiveHostRuntime {
     Unsupported,
 }
 
+// Sparse sampling can miss a caret or a single color-channel change until
+// the periodic refresh. Retain ownership of the last frame without copying it.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[derive(Default)]
+struct FrameCache {
+    last: Option<(Arc<RawFrame>, crate::stream::Profile, Instant)>,
+    encoder: crate::hardware::HardwareEncoder,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl FrameCache {
+    fn encode(
+        &mut self,
+        frame: RawFrame,
+        profile: crate::stream::Profile,
+        start: Instant,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let capture = start.elapsed().as_micros() as u32;
+        let encode = Instant::now();
+        let started = crate::stream::now().saturating_sub(u64::from(capture) / 1000);
+        if let Some((prev, old, sent)) = &self.last {
+            if *old == profile
+                && sent.elapsed() < Duration::from_secs(1)
+                && prev.width == frame.width
+                && prev.height == frame.height
+                && prev.data == frame.data
+            {
+                return Ok(None);
+            }
+        }
+        let frame = Arc::new(frame);
+        let mut actual = profile;
+        let hw = if profile.h264 {
+            self.encoder.encode(&frame, profile.width, profile.quality)
+        } else {
+            self.encoder = Default::default();
+            None
+        };
+        actual.h264 = hw.is_some();
+        let bytes = match hw {
+            Some(data) => data,
+            None => JpegVideoPacket::encode_bgra(&frame, profile.width, profile.quality)
+                .map_err(|e| e.to_string())?,
+        };
+        let packet = if profile.extended {
+            let body = if actual.h264 {
+                &bytes[..]
+            } else {
+                JpegVideoPacket::decode_header(&bytes)
+                    .map_err(|e| e.to_string())?
+                    .jpeg_data
+            };
+            crate::stream::packet(
+                actual,
+                (frame.width, frame.height),
+                started,
+                capture,
+                encode.elapsed().as_micros() as u32,
+                body,
+            )
+        } else {
+            bytes
+        };
+        self.last = Some((frame, profile, Instant::now()));
+        Ok(Some(packet))
+    }
+}
+
 enum LiveCaptureBackend {
     #[cfg(target_os = "windows")]
     Windows {
         capture: WindowsScreenCapture,
-        last_hash: u64,
-        last_sent_at: Option<Instant>,
+        cache: FrameCache,
     },
     #[cfg(target_os = "linux")]
     LinuxX11 {
         capture: Box<X11LiveCapture>,
-        last_hash: u64,
-        last_sent_at: Option<Instant>,
+        cache: FrameCache,
     },
     #[cfg(target_os = "linux")]
-    LinuxWayland { session: Arc<WaylandLiveSession> },
+    LinuxWayland {
+        session: Arc<WaylandLiveSession>,
+        cache: FrameCache,
+    },
     #[cfg(target_os = "android")]
     Unsupported,
 }
@@ -138,12 +210,11 @@ impl LiveHostRuntime {
 
         #[cfg(target_os = "linux")]
         {
+            let _ = (max_width, quality);
             let report = LinuxHostProbe::from_system();
             match report.display_server {
                 DisplayServer::Wayland => {
-                    match WaylandLiveSession::start(scope, max_width, quality, restore_store_path)
-                        .await
-                    {
+                    match WaylandLiveSession::start_raw(scope, restore_store_path).await {
                         Ok(session) => Ok(Self::LinuxWayland { session }),
                         Err(wayland_err) => {
                             let lower = wayland_err.to_ascii_lowercase();
@@ -214,8 +285,7 @@ impl LiveHostRuntime {
                 LiveHostCapture {
                     inner: LiveCaptureBackend::Windows {
                         capture,
-                        last_hash: 0,
-                        last_sent_at: None,
+                        cache: FrameCache::default(),
                     },
                     stop_flag,
                 },
@@ -232,8 +302,7 @@ impl LiveHostRuntime {
                 LiveHostCapture {
                     inner: LiveCaptureBackend::LinuxX11 {
                         capture,
-                        last_hash: 0,
-                        last_sent_at: None,
+                        cache: FrameCache::default(),
                     },
                     stop_flag,
                 },
@@ -248,6 +317,7 @@ impl LiveHostRuntime {
                     LiveHostCapture {
                         inner: LiveCaptureBackend::LinuxWayland {
                             session: Arc::new(session),
+                            cache: FrameCache::default(),
                         },
                         stop_flag,
                     },
@@ -289,7 +359,7 @@ impl LiveHostCapture {
             stop_flag: Arc::clone(&self.stop_flag),
             #[cfg(target_os = "linux")]
             wayland: match &self.inner {
-                LiveCaptureBackend::LinuxWayland { session } => Some(Arc::clone(session)),
+                LiveCaptureBackend::LinuxWayland { session, .. } => Some(Arc::clone(session)),
                 _ => None,
             },
         }
@@ -301,59 +371,36 @@ impl LiveHostCapture {
 
     /// Captures and encodes a frame into an `NDVJ` JPEG packet, returning `Ok(None)` when
     /// an identical static frame was skipped within the 1s keyframe-refresh interval.
-    pub fn capture_packet(
+    pub(crate) fn capture_packet(
         &mut self,
-        max_width: u32,
-        quality: u8,
+        profile: crate::stream::Profile,
+        interval: std::time::Duration,
     ) -> Result<Option<Vec<u8>>, String> {
+        #[cfg(not(target_os = "android"))]
+        let started = Instant::now();
+        #[cfg(not(target_os = "linux"))]
+        let _ = interval;
         match &mut self.inner {
             #[cfg(target_os = "windows")]
-            LiveCaptureBackend::Windows {
-                capture,
-                last_hash,
-                last_sent_at,
-            } => {
-                let frame = capture.capture_frame()?;
-                let h = frame_quick_hash(&frame.data);
-                let refresh_due = last_sent_at
-                    .map(|t| t.elapsed() >= Duration::from_secs(1))
-                    .unwrap_or(true);
-                if h == *last_hash && !refresh_due {
-                    return Ok(None);
-                }
-                let pkt = JpegVideoPacket::encode_bgra(&frame, max_width, quality)
-                    .map_err(|e| e.to_string())?;
-                *last_hash = h;
-                *last_sent_at = Some(Instant::now());
-                Ok(Some(pkt))
+            LiveCaptureBackend::Windows { capture, cache } => {
+                cache.encode(capture.capture_frame()?, profile, started)
             }
             #[cfg(target_os = "linux")]
-            LiveCaptureBackend::LinuxX11 {
-                capture,
-                last_hash,
-                last_sent_at,
-            } => {
-                let frame = capture.capture_frame()?;
-                let h = frame_quick_hash(&frame.data);
-                let refresh_due = last_sent_at
-                    .map(|t| t.elapsed() >= Duration::from_secs(1))
-                    .unwrap_or(true);
-                if h == *last_hash && !refresh_due {
-                    return Ok(None);
-                }
-                let pkt = JpegVideoPacket::encode_bgra(&frame, max_width, quality)
-                    .map_err(|e| e.to_string())?;
-                *last_hash = h;
-                *last_sent_at = Some(Instant::now());
-                Ok(Some(pkt))
+            LiveCaptureBackend::LinuxX11 { capture, cache } => {
+                cache.encode(capture.capture_frame()?, profile, started)
             }
             #[cfg(target_os = "linux")]
-            LiveCaptureBackend::LinuxWayland { session } => {
-                session.next_encoded_packet(Duration::from_millis(16))
+            LiveCaptureBackend::LinuxWayland { session, cache } => {
+                let Some(frame) = session.next_raw(interval)? else {
+                    return Ok(None);
+                };
+                let age = crate::stream::now().saturating_sub(frame.pts_ms).min(1000);
+                cache.encode(frame, profile, Instant::now() - Duration::from_millis(age))
             }
             #[cfg(target_os = "android")]
             LiveCaptureBackend::Unsupported => {
-                Err("host capture unsupported on Android".to_string())
+                let _ = profile;
+                Err("host capture unsupported on Android".into())
             }
         }
     }
@@ -366,7 +413,7 @@ impl LiveHostCapture {
             #[cfg(target_os = "linux")]
             LiveCaptureBackend::LinuxX11 { capture, .. } => capture.stop(),
             #[cfg(target_os = "linux")]
-            LiveCaptureBackend::LinuxWayland { session } => session.stop(),
+            LiveCaptureBackend::LinuxWayland { session, .. } => session.stop(),
             #[cfg(target_os = "android")]
             LiveCaptureBackend::Unsupported => {}
         }
@@ -389,5 +436,42 @@ impl LiveHostInjector {
                 Err("host input unsupported on Android".to_string())
             }
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+mod frame_tests {
+    use super::*;
+    use novadesk_media::generate_test_pattern_bgra;
+
+    #[test]
+    fn tiny_changes_and_quality_updates_bypass_static_skip() {
+        let mut cache = FrameCache::default();
+        let profile = crate::stream::Profile::new(crate::config::VideoQuality::Balanced, None);
+        let sharp = crate::stream::Profile::new(crate::config::VideoQuality::Sharp, None);
+        let mut frame = generate_test_pattern_bgra(128, 72, 1);
+        assert!(cache
+            .encode(frame.clone(), profile, Instant::now())
+            .unwrap()
+            .is_some());
+        frame.pts_ms += 30;
+        assert!(cache
+            .encode(frame.clone(), profile, Instant::now())
+            .unwrap()
+            .is_none());
+        frame.data[1] ^= 255;
+        assert!(cache
+            .encode(frame.clone(), profile, Instant::now())
+            .unwrap()
+            .is_some());
+        assert!(cache
+            .encode(frame.clone(), sharp, Instant::now())
+            .unwrap()
+            .is_some());
+        cache.last.as_mut().unwrap().2 -= Duration::from_secs(1);
+        assert!(cache
+            .encode(frame, sharp, Instant::now())
+            .unwrap()
+            .is_some());
     }
 }

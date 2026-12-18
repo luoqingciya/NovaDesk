@@ -1,16 +1,16 @@
 import {
   ArrowRight, Check, Copy, Eye, EyeOff, History, Laptop, Monitor,
   MonitorSmartphone, MousePointer2, PanelLeftClose, PanelLeftOpen, RefreshCw, Settings, ShieldCheck,
-  LoaderCircle, Sun,
+  LoaderCircle, Sun, UserRound, PanelsTopLeft, ChevronLeft,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { flushSync } from "react-dom";
 import appIcon from "./assets/novadesk-icon.png";
 import { createClientBridge, isValidDeviceId, type ClientBridge } from "./api/clientBridge";
+import { MobileDevices, phoneLabels } from "./components/MobileDevices";
 import { DeviceLibrary, formatGroupedDeviceId } from "./components/DeviceLibrary";
 import { useAppearance } from "./components/useAppearance";
 import { IncomingCallModal } from "./components/IncomingCallModal";
-import { RemoteCanvas } from "./components/RemoteCanvas";
 import { RemoteViewerWindow } from "./components/RemoteViewerWindow";
 import {
   detectInitialLocale,
@@ -20,12 +20,11 @@ import {
   type Locale,
 } from "./i18n";
 import type { ClientSnapshot, SessionScope } from "./types/session";
-import { VK_CODES } from "./utils/keyMap";
 
-type WorkspaceTab = "devices" | "session" | "settings" | "logs";
+type WorkspaceTab = "assist" | "library" | "devices" | "session" | "settings" | "logs";
 type LogLevel = "error" | "warn" | "success" | "info";
 
-const TAB_ORDER: WorkspaceTab[] = ["devices", "session", "settings", "logs"];
+const TAB_ORDER: WorkspaceTab[] = ["devices", "assist", "library", "session", "settings", "logs"];
 
 function classifyLogEntry(entry: string): LogLevel {
   const lower = entry.toLowerCase();
@@ -85,6 +84,13 @@ export function App({
   const [bridge] = useState<ClientBridge>(() => providedBridge ?? createClientBridge());
   const [snapshot, setSnapshot] = useState<ClientSnapshot | null>(null);
   const [locale, setLocale] = useState<Locale>(() => detectInitialLocale(initialLocale));
+  const phone = phoneLabels[locale];
+  const [recentList, setRecentList] = useState(false);
+  const [viewerTool, setViewerTool] = useState<"panel" | "keyboard">();
+  const [preview, setPreview] = useState("");
+  const liveId = snapshot?.session.kind === "active" ? snapshot.session.session_id : null;
+  useEffect(() => { setPreview(""); setViewerTool(undefined); }, [liveId]);
+  useEffect(() => () => { if (preview) URL.revokeObjectURL(preview); }, [preview]);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("devices");
   const [transitionDir, setTransitionDir] = useState<"forward" | "backward">("forward");
   const [showPopupOverlay, setShowPopupOverlay] = useState(false);
@@ -116,7 +122,6 @@ export function App({
   useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
   const [serverUrlInput, setServerUrlInput] = useState("");
   const [localIdInput, setLocalIdInput] = useState("");
-  const [softKeyText, setSoftKeyText] = useState("");
   const [copiedId, setCopiedId] = useState(false);
   const [refreshed, setRefreshed] = useState(false);
   const [calling, setCalling] = useState(false);
@@ -135,6 +140,7 @@ export function App({
   activeTabRef.current = activeTab;
   const t = MESSAGES[locale];
 
+  const platformKind = snapshot?.capabilities.platform ?? null;
   const navigateTab = useCallback((nextTab: WorkspaceTab) => {
     const prevTab = activeTabRef.current;
     if (nextTab === prevTab) {
@@ -154,8 +160,10 @@ export function App({
       setConfirmClear(false);
       setTransitionDir(dir);
       setActiveTab(nextTab);
+      if (platformKind === "android") document.scrollingElement?.scrollTo?.(0, 0);
     };
     if (
+      platformKind !== "android" &&
       typeof document !== "undefined" &&
       typeof document.startViewTransition === "function" &&
       !reducedMotion
@@ -166,10 +174,10 @@ export function App({
     } else {
       apply();
     }
-  }, []);
+  }, [platformKind]);
 
   useEffect(() => {
-    if (activeTab === "devices" && focusOnReturn.current) {
+    if ((activeTab === "devices" || activeTab === "assist") && focusOnReturn.current) {
       document.getElementById(focusOnReturn.current)?.focus();
       focusOnReturn.current = "";
     }
@@ -229,23 +237,18 @@ export function App({
   const sessionKind = snapshot?.session.kind ?? null;
   const sessionRole =
     snapshot?.session.kind === "active" ? snapshot.session.role : null;
-  const platformKind = snapshot?.capabilities.platform ?? null;
 
   useEffect(() => {
     if (!sessionKind || !platformKind) {
       return;
     }
-    const isDesktopClient = platformKind !== "android";
     if (sessionKind === "active") {
       setError(null);
       navigateTab("session");
-      if (isDesktopClient && sessionRole === "controller") {
-        if (!bridge.isNativeDesktopWindow && !isRemoteWindow) {
-          setShowPopupOverlay(true);
-        }
-      } else {
-        setShowPopupOverlay(false);
-      }
+      setShowPopupOverlay(
+        sessionRole === "controller" && !isRemoteWindow &&
+        (platformKind === "android" || !bridge.isNativeDesktopWindow)
+      );
     } else if (sessionKind === "calling") {
       setShowPopupOverlay(false);
       navigateTab("session");
@@ -260,6 +263,16 @@ export function App({
     isRemoteWindow,
     navigateTab,
   ]);
+
+  useEffect(() => {
+    if (platformKind !== "android" || sessionRole !== "controller") return;
+    const updateLifecycle = () => {
+      const action = document.hidden ? bridge.triggerAppBackground() : bridge.triggerAppResume();
+      void action.catch(() => {});
+    };
+    document.addEventListener("visibilitychange", updateLifecycle);
+    return () => document.removeEventListener("visibilitychange", updateLifecycle);
+  }, [bridge, platformKind, sessionRole]);
 
   const runAction = async (fn: () => Promise<ClientSnapshot>) => {
     setError(null);
@@ -317,7 +330,7 @@ export function App({
   const isDesktop = capabilities.platform !== "android";
 
   const handleShowRemoteWindow = () => {
-    if (bridge.isNativeDesktopWindow) {
+    if (isDesktop && bridge.isNativeDesktopWindow) {
       void bridge.openRemoteWindow().catch(() => {});
     } else {
       setShowPopupOverlay(true);
@@ -325,15 +338,16 @@ export function App({
   };
 
   const handleMinimizePopup = () => {
+    setViewerTool(undefined);
     setShowPopupOverlay(false);
+    if (!isDesktop) navigateTab("devices");
     void bridge.releaseAllInputs().catch(() => {});
-    if (bridge.isNativeDesktopWindow) {
+    if (isDesktop && bridge.isNativeDesktopWindow) {
       void bridge.closeRemoteWindow().catch(() => {});
     }
   };
 
   const handleEndSession = () => {
-    setShowPopupOverlay(false);
     void runAction(() => bridge.endSession("user_ended"));
   };
 
@@ -434,7 +448,18 @@ export function App({
     });
   };
 
+  const openLibrary = (recent = false) => {
+    setRecentList(recent);
+    navigateTab("library");
+  };
+  const openAssist = (id: string, mode: SessionScope) => {
+    changePeer(id);
+    setScope(mode);
+    navigateTab("assist");
+  };
   const viewTitle =
+    activeTab === "assist" ? phone.assist :
+    activeTab === "library" ? phone.manage :
     activeTab === "devices"
       ? t.titleDevices
       : activeTab === "session"
@@ -466,16 +491,31 @@ export function App({
       ? snapshot.saved_devices.find((d) => d.id === session.peer_id)?.alias || session.peer_id
       : "";
 
-  const renderDesktopActiveControllerCard = () => {
+  const renderControllerCard = () => {
     if (session.kind !== "active" || session.role !== "controller") {
       return null;
+    }
+    if (!isDesktop) {
+      return (
+        <article className="mobile-session">
+          <div className="mobile-session-peer">
+            <Monitor size={22} />
+            <strong>{activePeerDisplay}</strong>
+            <span>{t.metricScope(session.granted_scope)}</span>
+          </div>
+          <p><span className="uu-dot is-online" />{t.sessionActive}</p>
+          <button className="primary" onClick={handleShowRemoteWindow}>
+            {t.resumeViewer}<ArrowRight size={18} />
+          </button>
+        </article>
+      );
     }
     const qualityLabel =
       snapshot.video_quality === "smooth"
         ? t.qualitySmoothBtn
         : snapshot.video_quality === "balanced"
           ? t.qualityBalancedBtn
-          : t.qualitySharpBtn;
+          : snapshot.video_quality === "low_latency" ? t.lowLatency : t.qualitySharpBtn;
     const scaleLabel =
       snapshot.scale_mode === "fit"
         ? t.scaleFitBtn
@@ -565,7 +605,7 @@ export function App({
                     ? "balanced"
                     : snapshot.video_quality === "balanced"
                       ? "sharp"
-                      : "smooth",
+                      : snapshot.video_quality === "sharp" ? "low_latency" : "smooth",
                 ),
               )
             }
@@ -602,7 +642,7 @@ export function App({
   };
 
   return (
-    <div className={compact ? "uu-shell compact" : "uu-shell"}>
+    <div className={compact ? "uu-shell compact" : "uu-shell"} data-platform={capabilities.platform} data-page={activeTab}>
       {notice && <div className="toast" role="status"><Check size={17} />{notice}</div>}
       <header inert={showPopupOverlay} className="uu-mobile-topbar">
         <div className="uu-mobile-brand">
@@ -643,7 +683,7 @@ export function App({
         </div>
       </header>
 
-      <aside inert={showPopupOverlay} className="uu-sidebar" aria-label={t.sidebarAria}>
+      <aside aria-hidden={!isDesktop} inert={showPopupOverlay} className="uu-sidebar" aria-label={t.sidebarAria}>
         <div className="uu-brand">
           <div className="uu-brand-mark" aria-hidden="true">
             <img
@@ -707,7 +747,10 @@ export function App({
 
       <main inert={showPopupOverlay} className="uu-main">
         <div className="uu-main-inner">
-          <header className="uu-header">
+          {(isDesktop || activeTab !== "devices") && <header className="uu-header">
+            {!isDesktop && (activeTab === "library" || activeTab === "logs") && (
+              <button aria-label={phone.back} onClick={() => navigateTab(activeTab === "logs" ? "settings" : "devices")}><ChevronLeft /></button>
+            )}
             <div className="uu-header-title">
               <h1>{viewTitle}</h1>
             </div>
@@ -725,7 +768,7 @@ export function App({
                 </span>
               )}
             </div>
-          </header>
+          </header>}
 
           {error && (
             <div className="error-banner" role="alert">
@@ -761,11 +804,20 @@ export function App({
             data-tab={activeTab}
             data-dir={transitionDir}
           >
-            {activeTab === "devices" && (
+            {!isDesktop && activeTab === "devices" && (
+              <MobileDevices snapshot={snapshot} locale={locale} preview={preview} busy={!isIdle}
+                assist={openAssist} manage={() => openLibrary()} historyList={() => openLibrary(true)}
+                copy={id => void copyText(id, setCopiedId)}
+                save={id => void runAction(() => bridge.saveDevice(id, id))}
+                resume={tool => { setViewerTool(tool); handleShowRemoteWindow(); }} />
+            )}
+            {(isDesktop ? activeTab === "devices" : activeTab === "assist") && (
               <>
-                {isDesktop && renderDesktopActiveControllerCard()}
+                {renderControllerCard()}
 
+                {(isDesktop || isIdle || calling) && (
                 <section className="uu-assist-stack" aria-label={t.navDevices}>
+                  {isDesktop && (
                   <article className="access-card" aria-labelledby="this-device-heading">
                     <div className="access-heading">
                       <h2 id="this-device-heading"><Monitor />{t.thisDeviceHeading}</h2>
@@ -832,10 +884,12 @@ export function App({
                       </>
                     )}
                   </article>
+                  )}
 
                   <article className="uu-tiered-card uu-connect-card" aria-labelledby="connect-heading">
                     <div className="uu-tiered-head">
-                      <h2 id="connect-heading"><MousePointer2 />{t.connectHeading}</h2>
+                      <h2 id="connect-heading">{isDesktop ? <><MousePointer2 />{t.connectHeading}</> : phone.partner}</h2>
+                      {!isDesktop && <p>{phone.help}</p>}
                     </div>
                     <div className="uu-tiered-body">
                       <form
@@ -858,7 +912,7 @@ export function App({
                               autoComplete="off"
                               value={peerIdInput}
                               onChange={(e) => changePeer(e.target.value)}
-                              placeholder={t.pasteHint}
+                              placeholder={isDesktop ? t.pasteHint : phone.placeholder}
                               onPaste={e => {
                                 const text = e.clipboardData.getData("text/plain").trim();
                                 const match = /^([A-Za-z0-9_ -]+)\s+\(([A-Za-z0-9]{6})\)$/.exec(text);
@@ -874,7 +928,7 @@ export function App({
                               disabled={!isIdle}
                             />
                           </div>
-                          <div className="uu-connect-field">
+                          {(isDesktop || currentId || peerPasswordInput) && <div className="uu-connect-field">
                             <label htmlFor="peer-password-input">{t.peerPasswordLabel}</label>
                             <div className="uu-password-row">
                               <input
@@ -901,32 +955,49 @@ export function App({
                                 {showPeerPassword ? <EyeOff /> : <Eye />}
                               </button>
                             </div>
-                          </div>
+                          </div>}
                         </div>
                         <div className="actions uu-connect-actions">
-                          <select aria-label={t.mode} value={scope} disabled={!isIdle}
+                          {(isDesktop || currentId) && <select aria-label={t.mode} value={scope} disabled={!isIdle}
                             onChange={e => setScope(e.target.value as SessionScope)}>
                             <option value="control">{t.controlMode}</option>
                             <option value="view_only">{t.requestViewOnlyBtn}</option>
-                          </select>
-                          <button type="submit" className="primary" disabled={!isIdle || !snapshot.online}>
-                            {calling ? t.waiting : scope === "control" ? t.requestControlBtn : t.requestViewOnlyBtn}
-                            {calling ? <LoaderCircle className="spinner" /> : <ArrowRight />}
+                          </select>}
+                          <button type="submit" className="primary" disabled={!isIdle || !snapshot.online || (!isDesktop && !currentId)}>
+                            {calling ? t.waiting : scope === "control" ? (isDesktop ? t.requestControlBtn : phone.start) : (isDesktop ? t.requestViewOnlyBtn : phone.watch)}
+                            {calling ? <LoaderCircle className="spinner" /> : isDesktop && <ArrowRight />}
                           </button>
                         </div>
                       </form>
+                      {!isDesktop && <div className="assist-links">
+                        <button onClick={() => openLibrary(true)}>{t.recent}</button>
+                        <button onClick={() => openLibrary()}>{phone.saved}</button>
+                      </div>}
                     </div>
                   </article>
                 </section>
+                )}
+                {!isDesktop && session.kind === "calling" && (
+                  <button className="primary" onClick={() => navigateTab("session")}>
+                    {t.callingText(session.peer_id, session.requested_scope)}
+                  </button>
+                )}
 
-                <DeviceLibrary snapshot={snapshot} locale={locale} bridge={bridge} idle={isIdle}
+              </>
+            )}
+            {(isDesktop ? activeTab === "devices" : activeTab === "library") && (
+                <DeviceLibrary initialRecent={recentList} snapshot={snapshot} locale={locale} bridge={bridge} idle={isIdle}
                   currentId={currentId} runAction={runAction} scope={scope}
                   select={id => {
+                    if (!isDesktop) {
+                      focusOnReturn.current = "peer-password-input";
+                      openAssist(id, scope);
+                      return;
+                    }
                     changePeer(id);
                     document.getElementById("peer-password-input")?.focus();
                   }}
                   connect={id => startOutboundCall(id, scope)} />
-              </>
             )}
 
             {activeTab === "session" && (
@@ -940,7 +1011,7 @@ export function App({
                         {t.idleStageText}
                         <button className="primary" onClick={() => {
                           focusOnReturn.current = "peer-id-input";
-                          navigateTab("devices");
+                          navigateTab(isDesktop ? "devices" : "assist");
                         }}>{t.startSession}</button>
                       </div>
                     </div>
@@ -1040,241 +1111,7 @@ export function App({
                     </div>
                   </div>
                 )}
-                {session.kind === "active" && session.role === "controller" && (
-                  isDesktop ? (
-                    renderDesktopActiveControllerCard()
-                  ) : (
-                    <div className="uu-stage">
-                      <div className="uu-stage-bar">
-                        <div className="uu-stage-metrics tabular">
-                          <span className="uu-stage-chip">{t.metricSession(session.session_id)}</span>
-                          <span className="uu-stage-chip">{t.metricPeer(session.peer_id)}</span>
-                          <span className="uu-stage-chip">{t.metricRole(session.role)}</span>
-                          <span className="uu-stage-chip">{t.metricScope(session.granted_scope)}</span>
-                          <span className="uu-stage-chip">{t.metricInput(session.input_enabled)}</span>
-                          <span className="uu-stage-chip">
-                            {t.metricResolution(
-                              snapshot.video_stats.width,
-                              snapshot.video_stats.height,
-                              snapshot.video_stats.fps,
-                            )}
-                          </span>
-                          <span className="uu-stage-chip">{t.metricScale(snapshot.scale_mode)}</span>
-                          <span className="uu-stage-chip">{t.metricOrientation(snapshot.mobile.orientation)}</span>
-                          <span className="uu-stage-chip">{t.metricZoom(snapshot.mobile.zoom)}</span>
-                          <span className="uu-stage-chip">{t.metricLifecycle(snapshot.mobile.lifecycle)}</span>
-                          {snapshot.connection.endpoint && (
-                            <span className="uu-stage-chip">{t.metricEndpoint(snapshot.connection.endpoint)}</span>
-                          )}
-                          {snapshot.connection.short_auth_code && (
-                            <span className="uu-stage-chip">{t.metricSas(snapshot.connection.short_auth_code)}</span>
-                          )}
-                          {snapshot.connection.rtt_ms !== null && (
-                            <span className="uu-stage-chip">{t.metricRtt(snapshot.connection.rtt_ms)}</span>
-                          )}
-                        </div>
-
-                        <div className="actions">
-                          <div className="uu-segmented" role="group" aria-label={t.scaleGroupAria}>
-                            <button
-                              type="button"
-                              className={snapshot.scale_mode === "fit" ? "primary" : undefined}
-                              onClick={() => void runAction(() => bridge.setScaleMode("fit"))}
-                            >
-                              {t.scaleFitBtn}
-                            </button>
-                            <button
-                              type="button"
-                              className={snapshot.scale_mode === "actual" ? "primary" : undefined}
-                              onClick={() => void runAction(() => bridge.setScaleMode("actual"))}
-                            >
-                              {t.scaleActualBtn}
-                            </button>
-                            <button
-                              type="button"
-                              className={snapshot.scale_mode === "stretch" ? "primary" : undefined}
-                              onClick={() => void runAction(() => bridge.setScaleMode("stretch"))}
-                            >
-                              {t.scaleStretchBtn}
-                            </button>
-                          </div>
-
-                          <div className="uu-segmented" role="group" aria-label={t.qualityGroupAria}>
-                            <button
-                              type="button"
-                              className={snapshot.video_quality === "smooth" ? "primary" : undefined}
-                              onClick={() => void runAction(() => bridge.setVideoQuality("smooth"))}
-                            >
-                              {t.qualitySmoothBtn}
-                            </button>
-                            <button
-                              type="button"
-                              className={snapshot.video_quality === "balanced" ? "primary" : undefined}
-                              onClick={() => void runAction(() => bridge.setVideoQuality("balanced"))}
-                            >
-                              {t.qualityBalancedBtn}
-                            </button>
-                            <button
-                              type="button"
-                              className={snapshot.video_quality === "sharp" ? "primary" : undefined}
-                              onClick={() => void runAction(() => bridge.setVideoQuality("sharp"))}
-                            >
-                              {t.qualitySharpBtn}
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-
-                      {snapshot.connection.fallback_reason && (
-                        <div className="uu-stage-notice" role="status">
-                          {t.fallbackReasonBanner(snapshot.connection.fallback_reason)}
-                        </div>
-                      )}
-
-                      <RemoteCanvas
-                        bridge={bridge}
-                        inputEnabled={session.input_enabled}
-                        scaleMode={snapshot.scale_mode}
-                        zoom={snapshot.mobile.zoom}
-                        waitingText={t.canvasWaitingFrame}
-                        readOnlyHint={t.canvasReadOnlyHint}
-                        controlHint={t.canvasControlHint}
-                        fullscreenBtnLabel={t.fullscreenBtn}
-                        exitFullscreenBtnLabel={t.exitFullscreenBtn}
-                      />
-
-                      <div className="uu-stage-controls">
-                        <div className="actions uu-soft-kbd-row" aria-label={t.softKeyboardAria}>
-                          <input
-                            aria-label={t.softKeyboardInputAria}
-                            type="text"
-                            value={softKeyText}
-                            disabled={!session.input_enabled}
-                            placeholder={t.softKeyboardPlaceholder}
-                            onChange={(e) => setSoftKeyText(e.target.value)}
-                          />
-                          <button
-                            type="button"
-                            disabled={!session.input_enabled}
-                            onClick={() => {
-                              const textToSend = softKeyText;
-                              setSoftKeyText("");
-                              void runAction(() => bridge.sendSoftKeyboardText(textToSend));
-                            }}
-                          >
-                            {t.sendSoftKeyboardBtn}
-                          </button>
-                        </div>
-
-                        <div className="actions uu-quick-keys-row" aria-label={t.quickKeysAria}>
-                          <button
-                            type="button"
-                            disabled={!session.input_enabled}
-                            onClick={() => void sendComboKey([], VK_CODES.ESCAPE)}
-                          >
-                            Esc
-                          </button>
-                          <button
-                            type="button"
-                            disabled={!session.input_enabled}
-                            onClick={() => void sendComboKey([], VK_CODES.TAB)}
-                          >
-                            Tab
-                          </button>
-                          <button
-                            type="button"
-                            disabled={!session.input_enabled}
-                            onClick={() => void sendComboKey([VK_CODES.CONTROL], VK_CODES.KEY_C)}
-                          >
-                            Ctrl+C
-                          </button>
-                          <button
-                            type="button"
-                            disabled={!session.input_enabled}
-                            onClick={() => void sendComboKey([VK_CODES.CONTROL], VK_CODES.KEY_V)}
-                          >
-                            Ctrl+V
-                          </button>
-                        </div>
-
-                        <div className="actions uu-session-tools-row">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void runAction(() =>
-                                bridge.setViewportTransform(
-                                  snapshot.mobile.orientation === "portrait"
-                                    ? "landscape"
-                                    : "portrait",
-                                  snapshot.mobile.zoom,
-                                ),
-                              )
-                            }
-                          >
-                            {t.toggleOrientationBtn}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void runAction(() =>
-                                bridge.setViewportTransform(
-                                  snapshot.mobile.orientation,
-                                  Math.min(5.0, snapshot.mobile.zoom + 0.5),
-                                ),
-                              )
-                            }
-                          >
-                            {t.zoomInBtn}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void runAction(() =>
-                                bridge.setViewportTransform(
-                                  snapshot.mobile.orientation,
-                                  Math.max(1.0, snapshot.mobile.zoom - 0.5),
-                                ),
-                              )
-                            }
-                          >
-                            {t.zoomOutBtn}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void runAction(() =>
-                                bridge.setViewportTransform(snapshot.mobile.orientation, 1.0),
-                              )
-                            }
-                          >
-                            {t.resetZoomBtn}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void runAction(() => bridge.triggerAppBackground())}
-                          >
-                            {t.backgroundBtn}
-                          </button>
-                          {session.granted_scope === "control" && (
-                            <button
-                              type="button"
-                              onClick={() => void runAction(() => bridge.revokeControl())}
-                            >
-                              {t.revokeControlBtn}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="danger"
-                            onClick={handleEndSession}
-                          >
-                            {t.endSessionBtn}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )
-                )}
+                {session.kind === "active" && session.role === "controller" && renderControllerCard()}
                 {session.kind === "ended" && (
                   <>
                     {snapshot.last_reject_reason && (
@@ -1304,7 +1141,7 @@ export function App({
                             setScope(lastOutbound.scope);
                             setPeerPasswordInput("");
                             focusOnReturn.current = passwordRejected ? "peer-password-input" : "peer-id-input";
-                            navigateTab("devices");
+                            navigateTab(isDesktop ? "devices" : "assist");
                           }}>{passwordRejected ? t.editRetry : t.editConnection}</button>
                           {!snapshot.last_reject_reason && (
                             <button disabled={!snapshot.online || !isIdle}
@@ -1320,6 +1157,12 @@ export function App({
 
             {activeTab === "settings" && (
               <div className="uu-settings-shell">
+                {!isDesktop && <div className="phone-account">
+                  <button onClick={() => navigateTab("logs")}><History size={17} />{t.navLogs}</button>
+                  <button onClick={() => handleLocaleChange(locale === "zh-CN" ? "en-US" : "zh-CN")}>
+                    {locale === "zh-CN" ? t.langEn : t.langZh}
+                  </button>
+                </div>}
                 <div className="uu-underline-tabs" role="tablist" aria-label={t.navSettings}>
                   <button
                     type="button"
@@ -1449,11 +1292,17 @@ export function App({
                             </span>
                             <div className="uu-setting-row-label">
                               <div className="uu-setting-title">{t.platformBadge(capabilities.platform)}</div>
+                              {!isDesktop && <div className="uu-device-sub">{t.localDevice(snapshot.local_device_id)}</div>}
                               <div className="uu-device-sub">
                                 {t.controllerState(capabilities.can_control)} · {t.hostState(capabilities.can_host)}
                               </div>
                             </div>
                           </div>
+                          {!isDesktop && (
+                            <button onClick={() => void copyText(snapshot.local_device_id, setCopiedId)}>
+                              {copiedId ? t.copiedIdBtn : t.copyIdBtn}
+                            </button>
+                          )}
                         </div>
                       </div>
                     </section>
@@ -1734,7 +1583,18 @@ export function App({
         </div>
       </main>
 
-      <nav inert={showPopupOverlay} className="uu-bottom-nav" aria-label={t.mobileNavAria}>
+      {!isDesktop ? (
+        <nav inert={showPopupOverlay} className="phone-nav" aria-label={t.mobileNavAria}>
+          <button aria-current={activeTab === "devices" || activeTab === "library" ? "page" : undefined}
+            onClick={() => navigateTab("devices")}><MonitorSmartphone />{t.navDevices}</button>
+          <button aria-current={activeTab === "assist" || activeTab === "session" ? "page" : undefined}
+            onClick={() => session.kind === "active" ? handleShowRemoteWindow() : navigateTab(hasLiveSession ? "session" : "assist")}>
+            <PanelsTopLeft />{session.kind === "active" ? t.resumeViewer : phone.assist}
+          </button>
+          <button aria-current={activeTab === "settings" || activeTab === "logs" ? "page" : undefined}
+            onClick={() => navigateTab("settings")}><UserRound />{phone.mine}</button>
+        </nav>
+      ) : <nav inert={showPopupOverlay} className="uu-bottom-nav" aria-label={t.mobileNavAria}>
         <button
           type="button"
           className="uu-bottom-tab"
@@ -1792,15 +1652,19 @@ export function App({
           </span>
           <span>{t.tabLogs}</span>
         </button>
-      </nav>
+      </nav>}
 
-      {isDesktop && showPopupOverlay && !bridge.isNativeDesktopWindow && (
+      {showPopupOverlay && session.kind === "active" && (
         <RemoteViewerWindow
           bridge={bridge}
           snapshot={snapshot}
           locale={locale}
           isPopupOverlay={true}
+          initialTool={viewerTool}
+          onPreview={blob => setPreview(URL.createObjectURL(blob))}
           onMinimizePopup={handleMinimizePopup}
+          actionError={error}
+          onDismissError={() => setError(null)}
           onRunAction={runAction}
           onSendComboKey={sendComboKey}
           onEndSession={handleEndSession}
