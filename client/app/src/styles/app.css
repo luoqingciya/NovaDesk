@@ -1592,7 +1592,7 @@ dialog.uu-incoming-dialog p {
 }
 
 /* Mobile UU-Remote Layout */
-@media (max-width: 860px) {
+@media (max-width: 860px), (pointer: coarse) and (max-height: 540px) {
   body {
     background-color: var(--bg-mobile);
   }
@@ -2173,3 +2173,12 @@ button.icon-action:hover:not(:disabled), .uu-connect-card .uu-password-row butto
   vertical-align: middle;
 }
 .uu-connect-actions select { height: 44px; }
+
+.uu-shell[data-platform="android"] .uu-assist-stack { grid-template-columns: minmax(0, 1fr); }
+.mobile-session { display: grid; gap: 14px; padding: 18px; border-radius: 18px; background: var(--bg-surface); border: 1px solid var(--border); }
+.mobile-session-peer, .mobile-session p { display: flex; align-items: center; gap: 8px; margin: 0; }
+.mobile-session-peer strong { flex: 1; overflow-wrap: anywhere; }
+.mobile-session-peer svg { color: var(--brand); }
+.mobile-session span { font-size: 13px; color: var(--text-muted); }
+.mobile-session button { min-height: 46px; }
+.mobile-session button.primary { display: flex; align-items: center; justify-content: center; gap: 8px; }

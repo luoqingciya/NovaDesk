@@ -6,18 +6,41 @@ function clock(seconds: number) {
     .map(value => String(value).padStart(2, "0")).join(":");
 }
 
+const counters = () => ({
+  frames: 0, bytes: 0, decode: 0, render: 0, capture: 0, encode: 0,
+  timed: 0, delivery: 0, total: 0,
+});
+const average = (sum: number, count: number) => count ? Math.round(sum * 10 / count) / 10 : 0;
+
 // Keep the hot frame path out of React. Only publish one sample per second.
 export function useViewerStats(elapsedMs: number) {
   const [start] = useState(() => Date.now() - elapsedMs);
-  const batch = useRef({ frames: 0, bytes: 0, decode: 0, width: 0, height: 0 });
+  const batch = useRef({ ...counters(), width: 0, height: 0, codec: "JPEG", target: 0, tier: 0 });
   const [sample, setSample] = useState({
+    capture: 0, encode: 0, render: 0, delivery: null as number | null, total: null as number | null,
+    codec: "JPEG", target: 0, tier: 0,
     time: clock(Math.floor(elapsedMs / 1000)), fps: 0, kbps: 0, decode: 0, width: 0, height: 0,
   });
-  const onFrame = useCallback((frame: VideoFrameMessage, decodeMs: number) => {
+  const onFrame = useCallback((frame: VideoFrameMessage, decodeMs: number, renderMs: number) => {
     const b = batch.current;
     b.frames++;
-    b.bytes += frame.jpegBytes.byteLength;
+    b.bytes += frame.encodedBytes.byteLength;
     b.decode += decodeMs;
+    b.render += renderMs;
+    b.codec = frame.stream?.codec ?? "JPEG";
+    b.target = frame.stream?.targetFps ?? 0;
+    b.tier = frame.stream?.tier ?? 0;
+    if (frame.stream) {
+      const { captureMs, encodeMs, receivedMs } = frame.stream;
+      b.capture += captureMs;
+      b.encode += encodeMs;
+      const age = Date.now() - frame.ptsMs;
+      if (frame.ptsMs && age >= 0 && age < 30000) {
+        b.timed++;
+        b.delivery += Math.max(0, receivedMs - frame.ptsMs - captureMs - encodeMs);
+        b.total += age;
+      }
+    }
     b.width = frame.srcWidth;
     b.height = frame.srcHeight;
   }, []);
@@ -35,9 +58,13 @@ export function useViewerStats(elapsedMs: number) {
         height: b.height,
         fps: Math.round(b.frames * 1000 / period),
         kbps: Math.round(b.bytes * 8 / period),
-        decode: b.frames ? Math.round(b.decode / b.frames) : 0,
+        codec: b.codec, target: b.target, tier: b.tier,
+        capture: average(b.capture, b.frames), encode: average(b.encode, b.frames),
+        decode: average(b.decode, b.frames), render: average(b.render, b.frames),
+        delivery: b.timed ? average(b.delivery, b.timed) : null,
+        total: b.timed ? average(b.total, b.timed) : null,
       });
-      b.frames = b.bytes = b.decode = 0;
+      Object.assign(b, counters());
     }, 1000);
     return () => window.clearInterval(timer);
   }, [start]);

@@ -183,46 +183,36 @@ impl JpegVideoPacket {
             (frame.width, frame.height)
         };
 
-        let rgb_len = (enc_w as usize)
-            .checked_mul(enc_h as usize)
-            .and_then(|px| px.checked_mul(3))
-            .ok_or(CodecError::FrameTooLarge)?;
-        let mut rgb = vec![0u8; rgb_len];
-        let src_w = frame.width as usize;
-        let src_h = frame.height as usize;
-
-        if enc_w == frame.width && enc_h == frame.height {
-            let (src_px, _) = frame.data.as_chunks::<4>();
-            let (dst_px, _) = rgb.as_chunks_mut::<3>();
-            for (bgra, dst) in src_px.iter().zip(dst_px.iter_mut()) {
-                dst[0] = bgra[2];
-                dst[1] = bgra[1];
-                dst[2] = bgra[0];
-            }
+        // Feed native BGRA directly to the encoder. For scaled frames, compute
+        // the nearest-neighbour column mapping once, not once per row.
+        let scaled;
+        let pixels = if enc_w == frame.width {
+            frame.data.as_slice()
         } else {
+            let src_w = frame.width as usize;
+            let src_h = frame.height as usize;
             let ew = enc_w as usize;
             let eh = enc_h as usize;
+            let columns: Vec<_> = (0..ew).map(|x| x * src_w / ew).collect();
+            let (source, _) = frame.data.as_chunks::<4>();
+            let mut data = Vec::with_capacity(ew * eh * 4);
             for y in 0..eh {
-                let sy = (y * src_h) / eh;
-                let src_row = sy * src_w * 4;
-                let dst_row = y * ew * 3;
-                for x in 0..ew {
-                    let sx = (x * src_w) / ew;
-                    let si = src_row + sx * 4;
-                    let di = dst_row + x * 3;
-                    rgb[di] = frame.data[si + 2];
-                    rgb[di + 1] = frame.data[si + 1];
-                    rgb[di + 2] = frame.data[si];
+                let offset = (y * src_h / eh) * src_w;
+                let row = &source[offset..offset + src_w];
+                for &x in &columns {
+                    data.extend_from_slice(&row[x]);
                 }
             }
-        }
+            scaled = data;
+            scaled.as_slice()
+        };
 
         let enc_u16_w = u16::try_from(enc_w).map_err(|_| CodecError::FrameTooLarge)?;
         let enc_u16_h = u16::try_from(enc_h).map_err(|_| CodecError::FrameTooLarge)?;
-        let mut jpeg_buf = Vec::with_capacity((rgb_len / 6).max(4096));
+        let mut jpeg_buf = Vec::with_capacity((pixels.len() / 8).max(4096));
         let encoder = jpeg_encoder::Encoder::new(&mut jpeg_buf, quality.clamp(30, 95));
         encoder
-            .encode(&rgb, enc_u16_w, enc_u16_h, jpeg_encoder::ColorType::Rgb)
+            .encode(pixels, enc_u16_w, enc_u16_h, jpeg_encoder::ColorType::Bgra)
             .map_err(|e| CodecError::Compression(e.to_string()))?;
 
         Self::wrap_jpeg(
@@ -310,6 +300,34 @@ pub fn frame_quick_hash(data: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bgra_matches_rgb_reference_at_native_and_scaled_sizes() {
+        let frame = generate_test_pattern_bgra(127, 71, 13);
+        for width in [127, 97, 64] {
+            let packet = JpegVideoPacket::encode_bgra(&frame, width, 68).unwrap();
+            let decoded = JpegVideoPacket::decode_header(&packet).unwrap();
+            let height = decoded.enc_height;
+            let mut rgb = Vec::new();
+            for y in 0..height {
+                for x in 0..width {
+                    let pixel = (y * frame.height / height) * frame.width + x * frame.width / width;
+                    let i = pixel as usize * 4;
+                    rgb.extend([frame.data[i + 2], frame.data[i + 1], frame.data[i]]);
+                }
+            }
+            let mut reference = Vec::new();
+            jpeg_encoder::Encoder::new(&mut reference, 68)
+                .encode(
+                    &rgb,
+                    width as u16,
+                    height as u16,
+                    jpeg_encoder::ColorType::Rgb,
+                )
+                .unwrap();
+            assert_eq!(decoded.jpeg_data, reference);
+        }
+    }
 
     #[test]
     fn lossless_round_trip_and_compression() {

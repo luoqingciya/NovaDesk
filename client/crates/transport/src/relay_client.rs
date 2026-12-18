@@ -3,7 +3,7 @@ use crate::TransportError;
 use futures_util::{SinkExt, StreamExt};
 use novadesk_protocol::{decode_and_validate_envelope, encode_envelope, pb, PROTOCOL_VERSION_V1};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 
 pub struct RelayClient;
 
@@ -19,7 +19,8 @@ impl RelayClient {
         timeout: Duration,
     ) -> Result<WsStream, TransportError> {
         crate::ensure_tls_provider();
-        let (mut ws, _) = connect_async(relay_url)
+        // Match direct TCP: small input packets must not wait for a prior ACK.
+        let (mut ws, _) = connect_async_with_config(relay_url, None, true)
             .await
             .map_err(|e| TransportError::WebSocket(e.to_string()))?;
 

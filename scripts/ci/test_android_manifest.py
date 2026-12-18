@@ -84,9 +84,14 @@ class MainActivity : TauriActivity()
         patched = patch_main_activity_text(sample)
         self.assertIn("package cn.luoqingciya.NovaDesk.android", patched)
         self.assertIn(MARKER, patched)
+        self.assertIn("override val handleBackNavigation: Boolean = true", patched)
         self.assertIn("WindowCompat.setDecorFitsSystemWindows(window, true)", patched)
         self.assertIn("WindowInsetsCompat.Type.displayCutout()", patched)
+        self.assertIn("WindowInsetsCompat.Type.ime()", patched)
         self.assertEqual(patch_main_activity_text(patched), patched)
+        previous = patched.replace("  override val handleBackNavigation: Boolean = true\n\n", "")
+        previous = previous.replace(" or WindowInsetsCompat.Type.ime()", "")
+        self.assertEqual(patch_main_activity_text(previous), patched)
 
 
 if __name__ == "__main__":

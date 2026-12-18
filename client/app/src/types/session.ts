@@ -2,7 +2,7 @@ export type PlatformKind = "linux" | "windows" | "android";
 export type SessionScope = "view_only" | "control";
 export type SessionRole = "controller" | "host";
 export type ScaleMode = "fit" | "actual" | "stretch";
-export type VideoQuality = "smooth" | "balanced" | "sharp";
+export type VideoQuality = "smooth" | "balanced" | "sharp" | "low_latency";
 export type Orientation = "portrait" | "landscape";
 export type PointerButton = "left" | "right" | "middle";
 
@@ -155,5 +155,13 @@ export interface VideoFrameMessage {
   srcWidth: number;
   srcHeight: number;
   ptsMs: number;
-  jpegBytes: Uint8Array;
+  encodedBytes: Uint8Array;
+  stream?: {
+    codec: "JPEG" | "H.264";
+    targetFps: number;
+    tier: number;
+    captureMs: number;
+    encodeMs: number;
+    receivedMs: number;
+  };
 }

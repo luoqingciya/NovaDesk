@@ -139,6 +139,15 @@ export interface Messages {
   narrowNav: string;
   wideNav: string;
   details: string;
+  resumeViewer: string;
+  keyboard: string;
+  touchHelp: string;
+  readonlyHelp: string;
+  confirmEnd: string;
+  focusMode: string;
+  exitFocus: string;
+  sessionActive: string;
+  showControls: string;
   controlCenter: string;
   primaryDisplay: string;
   maximize: string;
@@ -148,6 +157,15 @@ export interface Messages {
   closePanel: string;
   windowFailed: string;
   closeWindow: string;
+  lowLatency: string;
+  lowLatencyHint: string;
+  legacyStream: string;
+  capture: string;
+  encode: string;
+  delivery: string;
+  render: string;
+  total: string;
+  adaptive: string;
   frameTime: string;
   viewerPin: string;
   viewerUnpin: string;
@@ -425,6 +443,7 @@ export function formatQualityLabel(locale: Locale, q: VideoQuality): string {
     smooth: { "zh-CN": "流畅", "en-US": "Smooth" },
     balanced: { "zh-CN": "均衡", "en-US": "Balanced" },
     sharp: { "zh-CN": "高清", "en-US": "Sharp" },
+    low_latency: { "zh-CN": "低延迟", "en-US": "Low latency" },
   };
   return map[q][locale];
 }
@@ -465,6 +484,8 @@ const LOG_QUALITY_ZH: Record<string, string> = {
   Balanced: "均衡",
   balanced: "均衡",
   Sharp: "高清",
+  LowLatency: "低延迟",
+  low_latency: "低延迟",
   sharp: "高清",
 };
 
@@ -764,6 +785,15 @@ export const MESSAGES: Record<Locale, Messages> = {
     narrowNav: "收起侧栏",
     wideNav: "展开侧栏",
     details: "连接详情",
+    resumeViewer: "返回远控",
+    keyboard: "键盘",
+    touchHelp: "轻点左键 · 长按右键 · 双指缩放和平移",
+    readonlyHelp: "仅查看 · 双指缩放和平移",
+    confirmEnd: "确定结束远程会话？",
+    focusMode: "隐藏工具栏",
+    exitFocus: "显示工具栏",
+    sessionActive: "连接已保留",
+    showControls: "快捷操作",
     controlCenter: "控制中心",
     primaryDisplay: "显示屏 1（主显示器）",
     maximize: "最大化",
@@ -773,6 +803,15 @@ export const MESSAGES: Record<Locale, Messages> = {
     closePanel: "关闭面板",
     windowFailed: "无法执行窗口操作",
     closeWindow: "关闭窗口（保持连接）",
+    lowLatency: "低延迟",
+    lowLatencyHint: "最高 60 FPS，自动适应网络。优先使用 H.264，设备不支持时回退到 JPEG。",
+    legacyStream: "对端未协商",
+    capture: "采集",
+    encode: "编码",
+    delivery: "传输",
+    render: "绘制",
+    total: "采集到绘制",
+    adaptive: "网络自适应",
     frameTime: "解码",
     viewerPin: "固定控制中心",
     viewerUnpin: "取消固定控制中心",
@@ -1019,6 +1058,15 @@ export const MESSAGES: Record<Locale, Messages> = {
     narrowNav: "Collapse sidebar",
     wideNav: "Expand sidebar",
     details: "Connection details",
+    resumeViewer: "Resume",
+    keyboard: "Keyboard",
+    touchHelp: "Tap to click · Hold for right-click · Pinch or pan with two fingers",
+    readonlyHelp: "View only · Pinch or pan with two fingers",
+    confirmEnd: "End this remote session?",
+    focusMode: "Hide toolbar",
+    exitFocus: "Show toolbar",
+    sessionActive: "Session is still active",
+    showControls: "Quick actions",
     controlCenter: "Control center",
     primaryDisplay: "Display 1 (Primary)",
     maximize: "Maximize",
@@ -1028,6 +1076,15 @@ export const MESSAGES: Record<Locale, Messages> = {
     closePanel: "Close panel",
     windowFailed: "Window action unavailable",
     closeWindow: "Close window (keep session active)",
+    lowLatency: "Low latency",
+    lowLatencyHint: "Up to 60 FPS, adapted to the network. Uses H.264 when available, otherwise JPEG.",
+    legacyStream: "Legacy peer",
+    capture: "Capture",
+    encode: "Encode",
+    delivery: "Delivery",
+    render: "Draw",
+    total: "Capture to draw",
+    adaptive: "Adaptive",
     frameTime: "Decode",
     viewerPin: "Pin control center",
     viewerUnpin: "Unpin control center",

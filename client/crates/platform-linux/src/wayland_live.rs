@@ -140,6 +140,8 @@ impl WaylandInputHandle {
     }
 }
 
+type RawSlot = Arc<(Mutex<Option<novadesk_media::RawFrame>>, Condvar)>;
+
 /// Live Wayland host session using `org.freedesktop.portal.{RemoteDesktop,ScreenCast}` +
 /// `gst-launch-1.0 pipewiresrc` for real screen streaming and input injection.
 pub struct WaylandLiveSession {
@@ -151,6 +153,7 @@ pub struct WaylandLiveSession {
     scope: SessionScope,
     latest_frame: Arc<(Mutex<Option<CapturedJpegFrame>>, Condvar)>,
     last_emitted: Mutex<Option<(CapturedJpegFrame, Instant)>>,
+    raw: RawSlot,
     running: Arc<AtomicBool>,
     gst_child: Mutex<Option<Child>>,
     stderr_buf: Arc<Mutex<String>>,
@@ -169,10 +172,24 @@ pub fn build_gst_pipeline_args(
     enc_height: u32,
     quality: u8,
 ) -> Vec<String> {
+    pipeline_args(raw_pw_fd, node_id, enc_width, enc_height, Some(quality))
+}
+
+fn pipeline_args(
+    raw_pw_fd: i32,
+    node_id: u32,
+    enc_width: u32,
+    enc_height: u32,
+    jpeg_quality: Option<u8>,
+) -> Vec<String> {
     let w = (enc_width.max(2)) & !1;
     let h = (enc_height.max(2)) & !1;
-    let q_clamped = quality.clamp(30, 95);
-    vec![
+    let format = if jpeg_quality.is_some() {
+        "I420"
+    } else {
+        "BGRA"
+    };
+    let mut args = vec![
         "-q".to_string(),
         "pipewiresrc".to_string(),
         format!("fd={raw_pw_fd}"),
@@ -191,15 +208,18 @@ pub fn build_gst_pipeline_args(
         "!".to_string(),
         "videoscale".to_string(),
         "!".to_string(),
-        format!("video/x-raw,format=I420,width={w},height={h},pixel-aspect-ratio=1/1"),
+        format!("video/x-raw,format={format},width={w},height={h},pixel-aspect-ratio=1/1"),
         "!".to_string(),
-        "jpegenc".to_string(),
-        format!("quality={q_clamped}"),
-        "!".to_string(),
-        "fdsink".to_string(),
-        "fd=1".to_string(),
-        "sync=false".to_string(),
-    ]
+    ];
+    if let Some(quality) = jpeg_quality {
+        args.extend([
+            "jpegenc".into(),
+            format!("quality={}", quality.clamp(30, 95)),
+            "!".into(),
+        ]);
+    }
+    args.extend(["fdsink".into(), "fd=1".into(), "sync=false".into()]);
+    args
 }
 
 /// Returns the primary portal session interface for the requested scope.
@@ -264,6 +284,24 @@ impl WaylandLiveSession {
         max_width: u32,
         quality: u8,
         restore_store_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::open(scope, max_width, quality, restore_store_path, false).await
+    }
+
+    /// Feed the same encoder as X11 without an intermediate JPEG transcode.
+    pub async fn start_raw(
+        scope: SessionScope,
+        restore_store_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::open(scope, 1920, 0, restore_store_path, true).await
+    }
+
+    async fn open(
+        scope: SessionScope,
+        max_width: u32,
+        quality: u8,
+        restore_store_path: Option<PathBuf>,
+        raw_mode: bool,
     ) -> Result<Self, String> {
         let conn = Connection::session()
             .await
@@ -433,7 +471,16 @@ impl WaylandLiveSession {
             ((src_width.max(2)) & !1, (src_height.max(2)) & !1)
         };
 
-        let gst_args = build_gst_pipeline_args(raw_pw_fd, node_id, enc_width, enc_height, quality);
+        if raw_mode && enc_width as u64 * enc_height as u64 > 8 * 1024 * 1024 {
+            return Err("Wayland frame too large".into());
+        }
+        let gst_args = pipeline_args(
+            raw_pw_fd,
+            node_id,
+            enc_width,
+            enc_height,
+            (!raw_mode).then_some(quality),
+        );
         let mut cmd = Command::new("gst-launch-1.0");
         cmd.args(&gst_args)
             .stdin(Stdio::null())
@@ -474,20 +521,34 @@ impl WaylandLiveSession {
         let stderr_buf = Arc::new(Mutex::new(String::new()));
 
         spawn_stderr_reader(stderr_pipe, Arc::clone(&stderr_buf));
-        spawn_jpeg_reader(
-            stdout,
-            src_width,
-            src_height,
-            enc_width,
-            enc_height,
-            Arc::clone(&latest_frame),
-            Arc::clone(&running),
-        );
-
+        let raw: RawSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        if raw_mode {
+            spawn_raw_reader(
+                stdout,
+                enc_width,
+                enc_height,
+                Arc::clone(&raw),
+                Arc::clone(&running),
+            );
+        } else {
+            spawn_jpeg_reader(
+                stdout,
+                src_width,
+                src_height,
+                enc_width,
+                enc_height,
+                Arc::clone(&latest_frame),
+                Arc::clone(&running),
+            );
+        }
         // Wait briefly to detect immediate GStreamer / PipeWire negotiation failures.
         let startup_deadline = Instant::now() + Duration::from_millis(800);
         while Instant::now() < startup_deadline {
-            let has_frame = latest_frame.0.lock().map(|g| g.is_some()).unwrap_or(false);
+            let has_frame = if raw_mode {
+                raw.0.lock().is_ok_and(|g| g.is_some())
+            } else {
+                latest_frame.0.lock().is_ok_and(|g| g.is_some())
+            };
             if has_frame {
                 break;
             }
@@ -523,6 +584,7 @@ impl WaylandLiveSession {
             src_height,
             scope,
             latest_frame,
+            raw,
             last_emitted: Mutex::new(None),
             running,
             gst_child: Mutex::new(Some(child)),
@@ -543,6 +605,20 @@ impl WaylandLiveSession {
                 primary: true,
             }],
         }
+    }
+
+    pub fn next_raw(&self, timeout: Duration) -> Result<Option<novadesk_media::RawFrame>, String> {
+        let (slot, wake) = &*self.raw;
+        let guard = slot.lock().map_err(|_| "raw capture lock poisoned")?;
+        let (mut guard, _) = wake
+            .wait_timeout_while(guard, timeout, |g| {
+                g.is_none() && self.running.load(Ordering::SeqCst)
+            })
+            .map_err(|_| "raw capture wait failed")?;
+        if !self.running.load(Ordering::SeqCst) {
+            return Err("Wayland capture stopped".into());
+        }
+        Ok(guard.take())
     }
 
     pub fn next_encoded_packet(&self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
@@ -634,6 +710,7 @@ impl WaylandLiveSession {
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        self.raw.1.notify_all();
         let (_, cvar) = &*self.latest_frame;
         cvar.notify_all();
         if let Ok(mut guard) = self.gst_child.lock() {
@@ -690,6 +767,38 @@ fn spawn_stderr_reader<R: Read + Send + 'static>(mut stderr: R, stderr_buf: Arc<
     });
 }
 
+fn spawn_raw_reader<R: Read + Send + 'static>(
+    mut stdout: R,
+    width: u32,
+    height: u32,
+    raw: RawSlot,
+    running: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let len = width as usize * height as usize * 4;
+        while running.load(Ordering::SeqCst) {
+            let mut data = vec![0; len];
+            if stdout.read_exact(&mut data).is_err() {
+                break;
+            }
+            let pts_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let Ok(mut slot) = raw.0.lock() else { break };
+            *slot = Some(novadesk_media::RawFrame {
+                data,
+                width,
+                height,
+                pts_ms,
+            });
+            raw.1.notify_one();
+        }
+        running.store(false, Ordering::SeqCst);
+        raw.1.notify_all();
+    });
+}
+
 fn spawn_jpeg_reader<R: Read + Send + 'static>(
     mut stdout: R,
     src_width: u32,
@@ -702,28 +811,13 @@ fn spawn_jpeg_reader<R: Read + Send + 'static>(
     std::thread::spawn(move || {
         let mut buf = Vec::<u8>::with_capacity(256 * 1024);
         let mut chunk = [0u8; 32 * 1024];
+        let mut scanned = 0;
         while running.load(Ordering::SeqCst) {
             match stdout.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
-                    // Extract all complete SOI..EOI JPEG frames currently buffered, keeping the latest.
-                    let mut newest_jpeg: Option<Vec<u8>> = None;
-                    while let Some(soi) = find_marker(&buf, 0xFF, 0xD8) {
-                        if soi > 0 {
-                            buf.drain(..soi);
-                        }
-                        if let Some(eoi) = find_marker(&buf[2..], 0xFF, 0xD9) {
-                            let end = 2 + eoi + 2;
-                            newest_jpeg = Some(buf.drain(..end).collect());
-                        } else {
-                            break;
-                        }
-                    }
-                    if buf.len() > 8 * 1024 * 1024 {
-                        buf.clear();
-                    }
-                    if let Some(jpeg_bytes) = newest_jpeg {
+                    if let Some(jpeg_bytes) = take_latest_jpeg(&mut buf, &mut scanned) {
                         let pts_ms = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
@@ -750,6 +844,35 @@ fn spawn_jpeg_reader<R: Read + Send + 'static>(
         let (_, cvar) = &*latest_frame;
         cvar.notify_all();
     });
+}
+
+// A large frame arrives in many pipe reads. Scan each byte once, retaining
+// one byte of overlap so either marker can straddle a read boundary.
+fn take_latest_jpeg(buf: &mut Vec<u8>, scanned: &mut usize) -> Option<Vec<u8>> {
+    let mut newest = None;
+    loop {
+        if *scanned == 0 {
+            let Some(soi) = find_marker(buf, 0xff, 0xd8) else {
+                let keep = usize::from(buf.last() == Some(&0xff));
+                buf.drain(..buf.len() - keep);
+                break;
+            };
+            buf.drain(..soi);
+            *scanned = 2;
+        }
+        let Some(eoi) = find_marker(&buf[*scanned..], 0xff, 0xd9) else {
+            *scanned = 2.max(buf.len() - 1);
+            if buf.len() > 8 * 1024 * 1024 {
+                buf.clear();
+                *scanned = 0;
+            }
+            break;
+        };
+        let end = *scanned + eoi + 2;
+        newest = Some(buf.drain(..end).collect());
+        *scanned = 0;
+    }
+    newest
 }
 
 fn find_marker(haystack: &[u8], b0: u8, b1: u8) -> Option<usize> {
@@ -851,7 +974,37 @@ mod tests {
         build_gst_pipeline_args, build_select_devices_opts, build_select_sources_opts,
         portal_session_interface, IFACE_REMOTE_DESKTOP, IFACE_SCREEN_CAST,
     };
+    #[test]
+    fn jpeg_reader_handles_split_markers_and_drops_superseded_frames() {
+        let mut bytes = vec![7, 0xff];
+        let mut scanned = 0;
+        assert_eq!(super::take_latest_jpeg(&mut bytes, &mut scanned), None);
+        bytes.extend([0xd8, 1, 2, 0xff]);
+        assert_eq!(super::take_latest_jpeg(&mut bytes, &mut scanned), None);
+        assert_eq!(scanned, 4);
+        bytes.extend([0xd9, 0xff, 0xd8, 3, 0xff, 0xd9, 0xff, 0xd8]);
+        assert_eq!(
+            super::take_latest_jpeg(&mut bytes, &mut scanned),
+            Some(vec![0xff, 0xd8, 3, 0xff, 0xd9])
+        );
+        bytes.extend([4, 0xff, 0xd9]);
+        assert_eq!(
+            super::take_latest_jpeg(&mut bytes, &mut scanned),
+            Some(vec![0xff, 0xd8, 4, 0xff, 0xd9])
+        );
+        assert!(bytes.is_empty());
+    }
+
     use novadesk_domain::SessionScope;
+
+    #[test]
+    fn raw_pipeline_produces_fixed_size_bgra_without_jpeg_transcoding() {
+        let command = super::pipeline_args(17, 42, 1281, 721, None).join(" ");
+        assert!(
+            command.contains("format=BGRA,width=1280,height=720,pixel-aspect-ratio=1/1 ! fdsink")
+        );
+        assert!(!command.contains("jpegenc"));
+    }
 
     #[test]
     fn gst_pipeline_forces_system_memory_i420_and_keepalive() {

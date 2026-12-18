@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [v0.1.0-Alpha.10] - 2026-12-18
+
+### Added
+- Android now opens an in-app full-screen viewer after connection. Minimize to keep the session, resume from the device list or confirm disconnection in the control center.
+- Tap to click, hold to right-click, drag with one finger and use two fingers to zoom or pan. The landscape toolbar includes keyboard input and window switching.
+- Select Low latency in the control center to request up to 60 FPS at 1280 pixels wide. The performance overlay shows the codec, frame rate, bitrate, round-trip time and estimated capture-to-draw latency.
+
+### Changed
+- Updated peers negotiate stream settings and adapt resolution, quality and frame pacing to network conditions. Older peers continue using JPEG.
+- Low latency can use a hardware H.264 encoder on the host and WebCodecs on the controller. FFmpeg is optional and is not bundled. If either end lacks support, the stream falls back to JPEG.
+
+### Fixed
+- Detect small desktop changes missed by sparse sampling, send the final drag position before releasing the mouse button and resume decoding after a damaged frame.
+
 ## [v0.1.0-Alpha.9] - 2026-12-18
 
 ### Added
