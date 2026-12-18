@@ -45,7 +45,7 @@
      --manifest release-manifest.json \
      --checksums SHA256SUMS.txt \
      --artifacts-dir ./artifacts \
-     --expected-version v0.1.0-Alpha.7
+     --expected-version v0.1.0-Alpha.8
    ```
 2. **桌面端（Windows / Linux）**：
    - Windows 使用 `NovaDesk-<version>-windows-x64-setup.exe`（NSIS）或 `NovaDesk-<version>-windows-x64.msi` 安装、升级与系统“应用与功能”卸载。

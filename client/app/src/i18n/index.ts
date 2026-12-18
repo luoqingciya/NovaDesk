@@ -213,6 +213,31 @@ export interface Messages {
   saveAuthConfigBtn: string;
   clearPermanentPwBtn: string;
   rejectReasonText: (reason: string) => string;
+  controllableDevicesTitle: string;
+  allDevicesBtn: string;
+  onlineDevicesSection: (n: number) => string;
+  deviceOnlineBadge: string;
+  deviceSavedBadge: string;
+  sidebarGroupDevices: string;
+  sidebarGroupAssist: string;
+  controllingBannerBadge: string;
+  beingControlledBannerBadge: string;
+  controllingBannerDesc: string;
+  beingControlledBannerDesc: string;
+  disconnectAllBtn: string;
+  connectionEstablishedText: string;
+  showRemoteWindowBtn: string;
+  minimizeRemoteWindowBtn: string;
+  remoteWindowTitle: (peer: string) => string;
+  connectThisDeviceBtn: string;
+  viewOnlyThisDeviceBtn: string;
+  settingsTabAll: string;
+  settingsTabGeneral: string;
+  settingsTabSecurity: string;
+  settingsTabNetwork: string;
+  switchOnText: string;
+  switchOffText: string;
+  generalAppInfoTitle: string;
 }
 
 const PLATFORM_NAMES: Record<Locale, Record<PlatformKind, string>> = {
@@ -789,6 +814,31 @@ export const MESSAGES: Record<Locale, Messages> = {
           return `连接未获批准（${reason}）。`;
       }
     },
+    controllableDevicesTitle: "可控设备",
+    allDevicesBtn: "全部设备",
+    onlineDevicesSection: (n) => `常用设备 ${n}`,
+    deviceOnlineBadge: "在线",
+    deviceSavedBadge: "已保存",
+    sidebarGroupDevices: "我的设备",
+    sidebarGroupAssist: "远程协助",
+    controllingBannerBadge: "远控中",
+    beingControlledBannerBadge: "被控中",
+    controllingBannerDesc: "本机正在控制此电脑",
+    beingControlledBannerDesc: "对端正在连接此电脑",
+    disconnectAllBtn: "断开所有远控",
+    connectionEstablishedText: "已建立远程连接",
+    showRemoteWindowBtn: "显示远控窗口",
+    minimizeRemoteWindowBtn: "收起远控窗口",
+    remoteWindowTitle: (peer) => `NovaDesk · 远程控制 ${peer}`,
+    connectThisDeviceBtn: "远程控制",
+    viewOnlyThisDeviceBtn: "观看模式",
+    settingsTabAll: "全部",
+    settingsTabGeneral: "常规",
+    settingsTabSecurity: "安全",
+    settingsTabNetwork: "网络",
+    switchOnText: "开",
+    switchOffText: "关",
+    generalAppInfoTitle: "应用与环境信息",
   },
   "en-US": {
     htmlLang: "en-US",
@@ -977,5 +1027,30 @@ export const MESSAGES: Record<Locale, Messages> = {
           return `Connection rejected by peer (${reason}).`;
       }
     },
+    controllableDevicesTitle: "Controllable Devices",
+    allDevicesBtn: "All Devices",
+    onlineDevicesSection: (n) => `Saved Devices ${n}`,
+    deviceOnlineBadge: "Online",
+    deviceSavedBadge: "Saved",
+    sidebarGroupDevices: "My Devices",
+    sidebarGroupAssist: "Remote Assist",
+    controllingBannerBadge: "Controlling",
+    beingControlledBannerBadge: "Sharing",
+    controllingBannerDesc: "Controlling this device",
+    beingControlledBannerDesc: "Remote peer connected",
+    disconnectAllBtn: "Disconnect All",
+    connectionEstablishedText: "Remote Connection Established",
+    showRemoteWindowBtn: "Show Remote Window",
+    minimizeRemoteWindowBtn: "Minimize Window",
+    remoteWindowTitle: (peer) => `NovaDesk · Remote ${peer}`,
+    connectThisDeviceBtn: "Remote Control",
+    viewOnlyThisDeviceBtn: "View-Only",
+    settingsTabAll: "All",
+    settingsTabGeneral: "General",
+    settingsTabSecurity: "Security",
+    settingsTabNetwork: "Network",
+    switchOnText: "On",
+    switchOffText: "Off",
+    generalAppInfoTitle: "App & Runtime",
   },
 };

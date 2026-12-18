@@ -179,6 +179,12 @@ describe("NovaDesk UI", () => {
     const harness = createTestBridge(true);
     render(<App bridge={harness.bridge} initialLocale="zh-CN" />);
 
+    expect(await screen.findByText(/本机识别码：482910374/)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("checkbox", { name: "关闭窗口时驻留托盘" }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "服务器与设置" }));
     const checkbox = await screen.findByRole("checkbox", { name: "关闭窗口时驻留托盘" });
     expect(checkbox).toBeChecked();
     await user.click(checkbox);
@@ -387,5 +393,45 @@ describe("NovaDesk UI", () => {
 
     await user.click(screen.getByRole("button", { name: "简体中文" }));
     expect(await screen.findByText("客户端已初始化")).toBeInTheDocument();
+  });
+
+  it("opens desktop popup viewer on active control, minimizes to UU card, and supports ?view=remote", async () => {
+    const user = userEvent.setup();
+    const harness = createTestBridge(true);
+    render(<App bridge={harness.bridge} initialLocale="zh-CN" />);
+
+    expect(await screen.findByText(/本机识别码：482910374/)).toBeInTheDocument();
+    await user.type(screen.getByLabelText("输入对端设备识别码"), "918273645");
+    await user.click(screen.getByRole("button", { name: "请求远程控制" }));
+
+    act(() => {
+      harness.pushRemoteAccept("control", "direct");
+    });
+
+    // Popup viewer auto-opens for desktop controller
+    const minimizeBtn = await screen.findByRole("button", { name: "收起远控窗口" });
+    expect(screen.getByText("已建立远程连接")).toBeInTheDocument();
+
+    // Minimize popup -> main UU card remains visible with "显示远控窗口"
+    await user.click(minimizeBtn);
+    expect(screen.queryByRole("button", { name: "收起远控窗口" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "显示远控窗口" }));
+    expect(await screen.findByRole("button", { name: "收起远控窗口" })).toBeInTheDocument();
+  });
+
+  it("renders dedicated full-bleed viewer when launched with ?view=remote", async () => {
+    window.history.pushState({}, "", "/?view=remote");
+    try {
+      const harness = createTestBridge(true);
+      await harness.bridge.startCall("918273645", "control");
+      harness.pushRemoteAccept("control", "direct");
+      render(<App bridge={harness.bridge} initialLocale="en-US" />);
+      expect(await screen.findByText("Path: Direct (LAN)")).toBeInTheDocument();
+      expect(
+        screen.getByLabelText("Click the viewport to send live mouse & keyboard input"),
+      ).toBeInTheDocument();
+    } finally {
+      window.history.pushState({}, "", "/");
+    }
   });
 });

@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [v0.1.0-Alpha.8] - 2026-12-18
+
+### Added
+- **Desktop Popup Remote Viewer Window**: Added dedicated desktop remote-viewer popup (`index.html?view=remote`, Tauri `open_remote_window` / `close_remote_window` commands, and in-app fallback overlay in [RemoteViewerWindow.tsx](client/app/src/components/RemoteViewerWindow.tsx), [lib.rs](client/app/src-tauri/src/lib.rs), and [engine.rs](client/app/src-tauri/src/engine.rs)) while showing a UU-style live connection preview card on the main window.
+- **Settings Sub-Tabs & Horizontal Switch Rows**: Added `全部 / 常规 / 安全 / 网络` underlined sub-tabs and UU-style horizontal icon/toggle rows in [App.tsx](client/app/src/App.tsx), [i18n/index.ts](client/app/src/i18n/index.ts), and [app.css](client/app/src/styles/app.css).
+
+### Changed
+- **UU-Style Desktop & Mobile UI Refinement**: Redesigned the main workspace with stacked two-tier device/connection cards, horizontal split saved-device cards, a bottom-pinned sidebar Settings entry with cool-gray active indicators, and moved desktop tray residency controls ("关闭窗口时驻留托盘" / "隐藏到托盘") into Settings → General ([App.tsx](client/app/src/App.tsx), [app.css](client/app/src/styles/app.css)).
+- **Low-Latency Capture & Input Pipeline**: Decoupled screen capture onto a dedicated thread with a single-slot latest-frame mailbox, enabled zero-queue leaky GStreamer buffers (`max-buffers=2`, `leaky=downstream`, `sync=false`), separated lock-free Wayland input injection (`WaylandInputHandle`) with `PointerMove` coalescing, raised FPS presets to `30/35/30`, and added leading-edge ~16ms pointer throttling in [wayland_live.rs](client/crates/platform-linux/src/wayland_live.rs), [host_runtime.rs](client/app/src-tauri/src/host_runtime.rs), [engine.rs](client/app/src-tauri/src/engine.rs), [config.rs](client/app/src-tauri/src/config.rs), and [RemoteCanvas.tsx](client/app/src/components/RemoteCanvas.tsx).
+
 ## [v0.1.0-Alpha.7] - 2026-12-17
 
 ### Added

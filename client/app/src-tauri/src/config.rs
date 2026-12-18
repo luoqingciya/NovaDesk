@@ -27,9 +27,9 @@ impl VideoQuality {
     pub fn params(self) -> (u32, u8, u64) {
         // (max_width, jpeg_quality, target_fps)
         match self {
-            Self::Smooth => (960, 55, 15),
-            Self::Balanced => (1280, 70, 20),
-            Self::Sharp => (1920, 82, 20),
+            Self::Smooth => (960, 52, 30),
+            Self::Balanced => (1280, 68, 35),
+            Self::Sharp => (1920, 80, 30),
         }
     }
 }
