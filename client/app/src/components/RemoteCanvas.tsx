@@ -26,6 +26,8 @@ interface RemoteCanvasProps {
   controlHint: string;
   fullscreenBtnLabel: string;
   exitFullscreenBtnLabel: string;
+  embedded?: boolean;
+  onDecodedFrame?: (frame: VideoFrameMessage, decodeMs: number) => void;
 }
 
 interface DrawRect {
@@ -88,6 +90,8 @@ export function RemoteCanvas({
   controlHint,
   fullscreenBtnLabel,
   exitFullscreenBtnLabel,
+  embedded = false,
+  onDecodedFrame,
 }: RemoteCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -158,7 +162,9 @@ export function RemoteCanvas({
     ctx.drawImage(bmp, rect.dx, rect.dy, rect.dw, rect.dh);
   }, [scaleMode, zoom]);
 
+  const drawRef = useRef(drawCurrentBitmap);
   useEffect(() => {
+    drawRef.current = drawCurrentBitmap;
     drawCurrentBitmap();
   }, [drawCurrentBitmap]);
 
@@ -234,6 +240,7 @@ export function RemoteCanvas({
           const copy = new Uint8Array(current.jpegBytes.byteLength);
           copy.set(current.jpegBytes);
           const blob = new Blob([copy], { type: "image/jpeg" });
+          const started = performance.now();
           const decoded = await decodeBlob(blob);
           if (!mounted) {
             releaseDrawable(decoded);
@@ -241,8 +248,9 @@ export function RemoteCanvas({
           }
           releaseDrawable(latestBitmapRef.current);
           latestBitmapRef.current = decoded;
+          onDecodedFrame?.(current, performance.now() - started);
           setHasFrame(true);
-          drawCurrentBitmap();
+          drawRef.current();
           current = queuedFrameRef.current;
         }
       } catch {
@@ -271,7 +279,7 @@ export function RemoteCanvas({
       releaseDrawable(latestBitmapRef.current);
       latestBitmapRef.current = null;
     };
-  }, [bridge, drawCurrentBitmap]);
+  }, [bridge, onDecodedFrame]);
 
   useEffect(() => {
     const handleBlurOrHidden = () => {
@@ -466,14 +474,16 @@ export function RemoteCanvas({
 
   return (
     <div ref={containerRef} className="uu-remote-stage-wrap">
-      <div className="uu-canvas-toolbar">
-        <span className="uu-canvas-hint">
-          {inputEnabled ? controlHint : readOnlyHint}
-        </span>
-        <button type="button" onClick={() => void toggleFullscreen()}>
-          {isFullscreen ? exitFullscreenBtnLabel : fullscreenBtnLabel}
-        </button>
-      </div>
+      {!embedded && (
+        <div className="uu-canvas-toolbar">
+          <span className="uu-canvas-hint">
+            {inputEnabled ? controlHint : readOnlyHint}
+          </span>
+          <button type="button" onClick={() => void toggleFullscreen()}>
+            {isFullscreen ? exitFullscreenBtnLabel : fullscreenBtnLabel}
+          </button>
+        </div>
+      )}
       <div className="uu-canvas-frame">
         <canvas
           ref={canvasRef}
@@ -484,6 +494,7 @@ export function RemoteCanvas({
           onPointerDown={handlePointerDown}
           onPointerUp={handlePointerUp}
           onWheel={handleWheel}
+          onBlur={() => { if (inputEnabled) void bridge.releaseAllInputs().catch(() => {}); }}
           onKeyDown={handleKeyDown}
           onKeyUp={handleKeyUp}
           onContextMenu={(e) => e.preventDefault()}

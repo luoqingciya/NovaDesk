@@ -42,6 +42,7 @@ pub struct PersistedConfig {
     pub signal_url: String,
     pub pinned_peers: HashMap<String, String>,
     pub saved_devices: Vec<SavedDevice>,
+    pub recent_devices: Vec<SavedDevice>,
     pub close_to_tray: bool,
     pub locale: String,
     pub video_quality: VideoQuality,
@@ -59,6 +60,7 @@ impl Default for PersistedConfig {
             signal_url: DEFAULT_SIGNAL_URL.to_string(),
             pinned_peers: HashMap::new(),
             saved_devices: Vec::new(),
+            recent_devices: Vec::new(),
             close_to_tray: cfg!(not(target_os = "android")),
             locale: "zh-CN".to_string(),
             video_quality: VideoQuality::Balanced,
@@ -172,6 +174,22 @@ impl PersistedConfig {
         self.saved_devices.truncate(32);
     }
 
+    pub fn record_connection(&mut self, id: &str, now_ms: u64) {
+        if let Some(saved) = self.saved_devices.iter_mut().find(|d| d.id == id) {
+            saved.last_connected_ms = Some(now_ms);
+        }
+        self.recent_devices.retain(|d| d.id != id);
+        self.recent_devices.insert(
+            0,
+            SavedDevice {
+                id: id.to_string(),
+                alias: id.to_string(),
+                last_connected_ms: Some(now_ms),
+            },
+        );
+        self.recent_devices.truncate(32);
+    }
+
     pub fn permanent_password_key(&self) -> Option<[u8; 32]> {
         let raw = self.permanent_password_key_hex.as_deref()?;
         decode_seed(raw)
@@ -262,6 +280,22 @@ mod tests {
         assert_eq!(reloaded.saved_devices[0].alias, "Lab PC");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_connections_are_distinct_from_favorites() {
+        let mut cfg = PersistedConfig::default();
+        cfg.upsert_saved_device("lab1", Some("Office"), None);
+        cfg.record_connection("lab1", 1);
+        cfg.record_connection("lab2", 2);
+        cfg.record_connection("lab1", 3);
+        assert_eq!(cfg.recent_devices.len(), 2);
+        assert_eq!(cfg.recent_devices[0].id, "lab1");
+        assert_eq!(cfg.saved_devices.len(), 1);
+        assert_eq!(cfg.saved_devices[0].alias, "Office");
+        assert_eq!(cfg.saved_devices[0].last_connected_ms, Some(3));
+        cfg.remove_saved_device("lab1");
+        assert_eq!(cfg.recent_devices.len(), 2);
     }
 
     #[test]

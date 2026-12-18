@@ -84,11 +84,13 @@ pub struct ClientSnapshot {
     pub scale_mode: ScaleMode,
     pub video_quality: VideoQuality,
     pub video_stats: VideoStats,
+    pub controller_elapsed_ms: u64,
     pub connection: ConnectionStatus,
     pub mobile: MobileControlState,
     pub capabilities: DeviceCapabilities,
     pub session: SessionState,
     pub saved_devices: Vec<SavedDevice>,
+    pub recent_devices: Vec<SavedDevice>,
     pub activity_log: Vec<String>,
     pub close_to_tray: bool,
     pub locale: String,
@@ -125,6 +127,7 @@ struct MutableState {
     signal_state: SignalConnectionState,
     scale_mode: ScaleMode,
     video_stats: VideoStats,
+    controller_since: Option<Instant>,
     connection: ConnectionStatus,
     mobile: MobileControlState,
     keyboard_translator: SoftKeyboardTranslator,
@@ -147,11 +150,15 @@ impl MutableState {
             scale_mode: self.scale_mode,
             video_quality: self.config.video_quality,
             video_stats: self.video_stats.clone(),
+            controller_elapsed_ms: self
+                .controller_since
+                .map_or(0, |start| start.elapsed().as_millis() as u64),
             connection: self.connection.clone(),
             mobile: self.mobile.clone(),
             capabilities: self.capabilities.clone(),
             session: self.session.clone(),
             saved_devices: self.config.saved_devices.clone(),
+            recent_devices: self.config.recent_devices.clone(),
             activity_log: logs.list(),
             close_to_tray: self.config.close_to_tray,
             locale: self.config.locale.clone(),
@@ -329,6 +336,7 @@ impl AppState {
                 signal_state: SignalConnectionState::Disconnected,
                 scale_mode: ScaleMode::Fit,
                 video_stats: VideoStats::default(),
+                controller_since: None,
                 connection: ConnectionStatus::disconnected(),
                 mobile: MobileControlState::default(),
                 keyboard_translator: SoftKeyboardTranslator::default(),
@@ -526,11 +534,19 @@ impl AppState {
         Ok(snap)
     }
 
-    pub fn remove_device_sync(&self, device_id: &str) -> Result<ClientSnapshot, String> {
+    pub fn remove_device_sync(
+        &self,
+        device_id: &str,
+        recent: bool,
+    ) -> Result<ClientSnapshot, String> {
         let normalized = normalize_device_id_input(device_id);
         let snap = {
             let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
-            guard.config.remove_saved_device(&normalized);
+            if recent {
+                guard.config.recent_devices.retain(|d| d.id != normalized);
+            } else {
+                guard.config.remove_saved_device(&normalized);
+            }
             guard.config.save_to(guard.config_path.as_deref())?;
             guard.snapshot(&self.logs)
         };
@@ -1319,6 +1335,7 @@ impl AppState {
                                 grant.relay_url = rewrite_relay_url_host_if_loopback(&grant.relay_url, signal_url);
                                 if let Some(host_p) = pending_host.take() {
                                     if host_p.session_id == grant.session_id {
+                                        let peer_id = host_p.peer_id.clone();
                                         match self.establish_host_data_plane(sig, signal_url, &grant, host_p).await {
                                             Ok(handles) => {
                                                 active = Some(handles);
@@ -1328,7 +1345,7 @@ impl AppState {
                                                 if let Ok(mut guard) = self.inner.lock() {
                                                     guard.session = SessionState::Ended {
                                                         session_id: grant.session_id.clone(),
-                                                        peer_id: DeviceId::new("unknown").unwrap(),
+                                                        peer_id,
                                                         reason: EndReason::Timeout,
                                                     };
                                                     guard.connection = ConnectionStatus::disconnected();
@@ -1342,6 +1359,7 @@ impl AppState {
                                 }
                                 if let Some(ctrl_p) = pending_ctrl.take() {
                                     if ctrl_p.session_id == grant.session_id {
+                                        let peer_id = ctrl_p.peer_id.clone();
                                         match self.establish_controller_data_plane(sig, signal_url, &grant, ctrl_p).await {
                                             Ok(handles) => {
                                                 active = Some(handles);
@@ -1351,7 +1369,7 @@ impl AppState {
                                                 if let Ok(mut guard) = self.inner.lock() {
                                                     guard.session = SessionState::Ended {
                                                         session_id: grant.session_id.clone(),
-                                                        peer_id: DeviceId::new("unknown").unwrap(),
+                                                        peer_id,
                                                         reason: EndReason::Timeout,
                                                     };
                                                     guard.connection = ConnectionStatus::disconnected();
@@ -1543,17 +1561,8 @@ impl AppState {
             granted_scope: None,
         });
 
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-
         let snap = {
             let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
-            guard
-                .config
-                .upsert_saved_device(peer.as_str(), None, Some(now_ms));
-            let _ = guard.config.save_to(guard.config_path.as_deref());
             guard.last_reject_reason = None;
             guard.session = SessionState::Calling {
                 session_id: sid,
@@ -2058,9 +2067,16 @@ impl AppState {
 
         {
             if let Ok(mut guard) = self.inner.lock() {
-                if guard.config.absorb_identity_store(&identity_store) {
-                    let _ = guard.config.save_to(guard.config_path.as_deref());
-                }
+                guard.controller_since = Some(Instant::now());
+                guard.config.absorb_identity_store(&identity_store);
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                guard
+                    .config
+                    .record_connection(pending.peer_id.as_str(), now_ms);
+                let _ = guard.config.save_to(guard.config_path.as_deref());
                 guard.connection = established.status.clone();
                 guard.session = SessionState::Active {
                     session_id: pending.session_id.clone(),

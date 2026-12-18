@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [v0.1.0-Alpha.9] - 2026-12-18
+
+### Added
+- Added separate recent connections and saved devices, device search, pinning, alias editing, appearance preferences, and activity log filters.
+- Added a connection mode selector, paste support for shared IDs and one-time passwords, and a frameless viewer with a compact title bar, live stream metrics and a pinnable control center.
+
+### Fixed
+- Record outgoing connections after transport establishment. Canceled and rejected requests no longer populate the device list.
+- Clear credentials when switching peers and preserve unsaved network and security settings during unrelated actions.
+
 ## [v0.1.0-Alpha.8] - 2026-12-18
 
 ### Added

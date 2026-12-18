@@ -27,7 +27,7 @@ export interface ClientBridge {
   ): Promise<ClientSnapshot>;
   reconnectSignal(): Promise<ClientSnapshot>;
   saveDevice(deviceId: string, alias: string): Promise<ClientSnapshot>;
-  removeDevice(deviceId: string): Promise<ClientSnapshot>;
+  removeDevice(deviceId: string, recent?: boolean): Promise<ClientSnapshot>;
   startCall(
     peerId: string,
     scope: SessionScope,
@@ -165,6 +165,10 @@ export function normalizeTestSignalUrl(raw: string): string {
   return `${scheme}://${authority}${normalizedPath}`;
 }
 
+export function isValidDeviceId(id: string): boolean {
+  return /^[A-Za-z0-9_-]{4,64}$/.test(id);
+}
+
 /**
  * In-memory bridge exclusively for automated Vitest UI tests and non-Tauri browser preview.
  */
@@ -178,6 +182,7 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
     online: true,
     scale_mode: "fit",
     video_quality: "balanced",
+    controller_elapsed_ms: 0,
     video_stats: { width: 0, height: 0, fps: 0 },
     connection: {
       path: "disconnected",
@@ -200,6 +205,7 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
     },
     session: { kind: "idle" },
     saved_devices: [],
+    recent_devices: [],
     activity_log: ["Client initialized"],
     close_to_tray: initialCanHost,
     locale: "zh-CN",
@@ -232,8 +238,6 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
     return copy;
   };
 
-  const validPeer = (peerId: string) => /^[A-Za-z0-9_-]{4,64}$/.test(peerId);
-
   const bridge: ClientBridge = {
     isNativeDesktopWindow: false,
     async getSnapshot() {
@@ -244,7 +248,7 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
       state.signal_url = normalized;
       if (localDeviceId && localDeviceId.trim()) {
         const cleanId = localDeviceId.replace(/\s+/g, "");
-        if (!validPeer(cleanId)) {
+        if (!isValidDeviceId(cleanId)) {
           throw new Error("invalid device id (4-64 chars: A-Za-z0-9_-)");
         }
         state.local_device_id = cleanId;
@@ -258,7 +262,7 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
     },
     async saveDevice(deviceId, alias) {
       const cleanId = deviceId.replace(/\s+/g, "");
-      if (!validPeer(cleanId)) {
+      if (!isValidDeviceId(cleanId)) {
         throw new Error("invalid device id");
       }
       const cleanAlias = alias.trim() || cleanId;
@@ -269,17 +273,18 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
         state.saved_devices = [
           { id: cleanId, alias: cleanAlias, last_connected_ms: null },
           ...state.saved_devices,
-        ];
+        ].slice(0, 32);
       }
       return emit(`Saved device ${cleanId}`);
     },
-    async removeDevice(deviceId) {
-      state.saved_devices = state.saved_devices.filter((d) => d.id !== deviceId);
+    async removeDevice(deviceId, recent = false) {
+      const key = recent ? "recent_devices" : "saved_devices";
+      state[key] = state[key].filter((d) => d.id !== deviceId);
       return emit();
     },
     async startCall(peerId, scope, accessPassword) {
       const trimmed = peerId.replace(/\s+/g, "");
-      if (!validPeer(trimmed)) {
+      if (!isValidDeviceId(trimmed)) {
         throw new Error("invalid device id (4-64 chars: A-Za-z0-9_-)");
       }
       if (trimmed === state.local_device_id) {
@@ -292,12 +297,6 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
         throw new Error("Another session is already active or calling");
       }
       const sid = `sess-${String(seq++).padStart(4, "0")}`;
-      if (!state.saved_devices.some((d) => d.id === trimmed)) {
-        state.saved_devices = [
-          { id: trimmed, alias: trimmed, last_connected_ms: Date.now() },
-          ...state.saved_devices,
-        ];
-      }
       const cleanPw = accessPassword?.trim() || null;
       sentCallPasswords.push(cleanPw);
       state.last_reject_reason = null;
@@ -546,6 +545,14 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
       if (state.session.kind !== "calling") {
         throw new Error("not calling");
       }
+      const id = state.session.peer_id;
+      const now = Date.now();
+      const saved = state.saved_devices.find(d => d.id === id);
+      if (saved) saved.last_connected_ms = now;
+      state.recent_devices = [
+        { id, alias: id, last_connected_ms: now },
+        ...state.recent_devices.filter(d => d.id !== id),
+      ].slice(0, 32);
       state.session = {
         kind: "active",
         session_id: state.session.session_id,
@@ -631,8 +638,8 @@ export function createClientBridge(): ClientBridge {
     reconnectSignal: () => invoke<ClientSnapshot>("reconnect_signal"),
     saveDevice: (deviceId, alias) =>
       invoke<ClientSnapshot>("save_device", { deviceId, alias }),
-    removeDevice: (deviceId) =>
-      invoke<ClientSnapshot>("remove_device", { deviceId }),
+    removeDevice: (deviceId, recent = false) =>
+      invoke<ClientSnapshot>("remove_device", { deviceId, recent }),
     startCall: (peerId, scope, accessPassword) =>
       invoke<ClientSnapshot>("start_call", {
         peerId,
