@@ -57,9 +57,12 @@ export interface ClientBridge {
   ): Promise<ClientSnapshot>;
   triggerAppBackground(): Promise<ClientSnapshot>;
   triggerAppResume(): Promise<ClientSnapshot>;
+  isNativeDesktopWindow?: boolean;
   setCloseToTray(enabled: boolean): Promise<ClientSnapshot>;
   setLocale(locale: Locale): Promise<ClientSnapshot>;
   hideToTray(): Promise<void>;
+  openRemoteWindow(): Promise<void>;
+  closeRemoteWindow(): Promise<void>;
   quitApp(): Promise<void>;
   subscribe(onChange: (snapshot: ClientSnapshot) => void): Promise<UnlistenFn>;
 }
@@ -100,6 +103,7 @@ export interface TestBridgeHandle {
   bridge: ClientBridge;
   sentInputs: RemoteInputEvent[];
   sentCallPasswords: (string | null)[];
+  getOpenedRemoteWindowCount(): number;
   pushIncomingCall(callerId: string, scope: SessionScope): void;
   pushRemoteAccept(
     grantedScope: SessionScope,
@@ -212,6 +216,7 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
   const sentInputs: RemoteInputEvent[] = [];
   const sentCallPasswords: (string | null)[] = [];
   let otpCounter = 0;
+  let openedRemoteWindowCount = 0;
 
   const emit = (msg?: string): ClientSnapshot => {
     if (msg) {
@@ -230,6 +235,7 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
   const validPeer = (peerId: string) => /^[A-Za-z0-9_-]{4,64}$/.test(peerId);
 
   const bridge: ClientBridge = {
+    isNativeDesktopWindow: false,
     async getSnapshot() {
       return structuredClone(state);
     },
@@ -504,6 +510,12 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
     async hideToTray() {
       emit("Window hidden to system tray");
     },
+    async openRemoteWindow() {
+      openedRemoteWindowCount += 1;
+    },
+    async closeRemoteWindow() {
+      // Closed popup viewer in test bridge
+    },
     async quitApp() {
       emit("Quit requested");
     },
@@ -519,6 +531,7 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
     bridge,
     sentInputs,
     sentCallPasswords,
+    getOpenedRemoteWindowCount: () => openedRemoteWindowCount,
     pushIncomingCall(callerId, scope) {
       const sid = `sess-${String(seq++).padStart(4, "0")}`;
       state.session = {
@@ -608,6 +621,7 @@ export function createClientBridge(): ClientBridge {
     return createTestBridge(true).bridge;
   }
   return {
+    isNativeDesktopWindow: true,
     getSnapshot: () => invoke<ClientSnapshot>("get_snapshot"),
     updateServerConfig: (signalUrl, localDeviceId) =>
       invoke<ClientSnapshot>("update_server_config", {
@@ -675,6 +689,8 @@ export function createClientBridge(): ClientBridge {
       invoke<ClientSnapshot>("set_close_to_tray", { enabled }),
     setLocale: (locale) => invoke<ClientSnapshot>("set_locale", { locale }),
     hideToTray: () => invoke<void>("hide_to_tray"),
+    openRemoteWindow: () => invoke<void>("open_remote_window"),
+    closeRemoteWindow: () => invoke<void>("close_remote_window"),
     quitApp: () => invoke<void>("quit_app"),
     subscribe: (onChange) =>
       listen<ClientSnapshot>("session-state-changed", (event) => {

@@ -103,7 +103,8 @@ export function RemoteCanvas({
   const decodingRef = useRef(false);
   const queuedFrameRef = useRef<VideoFrameMessage | null>(null);
   const pendingMoveRef = useRef<{ nx: number; ny: number } | null>(null);
-  const moveRafRef = useRef<number | null>(null);
+  const lastMoveSentAtRef = useRef(0);
+  const moveTimerRef = useRef<number | null>(null);
 
   const [hasFrame, setHasFrame] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -153,7 +154,7 @@ export function RemoteCanvas({
       srcH: imgH,
     };
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
+    ctx.imageSmoothingQuality = "medium";
     ctx.drawImage(bmp, rect.dx, rect.dy, rect.dw, rect.dh);
   }, [scaleMode, zoom]);
 
@@ -293,8 +294,9 @@ export function RemoteCanvas({
       window.removeEventListener("blur", handleBlurOrHidden);
       document.removeEventListener("visibilitychange", onVisibility);
       document.removeEventListener("fullscreenchange", onFsChange);
-      if (moveRafRef.current !== null) {
-        cancelAnimationFrame(moveRafRef.current);
+      if (moveTimerRef.current !== null) {
+        window.clearTimeout(moveTimerRef.current);
+        moveTimerRef.current = null;
       }
     };
   }, [bridge, inputEnabled]);
@@ -334,13 +336,33 @@ export function RemoteCanvas({
     if (!coords) {
       return;
     }
+    const now = performance.now();
+    const elapsed = now - lastMoveSentAtRef.current;
+    if (elapsed >= 16) {
+      lastMoveSentAtRef.current = now;
+      pendingMoveRef.current = null;
+      if (moveTimerRef.current !== null) {
+        window.clearTimeout(moveTimerRef.current);
+        moveTimerRef.current = null;
+      }
+      sendInput({
+        kind: "pointer_move",
+        norm_x: coords[0],
+        norm_y: coords[1],
+        monitor_id: 1,
+      });
+      return;
+    }
+
     pendingMoveRef.current = { nx: coords[0], ny: coords[1] };
-    if (moveRafRef.current === null) {
-      moveRafRef.current = requestAnimationFrame(() => {
-        moveRafRef.current = null;
+    if (moveTimerRef.current === null) {
+      const waitMs = Math.max(1, Math.ceil(16 - elapsed));
+      moveTimerRef.current = window.setTimeout(() => {
+        moveTimerRef.current = null;
         const p = pendingMoveRef.current;
         if (p) {
           pendingMoveRef.current = null;
+          lastMoveSentAtRef.current = performance.now();
           sendInput({
             kind: "pointer_move",
             norm_x: p.nx,
@@ -348,7 +370,7 @@ export function RemoteCanvas({
             monitor_id: 1,
           });
         }
-      });
+      }, waitMs);
     }
   };
 
@@ -357,8 +379,14 @@ export function RemoteCanvas({
     if (!inputEnabled) {
       return;
     }
+    if (moveTimerRef.current !== null) {
+      window.clearTimeout(moveTimerRef.current);
+      moveTimerRef.current = null;
+    }
+    pendingMoveRef.current = null;
     const coords = clientToNorm(e);
     if (coords) {
+      lastMoveSentAtRef.current = performance.now();
       sendInput({
         kind: "pointer_move",
         norm_x: coords[0],

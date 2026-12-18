@@ -36,6 +36,110 @@ pub struct CapturedJpegFrame {
     pub jpeg_bytes: Vec<u8>,
 }
 
+/// Lightweight D-Bus input injector handle cloned out of `WaylandLiveSession`
+/// so pointer/keyboard injection never contends with screen capture locks.
+#[derive(Clone)]
+pub struct WaylandInputHandle {
+    conn: Connection,
+    session_path: OwnedObjectPath,
+    node_id: u32,
+    src_width: u32,
+    src_height: u32,
+    scope: SessionScope,
+}
+
+impl WaylandInputHandle {
+    pub async fn inject_input(&self, event: &RemoteInputEvent) -> Result<(), String> {
+        if self.scope != SessionScope::Control {
+            return Err("Wayland portal session is view-only".to_string());
+        }
+        let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        match event {
+            RemoteInputEvent::PointerMove {
+                norm_x,
+                norm_y,
+                monitor_id: _,
+            } => {
+                let x = norm_x.clamp(0.0, 1.0) * f64::from(self.src_width.saturating_sub(1));
+                let y = norm_y.clamp(0.0, 1.0) * f64::from(self.src_height.saturating_sub(1));
+                self.conn
+                    .call_method(
+                        Some(PORTAL_BUS),
+                        PORTAL_PATH,
+                        Some(IFACE_REMOTE_DESKTOP),
+                        "NotifyPointerMotionAbsolute",
+                        &(&self.session_path, &empty_opts, self.node_id, x, y),
+                    )
+                    .await
+                    .map_err(|e| format!("Portal NotifyPointerMotionAbsolute failed: {e}"))?;
+            }
+            RemoteInputEvent::PointerButton { button, pressed } => {
+                // Linux input-event-codes.h BTN_LEFT=0x110 (272), BTN_RIGHT=0x111 (273), BTN_MIDDLE=0x112 (274)
+                let code: i32 = match button {
+                    PointerButton::Left => 272,
+                    PointerButton::Right => 273,
+                    PointerButton::Middle => 274,
+                };
+                let state: u32 = if *pressed { 1 } else { 0 };
+                self.conn
+                    .call_method(
+                        Some(PORTAL_BUS),
+                        PORTAL_PATH,
+                        Some(IFACE_REMOTE_DESKTOP),
+                        "NotifyPointerButton",
+                        &(&self.session_path, &empty_opts, code, state),
+                    )
+                    .await
+                    .map_err(|e| format!("Portal NotifyPointerButton failed: {e}"))?;
+            }
+            RemoteInputEvent::PointerScroll { dx, dy } => {
+                if *dy != 0 {
+                    // XDG Portal axis: 0 = Vertical, negative steps scroll up
+                    self.conn
+                        .call_method(
+                            Some(PORTAL_BUS),
+                            PORTAL_PATH,
+                            Some(IFACE_REMOTE_DESKTOP),
+                            "NotifyPointerAxisDiscrete",
+                            &(&self.session_path, &empty_opts, 0u32, -*dy),
+                        )
+                        .await
+                        .map_err(|e| format!("Portal NotifyPointerAxisDiscrete failed: {e}"))?;
+                }
+                if *dx != 0 {
+                    self.conn
+                        .call_method(
+                            Some(PORTAL_BUS),
+                            PORTAL_PATH,
+                            Some(IFACE_REMOTE_DESKTOP),
+                            "NotifyPointerAxisDiscrete",
+                            &(&self.session_path, &empty_opts, 1u32, *dx),
+                        )
+                        .await
+                        .map_err(|e| format!("Portal NotifyPointerAxisDiscrete failed: {e}"))?;
+                }
+            }
+            RemoteInputEvent::Key { code, pressed } => {
+                if let Some(evdev) = vk_to_evdev_keycode(*code) {
+                    let state: u32 = if *pressed { 1 } else { 0 };
+                    self.conn
+                        .call_method(
+                            Some(PORTAL_BUS),
+                            PORTAL_PATH,
+                            Some(IFACE_REMOTE_DESKTOP),
+                            "NotifyKeyboardKeycode",
+                            &(&self.session_path, &empty_opts, evdev as i32, state),
+                        )
+                        .await
+                        .map_err(|e| format!("Portal NotifyKeyboardKeycode failed: {e}"))?;
+                }
+            }
+            RemoteInputEvent::ReleaseAll => {}
+        }
+        Ok(())
+    }
+}
+
 /// Live Wayland host session using `org.freedesktop.portal.{RemoteDesktop,ScreenCast}` +
 /// `gst-launch-1.0 pipewiresrc` for real screen streaming and input injection.
 pub struct WaylandLiveSession {
@@ -75,8 +179,13 @@ pub fn build_gst_pipeline_args(
         format!("path={node_id}"),
         "do-timestamp=true".to_string(),
         "keepalive-time=1000".to_string(),
+        "max-buffers=2".to_string(),
         "!".to_string(),
         "video/x-raw".to_string(),
+        "!".to_string(),
+        "queue".to_string(),
+        "max-size-buffers=1".to_string(),
+        "leaky=downstream".to_string(),
         "!".to_string(),
         "videoconvert".to_string(),
         "!".to_string(),
@@ -89,6 +198,7 @@ pub fn build_gst_pipeline_args(
         "!".to_string(),
         "fdsink".to_string(),
         "fd=1".to_string(),
+        "sync=false".to_string(),
     ]
 }
 
@@ -507,94 +617,19 @@ impl WaylandLiveSession {
         Ok(None)
     }
 
+    pub fn input_handle(&self) -> WaylandInputHandle {
+        WaylandInputHandle {
+            conn: self.conn.clone(),
+            session_path: self.session_path.clone(),
+            node_id: self.node_id,
+            src_width: self.src_width,
+            src_height: self.src_height,
+            scope: self.scope,
+        }
+    }
+
     pub async fn inject_input(&self, event: &RemoteInputEvent) -> Result<(), String> {
-        if self.scope != SessionScope::Control {
-            return Err("Wayland portal session is view-only".to_string());
-        }
-        let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        match event {
-            RemoteInputEvent::PointerMove {
-                norm_x,
-                norm_y,
-                monitor_id: _,
-            } => {
-                let x = norm_x.clamp(0.0, 1.0) * f64::from(self.src_width.saturating_sub(1));
-                let y = norm_y.clamp(0.0, 1.0) * f64::from(self.src_height.saturating_sub(1));
-                self.conn
-                    .call_method(
-                        Some(PORTAL_BUS),
-                        PORTAL_PATH,
-                        Some(IFACE_REMOTE_DESKTOP),
-                        "NotifyPointerMotionAbsolute",
-                        &(&self.session_path, &empty_opts, self.node_id, x, y),
-                    )
-                    .await
-                    .map_err(|e| format!("Portal NotifyPointerMotionAbsolute failed: {e}"))?;
-            }
-            RemoteInputEvent::PointerButton { button, pressed } => {
-                // Linux input-event-codes.h BTN_LEFT=0x110 (272), BTN_RIGHT=0x111 (273), BTN_MIDDLE=0x112 (274)
-                let code: i32 = match button {
-                    PointerButton::Left => 272,
-                    PointerButton::Right => 273,
-                    PointerButton::Middle => 274,
-                };
-                let state: u32 = if *pressed { 1 } else { 0 };
-                self.conn
-                    .call_method(
-                        Some(PORTAL_BUS),
-                        PORTAL_PATH,
-                        Some(IFACE_REMOTE_DESKTOP),
-                        "NotifyPointerButton",
-                        &(&self.session_path, &empty_opts, code, state),
-                    )
-                    .await
-                    .map_err(|e| format!("Portal NotifyPointerButton failed: {e}"))?;
-            }
-            RemoteInputEvent::PointerScroll { dx, dy } => {
-                if *dy != 0 {
-                    // XDG Portal axis: 0 = Vertical, negative steps scroll up
-                    self.conn
-                        .call_method(
-                            Some(PORTAL_BUS),
-                            PORTAL_PATH,
-                            Some(IFACE_REMOTE_DESKTOP),
-                            "NotifyPointerAxisDiscrete",
-                            &(&self.session_path, &empty_opts, 0u32, -*dy),
-                        )
-                        .await
-                        .map_err(|e| format!("Portal NotifyPointerAxisDiscrete failed: {e}"))?;
-                }
-                if *dx != 0 {
-                    self.conn
-                        .call_method(
-                            Some(PORTAL_BUS),
-                            PORTAL_PATH,
-                            Some(IFACE_REMOTE_DESKTOP),
-                            "NotifyPointerAxisDiscrete",
-                            &(&self.session_path, &empty_opts, 1u32, *dx),
-                        )
-                        .await
-                        .map_err(|e| format!("Portal NotifyPointerAxisDiscrete failed: {e}"))?;
-                }
-            }
-            RemoteInputEvent::Key { code, pressed } => {
-                if let Some(evdev) = vk_to_evdev_keycode(*code) {
-                    let state: u32 = if *pressed { 1 } else { 0 };
-                    self.conn
-                        .call_method(
-                            Some(PORTAL_BUS),
-                            PORTAL_PATH,
-                            Some(IFACE_REMOTE_DESKTOP),
-                            "NotifyKeyboardKeycode",
-                            &(&self.session_path, &empty_opts, evdev as i32, state),
-                        )
-                        .await
-                        .map_err(|e| format!("Portal NotifyKeyboardKeycode failed: {e}"))?;
-                }
-            }
-            RemoteInputEvent::ReleaseAll => {}
-        }
-        Ok(())
+        self.input_handle().inject_input(event).await
     }
 
     pub fn stop(&self) {
@@ -822,12 +857,16 @@ mod tests {
     fn gst_pipeline_forces_system_memory_i420_and_keepalive() {
         let args = build_gst_pipeline_args(17, 42, 1281, 721, 80);
         let joined = args.join(" ");
-        assert!(joined.contains("pipewiresrc fd=17 path=42 do-timestamp=true keepalive-time=1000"));
-        assert!(joined.contains("! video/x-raw ! videoconvert ! videoscale !"));
+        assert!(joined.contains(
+            "pipewiresrc fd=17 path=42 do-timestamp=true keepalive-time=1000 max-buffers=2"
+        ));
+        assert!(joined.contains(
+            "! video/x-raw ! queue max-size-buffers=1 leaky=downstream ! videoconvert ! videoscale !"
+        ));
         assert!(
             joined.contains("video/x-raw,format=I420,width=1280,height=720,pixel-aspect-ratio=1/1")
         );
-        assert!(joined.contains("jpegenc quality=80 ! fdsink fd=1"));
+        assert!(joined.contains("jpegenc quality=80 ! fdsink fd=1 sync=false"));
         assert!(!joined.contains("always-copy"));
     }
 

@@ -209,6 +209,49 @@ fn hide_to_tray(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_remote_window(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        let (peer, locale) = state
+            .get_snapshot_sync()
+            .map(|s| {
+                let p = match s.session {
+                    novadesk_domain::SessionState::Active { peer_id, .. } => peer_id.to_string(),
+                    novadesk_domain::SessionState::Calling { peer_id, .. } => peer_id.to_string(),
+                    _ => String::new(),
+                };
+                (p, s.locale)
+            })
+            .unwrap_or_else(|_| (String::new(), "zh-CN".to_string()));
+        let title = if locale.starts_with("en") {
+            if peer.is_empty() {
+                "NovaDesk · Remote Desktop".to_string()
+            } else {
+                format!("NovaDesk · Remote {peer}")
+            }
+        } else if peer.is_empty() {
+            "NovaDesk · 远程控制".to_string()
+        } else {
+            format!("NovaDesk · 远程控制 {peer}")
+        };
+        open_remote_viewer_window(&app, &title)?;
+    }
+    #[cfg(not(desktop))]
+    let _ = (app, state);
+    Ok(())
+}
+
+#[tauri::command]
+fn close_remote_window(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let _ = state.release_all_inputs_sync();
+    #[cfg(desktop)]
+    close_remote_viewer_window(&app);
+    #[cfg(not(desktop))]
+    let _ = app;
+    Ok(())
+}
+
+#[tauri::command]
 fn quit_app(app: AppHandle, state: State<'_, Arc<AppState>>) {
     state.mark_quitting();
     app.exit(0);
@@ -273,6 +316,36 @@ pub fn restore_main_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+    }
+}
+
+#[cfg(desktop)]
+pub fn open_remote_viewer_window(app: &AppHandle, title: &str) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("remote-viewer") {
+        let _ = win.set_title(title);
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+    tauri::WebviewWindowBuilder::new(
+        app,
+        "remote-viewer",
+        tauri::WebviewUrl::App("index.html?view=remote".into()),
+    )
+    .title(title)
+    .inner_size(1200.0, 760.0)
+    .min_inner_size(640.0, 420.0)
+    .center()
+    .build()
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(desktop)]
+pub fn close_remote_viewer_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("remote-viewer") {
+        let _ = win.close();
     }
 }
 
@@ -347,10 +420,16 @@ pub fn run() {
         .on_window_event(|window, event| {
             #[cfg(desktop)]
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
-                    if !state.is_quitting() && state.close_to_tray_enabled() {
-                        api.prevent_close();
-                        let _ = window.hide();
+                if window.label() == "remote-viewer" {
+                    if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
+                        let _ = state.release_all_inputs_sync();
+                    }
+                } else if window.label() == "main" {
+                    if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
+                        if !state.is_quitting() && state.close_to_tray_enabled() {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
                     }
                 }
             }
@@ -383,6 +462,8 @@ pub fn run() {
             refresh_one_time_password,
             update_host_auth_config,
             hide_to_tray,
+            open_remote_window,
+            close_remote_window,
             quit_app
         ])
         .run(tauri::generate_context!())

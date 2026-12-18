@@ -1,7 +1,7 @@
 use crate::config::{
     encode_hex, normalize_device_id_input, PersistedConfig, SavedDevice, VideoQuality,
 };
-use crate::host_runtime::LiveHostRuntime;
+use crate::host_runtime::{CaptureStopHandle, LiveHostInjector, LiveHostRuntime};
 use novadesk_domain::{
     CallDecision, ConnectionStatus, DeviceCapabilities, DeviceId, EndReason, RemoteInputEvent,
     ScaleMode, SessionRole, SessionScope, SessionState,
@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone, Serialize)]
@@ -203,7 +203,8 @@ enum EngineCommand {
 }
 
 struct HostRuntimeControl {
-    runtime: Arc<AsyncMutex<Option<LiveHostRuntime>>>,
+    injector: Arc<AsyncMutex<Option<LiveHostInjector>>>,
+    capture_stop: CaptureStopHandle,
     granted_scope: Arc<Mutex<SessionScope>>,
     input_enabled: Arc<AtomicBool>,
     last_input_seq: Arc<AtomicU64>,
@@ -391,6 +392,34 @@ impl AppState {
         if let Ok(guard) = self.app_handle.lock() {
             if let Some(app) = guard.as_ref() {
                 crate::restore_main_window(app);
+            }
+        }
+    }
+
+    #[cfg(desktop)]
+    fn open_remote_window_if_desktop(&self, peer_id: &str) {
+        if let Ok(guard) = self.app_handle.lock() {
+            if let Some(app) = guard.as_ref() {
+                let locale = self
+                    .inner
+                    .lock()
+                    .map(|g| g.config.locale.clone())
+                    .unwrap_or_else(|_| "zh-CN".to_string());
+                let title = if locale.starts_with("en") {
+                    format!("NovaDesk · Remote {peer_id}")
+                } else {
+                    format!("NovaDesk · 远程控制 {peer_id}")
+                };
+                let _ = crate::open_remote_viewer_window(app, &title);
+            }
+        }
+    }
+
+    #[cfg(desktop)]
+    fn close_remote_window_if_desktop(&self) {
+        if let Ok(guard) = self.app_handle.lock() {
+            if let Some(app) = guard.as_ref() {
+                crate::close_remote_viewer_window(app);
             }
         }
     }
@@ -647,6 +676,8 @@ impl AppState {
         self.res_w_atomic.store(0, Ordering::Relaxed);
         self.res_h_atomic.store(0, Ordering::Relaxed);
         self.fps_atomic.store(0, Ordering::Relaxed);
+        #[cfg(desktop)]
+        self.close_remote_window_if_desktop();
         self.emit_snapshot();
         Ok(snap)
     }
@@ -1675,10 +1706,10 @@ impl AppState {
             }
             let releases = host_ctrl.tracker.drain_releases();
             if !releases.is_empty() {
-                let mut rt_guard = host_ctrl.runtime.lock().await;
-                if let Some(rt) = rt_guard.as_mut() {
+                let mut inj_guard = host_ctrl.injector.lock().await;
+                if let Some(inj) = inj_guard.as_mut() {
                     for ev in releases {
-                        let _ = rt.inject_input(&ev).await;
+                        let _ = inj.inject_input(&ev).await;
                     }
                 }
             }
@@ -1779,9 +1810,12 @@ impl AppState {
         ));
         self.emit_snapshot();
 
-        let runtime_arc = Arc::new(AsyncMutex::new(Some(pending.runtime)));
+        let (mut capture, injector) = pending.runtime.split();
+        let capture_stop = capture.stop_handle();
+        let injector_arc = Arc::new(AsyncMutex::new(Some(injector)));
         let host_ctrl = HostRuntimeControl {
-            runtime: Arc::clone(&runtime_arc),
+            injector: Arc::clone(&injector_arc),
+            capture_stop: capture_stop.clone(),
             granted_scope: Arc::new(Mutex::new(pending.granted_scope)),
             input_enabled: Arc::new(AtomicBool::new(
                 pending.granted_scope == SessionScope::Control,
@@ -1791,9 +1825,12 @@ impl AppState {
         };
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<OutgoingControl>();
-        let (video_tx, mut video_rx) = mpsc::channel::<Vec<u8>>(2);
+        // Single-slot latest-frame mailbox so writer never transmits stale buffered frames.
+        let latest_video: Arc<(Mutex<Option<Vec<u8>>>, Notify)> =
+            Arc::new((Mutex::new(None), Notify::new()));
+        let latest_video_writer = Arc::clone(&latest_video);
 
-        // Writer task: prioritizes Control packets, bounded-drops stale Video frames
+        // Writer task: prioritizes Control packets, always pops the freshest Video frame
         let sid_writer = pending.session_id.clone();
         let engine_writer = Arc::clone(self);
         let writer_task = tokio::spawn(async move {
@@ -1814,53 +1851,53 @@ impl AppState {
                             }
                         }
                     }
-                    maybe_vid = video_rx.recv() => {
-                        match maybe_vid {
-                            Some(ndvj_bytes) => {
-                                if tx.send_packet(&E2EPacket::Video(ndvj_bytes)).await.is_err() {
-                                    engine_writer.notify_channel_ended(&sid_writer, EndReason::Timeout, "host_video_send_failed");
-                                    break;
-                                }
+                    _ = latest_video_writer.1.notified() => {
+                        let ndvj_opt = latest_video_writer.0.lock().ok().and_then(|mut g| g.take());
+                        if let Some(ndvj_bytes) = ndvj_opt {
+                            if tx.send_packet(&E2EPacket::Video(ndvj_bytes)).await.is_err() {
+                                engine_writer.notify_channel_ended(&sid_writer, EndReason::Timeout, "host_video_send_failed");
+                                break;
                             }
-                            None => break,
                         }
                     }
                 }
             }
         });
 
-        // Capture task
-        let runtime_cap = Arc::clone(&runtime_arc);
+        // Dedicated OS capture thread: never blocks Tokio executor or contends with input injection
         let quality_cap = Arc::clone(&self.quality_atomic);
         let fps_cap = Arc::clone(&self.fps_atomic);
         let res_w_cap = Arc::clone(&self.res_w_atomic);
         let res_h_cap = Arc::clone(&self.res_h_atomic);
         let engine_cap = Arc::clone(self);
-        let capture_task = tokio::spawn(async move {
+        let latest_video_cap = Arc::clone(&latest_video);
+        std::thread::spawn(move || {
             let mut frames_in_sec = 0u32;
             let mut sec_started = Instant::now();
             let mut last_err_logged: Option<Instant> = None;
-            loop {
+            while !capture.should_stop() {
                 let q = decode_quality(quality_cap.load(Ordering::Relaxed));
                 let (max_w, jpeg_q, target_fps) = q.params();
                 let frame_interval = Duration::from_millis(1000 / target_fps.max(1));
                 let tick_start = Instant::now();
 
-                let mut rt_opt = runtime_cap.lock().await;
-                let Some(rt) = rt_opt.as_mut() else {
-                    break;
-                };
-                match rt.capture_packet(max_w, jpeg_q) {
+                match capture.capture_packet(max_w, jpeg_q) {
                     Ok(Some(pkt)) => {
                         if let Ok(hdr) = JpegVideoPacket::decode_header(&pkt) {
                             res_w_cap.store(hdr.src_width, Ordering::Relaxed);
                             res_h_cap.store(hdr.src_height, Ordering::Relaxed);
                         }
-                        let _ = video_tx.try_send(pkt);
+                        if let Ok(mut slot) = latest_video_cap.0.lock() {
+                            *slot = Some(pkt);
+                        }
+                        latest_video_cap.1.notify_one();
                         frames_in_sec += 1;
                     }
                     Ok(None) => {}
                     Err(err) => {
+                        if capture.should_stop() {
+                            break;
+                        }
                         let should_log = last_err_logged
                             .map(|t| t.elapsed() >= Duration::from_secs(3))
                             .unwrap_or(true);
@@ -1871,7 +1908,6 @@ impl AppState {
                         }
                     }
                 }
-                drop(rt_opt);
 
                 if sec_started.elapsed() >= Duration::from_secs(1) {
                     fps_cap.store(frames_in_sec, Ordering::Relaxed);
@@ -1881,17 +1917,63 @@ impl AppState {
                 }
 
                 let elapsed = tick_start.elapsed();
-                if elapsed < frame_interval {
-                    tokio::time::sleep(frame_interval - elapsed).await;
+                if elapsed < frame_interval && !capture.should_stop() {
+                    std::thread::sleep(frame_interval - elapsed);
+                }
+            }
+            capture.stop();
+        });
+
+        // Dedicated Input Injector worker: coalesces burst PointerMove events while keeping clicks/keys exact
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<RemoteInputEvent>();
+        let injector_worker_ref = Arc::clone(&injector_arc);
+        let tracker_worker = host_ctrl.tracker.clone();
+        let input_worker_task = tokio::spawn(async move {
+            let mut stashed: Option<RemoteInputEvent> = None;
+            loop {
+                let first = match stashed.take() {
+                    Some(ev) => ev,
+                    None => match input_rx.recv().await {
+                        Some(ev) => ev,
+                        None => break,
+                    },
+                };
+
+                if matches!(first, RemoteInputEvent::ReleaseAll) {
+                    let releases = tracker_worker.drain_releases();
+                    let mut inj_opt = injector_worker_ref.lock().await;
+                    if let Some(inj) = inj_opt.as_mut() {
+                        for ev in releases {
+                            let _ = inj.inject_input(&ev).await;
+                        }
+                    }
+                    continue;
+                }
+
+                let mut to_inject = first;
+                if matches!(to_inject, RemoteInputEvent::PointerMove { .. }) {
+                    while let Ok(next_ev) = input_rx.try_recv() {
+                        if matches!(next_ev, RemoteInputEvent::PointerMove { .. }) {
+                            to_inject = next_ev;
+                        } else {
+                            stashed = Some(next_ev);
+                            break;
+                        }
+                    }
+                }
+
+                let mut inj_opt = injector_worker_ref.lock().await;
+                if let Some(inj) = inj_opt.as_mut() {
+                    if inj.inject_input(&to_inject).await.is_ok() {
+                        tracker_worker.record(&to_inject);
+                    }
                 }
             }
         });
 
         // Input & Control Receiver task
-        let runtime_in = Arc::clone(&runtime_arc);
         let input_enabled_in = Arc::clone(&host_ctrl.input_enabled);
         let last_seq_in = Arc::clone(&host_ctrl.last_input_seq);
-        let tracker_in = host_ctrl.tracker.clone();
         let sid_reader = pending.session_id.clone();
         let engine_reader = Arc::clone(self);
         let reader_task = tokio::spawn(async move {
@@ -1907,24 +1989,7 @@ impl AppState {
                             continue;
                         }
                         last_seq_in.store(pkt.seq, Ordering::Relaxed);
-
-                        if matches!(pkt.event, RemoteInputEvent::ReleaseAll) {
-                            let releases = tracker_in.drain_releases();
-                            let mut rt_opt = runtime_in.lock().await;
-                            if let Some(rt) = rt_opt.as_mut() {
-                                for ev in releases {
-                                    let _ = rt.inject_input(&ev).await;
-                                }
-                            }
-                            continue;
-                        }
-
-                        let mut rt_opt = runtime_in.lock().await;
-                        if let Some(rt) = rt_opt.as_mut() {
-                            if rt.inject_input(&pkt.event).await.is_ok() {
-                                tracker_in.record(&pkt.event);
-                            }
-                        }
+                        let _ = input_tx.send(pkt.event);
                     }
                     Ok(E2EPacket::Control(ControlPacket::RevokeControl)) => {
                         input_enabled_in.store(false, Ordering::SeqCst);
@@ -1945,7 +2010,7 @@ impl AppState {
         Ok(ActiveSessionHandles {
             session_id: pending.session_id,
             ctrl_tx,
-            tasks: vec![writer_task, capture_task, reader_task],
+            tasks: vec![writer_task, input_worker_task, reader_task],
             host_ctrl: Some(host_ctrl),
         })
     }
@@ -2012,14 +2077,46 @@ impl AppState {
             established.status.path,
             established.status.short_auth_code.as_deref().unwrap_or("-")
         ));
+        #[cfg(desktop)]
+        self.open_remote_window_if_desktop(pending.peer_id.as_str());
         self.emit_snapshot();
 
         let sid_writer = pending.session_id.clone();
         let engine_writer = Arc::clone(self);
         let writer_task = tokio::spawn(async move {
-            while let Some(cmd) = ctrl_rx.recv().await {
-                match cmd {
-                    OutgoingControl::Packet(pkt) => {
+            let mut stashed: Option<OutgoingControl> = None;
+            loop {
+                let first = match stashed.take() {
+                    Some(cmd) => cmd,
+                    None => match ctrl_rx.recv().await {
+                        Some(cmd) => cmd,
+                        None => break,
+                    },
+                };
+                match first {
+                    OutgoingControl::Packet(mut pkt) => {
+                        if matches!(
+                            pkt,
+                            E2EPacket::Input(InputPacket {
+                                event: RemoteInputEvent::PointerMove { .. },
+                                ..
+                            })
+                        ) {
+                            while let Ok(next_cmd) = ctrl_rx.try_recv() {
+                                match next_cmd {
+                                    OutgoingControl::Packet(E2EPacket::Input(InputPacket {
+                                        seq,
+                                        event: ev @ RemoteInputEvent::PointerMove { .. },
+                                    })) => {
+                                        pkt = E2EPacket::Input(InputPacket { seq, event: ev });
+                                    }
+                                    other => {
+                                        stashed = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         if tx.send_packet(&pkt).await.is_err() {
                             engine_writer.notify_channel_ended(
                                 &sid_writer,
@@ -2157,13 +2254,13 @@ impl AppState {
         let _ = handles.ctrl_tx.send(OutgoingControl::Close);
         if let Some(host_ctrl) = handles.host_ctrl {
             host_ctrl.input_enabled.store(false, Ordering::SeqCst);
+            host_ctrl.capture_stop.stop();
             let releases = host_ctrl.tracker.drain_releases();
-            let mut rt_opt = host_ctrl.runtime.lock().await;
-            if let Some(mut rt) = rt_opt.take() {
+            let mut inj_opt = host_ctrl.injector.lock().await;
+            if let Some(mut inj) = inj_opt.take() {
                 for ev in releases {
-                    let _ = rt.inject_input(&ev).await;
+                    let _ = inj.inject_input(&ev).await;
                 }
-                rt.stop();
             }
         }
         for handle in handles.tasks {
@@ -2175,6 +2272,8 @@ impl AppState {
         self.res_w_atomic.store(0, Ordering::Relaxed);
         self.res_h_atomic.store(0, Ordering::Relaxed);
         self.fps_atomic.store(0, Ordering::Relaxed);
+        #[cfg(desktop)]
+        self.close_remote_window_if_desktop();
     }
 }
 
