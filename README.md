@@ -109,7 +109,7 @@ NovaDesk/
   --runtime docker \
   --domain desk.example.com \
   --tls auto \
-  --version v0.1.0-Alpha.7 \
+  --version v0.1.0-Alpha.8 \
   --non-interactive
 
 # 方式 B：直接传入自己的 SSL 证书（阿里云/腾讯云/Let's Encrypt fullchain.pem + privkey.pem）：
@@ -119,7 +119,7 @@ NovaDesk/
   --tls custom \
   --tls-cert /path/to/fullchain.pem \
   --tls-key /path/to/privkey.pem \
-  --version v0.1.0-Alpha.7 \
+  --version v0.1.0-Alpha.8 \
   --non-interactive
 
 # 方式 C：本地源码 Compose 快速验证（开发/测试）：
@@ -132,11 +132,11 @@ docker compose -f deploy/docker/compose.yaml --env-file deploy/docker/.env up -d
 
 ```bash
 # 联网机打包完整离线包（或从 GitHub Release 下载 NovaDesk-server-offline-<version>-linux-amd64.tar.gz）：
-./scripts/deploy/build-offline-bundle.sh --version v0.1.0-Alpha.7 --with-docker-images
+./scripts/deploy/build-offline-bundle.sh --version v0.1.0-Alpha.8 --with-docker-images
 
 # 离线服务器解压并一键安装（支持 --runtime docker | systemd | binary，支持 --domain 与 --tls custom）：
-tar -xzf NovaDesk-server-offline-0.1.0-Alpha.7-linux-amd64.tar.gz
-cd NovaDesk-server-offline-0.1.0-Alpha.7-linux-amd64
+tar -xzf NovaDesk-server-offline-0.1.0-Alpha.8-linux-amd64.tar.gz
+cd NovaDesk-server-offline-0.1.0-Alpha.8-linux-amd64
 sudo ./install-offline.sh --runtime docker --public-host <内网IP或域名>
 ```
 
@@ -174,15 +174,15 @@ python3 scripts/release/verify_release.py \
 
 1. **方式一：合并发版 PR 自动发版（推荐）**
    - 创建专门的发版 PR（更新 `CHANGELOG.md` 新增 `## [v<version>] - YYYY-MM-DD` 章节并将 `[Unreleased]` 内容归档其中）；
-   - 将该 PR 分支命名为 `release/v<version>`（例如 `release/v0.1.0-Alpha.7`），**或**为 PR 打上 `release` 标签；
+   - 将该 PR 分支命名为 `release/v<version>`（例如 `release/v0.1.0-Alpha.8`），**或**为 PR 打上 `release` 标签；
    - PR 合并前会自动运行 `validate-release-pr` 校验分支版本号与 `CHANGELOG.md` 一致且不重复；合入 `main` 后由 [release-on-pr.yml](.github/workflows/release-on-pr.yml) 自动创建并推送 Tag，随即触发全平台构建与 GitHub Release 发布。
 
 2. **方式二：手动推送受保护版本标签（兜底方式）**
 
 ```bash
 git checkout main && git pull --ff-only git@github.com:luoqingciya/NovaDesk.git main
-git tag -a v0.1.0-Alpha.7 -m "NovaDesk v0.1.0-Alpha.7"
-git push git@github.com:luoqingciya/NovaDesk.git refs/tags/v0.1.0-Alpha.7
+git tag -a v0.1.0-Alpha.8 -m "NovaDesk v0.1.0-Alpha.8"
+git push git@github.com:luoqingciya/NovaDesk.git refs/tags/v0.1.0-Alpha.8
 ```
 
 ## 文档与验收报告索引

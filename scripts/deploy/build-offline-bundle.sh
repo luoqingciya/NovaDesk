@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="0.1.0-Alpha.7"
+VERSION="0.1.0-Alpha.8"
 HOST_ARCH="$(uname -m)"
 case "${HOST_ARCH}" in
   x86_64|amd64) ARCH="amd64" ;;
