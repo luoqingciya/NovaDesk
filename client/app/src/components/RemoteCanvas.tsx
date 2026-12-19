@@ -19,7 +19,10 @@ import { AvcDecoder } from "./avc";
 import { TouchViewport } from "./touchViewport";
 import { keyboardEventToVk } from "../utils/keyMap";
 
+import { sourceRect, type Geometry } from "./displayRegion";
+
 interface RemoteCanvasProps {
+  region?: Geometry;
   bridge: ClientBridge;
   inputEnabled: boolean;
   scaleMode: ScaleMode;
@@ -91,7 +94,7 @@ export function RemoteCanvas({
   scaleMode,
   zoom,
   onTouchZoom,
-  resetView,
+  region, resetView,
   waitingText,
   readOnlyHint,
   controlHint,
@@ -132,9 +135,10 @@ export function RemoteCanvas({
     if (!canvas || !bmp) {
       return;
     }
-    const imgW = "displayWidth" in bmp ? bmp.displayWidth : "naturalWidth" in bmp ? bmp.naturalWidth : bmp.width;
-    const imgH = "displayHeight" in bmp ? bmp.displayHeight : "naturalHeight" in bmp ? bmp.naturalHeight : bmp.height;
+    const fullW = "displayWidth" in bmp ? bmp.displayWidth : "naturalWidth" in bmp ? bmp.naturalWidth : bmp.width;
+    const fullH = "displayHeight" in bmp ? bmp.displayHeight : "naturalHeight" in bmp ? bmp.naturalHeight : bmp.height;
     const dpr = window.devicePixelRatio || 1;
+    const [sx, sy, imgW, imgH] = sourceRect(fullW, fullH, region);
     const cssW = canvas.clientWidth || imgW;
     const cssH = canvas.clientHeight || imgH;
     const targetW = Math.max(1, Math.round(cssW * dpr));
@@ -167,8 +171,8 @@ export function RemoteCanvas({
     };
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "medium";
-    ctx.drawImage(bmp, rect.dx, rect.dy, rect.dw, rect.dh);
-  }, [scaleMode, zoom, touch, mobileCanvas]);
+    ctx.drawImage(bmp, sx, sy, imgW, imgH, rect.dx, rect.dy, rect.dw, rect.dh);
+  }, [scaleMode, zoom, touch, mobileCanvas, region]);
 
   const drawRef = useRef(drawCurrentBitmap);
   useEffect(() => {
@@ -339,16 +343,16 @@ export function RemoteCanvas({
         moveTimerRef.current = null;
       }
     };
-  }, [bridge, inputEnabled, touch]);
+  }, [bridge, inputEnabled, touch, region?.id]);
 
   const sendInput = useCallback(
     (ev: RemoteInputEvent) => {
       if (!inputEnabled) {
         return;
       }
-      void bridge.sendRemoteInput(ev).catch(() => {});
+      void bridge.sendRemoteInput(ev.kind === "pointer_move" ? { ...ev, monitor_id: region?.id ?? 1 } : ev).catch(() => {});
     },
-    [bridge, inputEnabled],
+    [bridge, inputEnabled, region?.id],
   );
 
   const handleTouch = (e: ReactTouchEvent<HTMLCanvasElement>) => {

@@ -219,6 +219,82 @@ describe("NovaDesk UI", () => {
     await user.click(screen.getByRole("button", { name: "System" }));
   });
 
+  it("keeps opt-in system addresses separate and reuses them after a lock", async () => {
+    const user = userEvent.setup();
+    const harness = createTestBridge(true);
+    const launch = vi.spyOn(harness.bridge, "connectSystemLogin").mockResolvedValue(undefined);
+    render(<App bridge={harness.bridge} initialLocale="en-US" />);
+    const input = await screen.findByLabelText("Remote Device ID");
+    await user.type(input, "456789123");
+    await user.click(screen.getByText("System remote login (RDP)"));
+    await user.type(screen.getByLabelText("Hostname or IP address"), "office.example");
+    await user.clear(screen.getByLabelText("Port"));
+    await user.type(screen.getByLabelText("Port"), "3390");
+    await user.click(screen.getByLabelText(/Remember this address/));
+    await user.click(screen.getByRole("button", { name: "Open Remote Desktop" }));
+    expect(launch.mock.calls).toEqual([["office.example", 3390]]);
+    await user.clear(input);
+    await user.type(input, "987654321");
+    await user.click(screen.getByText("System remote login (RDP)"));
+    expect(screen.getByLabelText("Hostname or IP address")).toHaveValue("");
+    await user.clear(input);
+    await user.type(input, "456789123{Enter}");
+    act(() => harness.pushRemoteReject("desktop_unavailable"));
+    expect(await screen.findByText(/Remote desktop locked/)).toBeInTheDocument();
+    await user.click(screen.getByText("System remote login (RDP)"));
+    expect(screen.getByLabelText("Hostname or IP address")).toHaveValue("office.example");
+    expect(screen.getByLabelText("Port")).toHaveValue("3390");
+    expect(launch).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole("button", { name: "Forget address" }));
+    expect(screen.getByLabelText("Hostname or IP address")).toHaveValue("");
+    expect(screen.getByLabelText("Port")).toHaveValue("3389");
+  });
+
+  it("retries once without replaying a password or upgrading view-only", async () => {
+    const user = userEvent.setup();
+    const harness = createTestBridge(true);
+    const calls = vi.spyOn(harness.bridge, "startCall");
+    vi.spyOn(harness.bridge, "checkDesktop").mockResolvedValue("ready");
+    render(<App bridge={harness.bridge} initialLocale="en-US" />);
+    await user.selectOptions(await screen.findByLabelText("Connection mode"), "view_only");
+    await user.type(screen.getByLabelText("Access Password (optional)"), "abc123");
+    await user.type(screen.getByLabelText("Remote Device ID"), "555666777{Enter}");
+    act(() => harness.pushRemoteReject("desktop_not_ready"));
+    await user.click(await screen.findByText("Wait for desktop"));
+    expect(calls).toHaveBeenCalledTimes(2);
+    expect(calls).toHaveBeenLastCalledWith("555666777", "view_only", "");
+    act(() => harness.pushRemoteReject("desktop_unavailable"));
+    expect(await screen.findByText("Wait for desktop")).toBeInTheDocument();
+    expect(calls).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores a late ready reply after cancelling a wait", async () => {
+    const user = userEvent.setup();
+    const harness = createTestBridge(true);
+    const calls = vi.spyOn(harness.bridge, "startCall");
+    let complete!: () => void;
+    vi.spyOn(harness.bridge, "checkDesktop").mockImplementation(() =>
+      new Promise(resolve => { complete = () => resolve("ready"); }));
+    render(<App bridge={harness.bridge} initialLocale="en-US" />);
+    await user.type(await screen.findByLabelText("Remote Device ID"), "555666777{Enter}");
+    act(() => harness.pushRemoteReject("device_offline"));
+    await user.click(await screen.findByText("Wait for desktop"));
+    await user.click(await screen.findByText("Cancel wait"));
+    await act(async () => complete());
+    expect(calls).toHaveBeenCalledTimes(1);
+  });
+
+  it("distinguishes a pre-login device from an invalid password", async () => {
+    const user = userEvent.setup();
+    const harness = createTestBridge(true);
+    render(<App bridge={harness.bridge} initialLocale="en-US" />);
+    await user.type(await screen.findByLabelText("Remote Device ID"), "555666777{Enter}");
+    act(() => harness.pushRemoteReject("desktop_not_ready"));
+    expect(await screen.findByText(/Device online. Sign in to the OS/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Re-enter password" })).toBeNull();
+    expect(screen.getByText("System remote login (RDP)")).toBeInTheDocument();
+  });
+
   it("offers password correction only for an outbound rejection and keeps the requested scope", async () => {
     const user = userEvent.setup();
     const harness = createTestBridge(true);
@@ -482,6 +558,68 @@ describe("NovaDesk UI", () => {
     await act(async () => {
       resolveAccept(snap);
     });
+  });
+
+  it("opens native login while offline and never forwards the NovaDesk password", async () => {
+    const user = userEvent.setup();
+    const harness = createTestBridge(true);
+    harness.pushOnlineState(false);
+    const connect = vi.spyOn(harness.bridge, "connectSystemLogin").mockResolvedValue(undefined);
+    render(<App bridge={harness.bridge} initialLocale="en-US" />);
+    await user.type(await screen.findByLabelText("Access Password (optional)"), "private");
+    await user.click(screen.getByText("System remote login (RDP)"));
+    const host = screen.getByLabelText("Hostname or IP address");
+    const open = screen.getByRole("button", { name: "Open Remote Desktop" });
+    await user.type(host, "123456789");
+    await user.click(open);
+    expect(connect).not.toHaveBeenCalled();
+    await user.clear(host);
+    await user.type(host, "lab.example");
+    await user.click(open);
+    expect(connect.mock.calls).toEqual([["lab.example", 3389]]);
+    expect(await screen.findByText(/Client launch requested/)).toBeInTheDocument();
+  });
+
+  it("refreshes the system service status independently of unattended access", async () => {
+    const user = userEvent.setup();
+    const { bridge } = createTestBridge(true);
+    vi.spyOn(bridge, "systemLoginStatus").mockResolvedValueOnce("disabled").mockResolvedValue("running");
+    const settings = vi.spyOn(bridge, "systemLoginSettings").mockResolvedValue(undefined);
+    render(<App bridge={bridge} initialLocale="en-US" />);
+    await user.click(await screen.findByRole("button", { name: "Server & Settings" }));
+    expect(await screen.findByText("Local service disabled")).toBeInTheDocument();
+    await user.click(screen.getByText("Open system settings"));
+    expect(settings).toHaveBeenCalledOnce();
+    await user.click(screen.getByText("Refresh status"));
+    expect(await screen.findByText("Local service running")).toBeInTheDocument();
+    expect((await bridge.getSnapshot()).host_auth.unattended.enabled).toBe(false);
+  });
+
+  it("keeps startup independent and saves or revokes unattended access", async () => {
+    const user = userEvent.setup();
+    const { bridge } = createTestBridge(true);
+    const initial = await bridge.getSnapshot();
+    initial.host_auth.known_peers = { "123456789": "ab".repeat(32) };
+    vi.spyOn(bridge, "getSnapshot").mockResolvedValueOnce(initial);
+    render(<App bridge={bridge} initialLocale="en-US" />);
+    await user.click(await screen.findByRole("button", { name: "Server & Settings" }));
+    const toggle = screen.getByLabelText("Unattended access");
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    expect(screen.getByLabelText(/Allow unattended control/)).not.toBeChecked();
+    await user.click(screen.getByRole("checkbox", { name: /ABAB-ABAB/ }));
+    const save = screen.getByRole("button", { name: "Save Security Policy" });
+    await user.click(save);
+    expect((await bridge.getSnapshot()).host_auth.unattended).toEqual({
+      enabled: true, allow_control: false, trusted: initial.host_auth.known_peers,
+    });
+    await user.click(screen.getByRole("checkbox", { name: /ABAB-ABAB/ }));
+    await user.click(toggle);
+    await user.click(save);
+    expect((await bridge.getSnapshot()).host_auth.unattended.trusted).toEqual({});
+    await user.click(screen.getByLabelText("Start NovaDesk at sign-in"));
+    expect(await bridge.loginStartup()).toBe(true);
+    expect((await bridge.getSnapshot()).host_auth.unattended.enabled).toBe(false);
   });
 
   it("supports one-time/permanent password connections, OTP controls, and rejection messages", async () => {

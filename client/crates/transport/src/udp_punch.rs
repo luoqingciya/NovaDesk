@@ -142,6 +142,7 @@ pub async fn punch_udp_socket(
 
 struct InFlightChunk {
     bytes: Vec<u8>,
+    first_sent: Instant,
     last_sent: Instant,
 }
 
@@ -194,7 +195,13 @@ impl UdpFrameChannel {
         let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>(32);
         let tag = session_punch_tag(session_id);
         let pump_task = Arc::new(tokio::spawn(run_udp_arq_pump(
-            socket, peer_addr, tag, role, rx_in, tx_out,
+            socket,
+            peer_addr,
+            tag,
+            role,
+            rx_in,
+            tx_out,
+            Duration::from_secs(15),
         )));
         Self {
             tx_app: tx_in,
@@ -295,6 +302,7 @@ async fn run_udp_arq_pump(
     role: SessionRole,
     mut rx_in: mpsc::Receiver<Vec<u8>>,
     tx_out: mpsc::Sender<Vec<u8>>,
+    inactivity_timeout: Duration,
 ) {
     let mut tx_queue: VecDeque<Vec<u8>> = VecDeque::new();
     let mut tx_inflight: BTreeMap<u32, InFlightChunk> = BTreeMap::new();
@@ -333,6 +341,7 @@ async fn run_udp_arq_pump(
                 seq,
                 InFlightChunk {
                     bytes: pkt,
+                    first_sent: Instant::now(),
                     last_sent: Instant::now(),
                 },
             );
@@ -356,7 +365,11 @@ async fn run_udp_arq_pump(
         tokio::select! {
             _ = tick.tick() => {
                 let now = Instant::now();
-                if now.duration_since(last_peer_activity) >= Duration::from_secs(15) {
+                // A working return path can deliver pings forever even when
+                // every outgoing data packet is lost. Bound the oldest gap.
+                let stalled = tx_inflight.first_key_value().is_some_and(|(_, chunk)|
+                    now.duration_since(chunk.first_sent) >= inactivity_timeout);
+                if stalled || now.duration_since(last_peer_activity) >= inactivity_timeout {
                     break;
                 }
                 for chunk in tx_inflight.values_mut() {
@@ -639,5 +652,103 @@ mod tests {
         fwd_ba.abort();
         let _ = ch_a.close().await;
         let _ = ch_b.close().await;
+    }
+
+    #[tokio::test]
+    async fn return_path_pings_cannot_keep_unacknowledged_data_alive() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = socket.local_addr().unwrap();
+        let (tx, input) = mpsc::channel(1);
+        let (output, mut rx) = mpsc::channel(1);
+        let pump = tokio::spawn(run_udp_arq_pump(
+            socket,
+            peer.local_addr().unwrap(),
+            [0; 8],
+            SessionRole::Host,
+            input,
+            output,
+            Duration::from_millis(400),
+        ));
+        tx.send(vec![1; 1024]).await.unwrap();
+        let ping = encode_chunk_packet(PKT_PING, 0, 0, 0, &[]);
+        let mut received = 0;
+        let mut buf = [0; 2048];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(30)) => {
+                        peer.send_to(&ping,dest).await.unwrap();
+                    }
+                    packet = peer.recv_from(&mut buf) => {
+                        packet.unwrap();
+                        received += 1;
+                        peer.send_to(&ping,dest).await.unwrap();
+                    }
+                    frame = rx.recv() => {
+                        assert!(frame.is_none());
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("retransmission did not terminate");
+        pump.await.unwrap();
+        assert!(received >= 2);
+        assert!(tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn duplex_recovers_from_blackout_delay_duplicates_and_reordering() {
+        let a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let proxy = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = a.local_addr().unwrap();
+        let addr_b = b.local_addr().unwrap();
+        let via = proxy.local_addr().unwrap();
+        let forward = tokio::spawn(async move {
+            let mut pending = tokio::task::JoinSet::new();
+            let mut buf = [0; 2048];
+            let mut count = 0usize;
+            let start = Instant::now();
+            loop {
+                let (n, from) = proxy.recv_from(&mut buf).await.unwrap();
+                count += 1;
+                if start.elapsed() < Duration::from_millis(300) || count.is_multiple_of(9) {
+                    continue;
+                }
+                let target = if from == addr_a { addr_b } else { addr_a };
+                let bytes = buf[..n].to_vec();
+                let out = Arc::clone(&proxy);
+                while pending.try_join_next().is_some() {}
+                pending.spawn(async move {
+                    let delay = if count.is_multiple_of(5) { 110 } else { 45 };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    out.send_to(&bytes, target).await.unwrap();
+                    if count.is_multiple_of(13) {
+                        out.send_to(&bytes, target).await.unwrap();
+                    }
+                });
+            }
+        });
+        let mut left = UdpFrameChannel::new(a, via, "duplex", SessionRole::Controller);
+        let mut right = UdpFrameChannel::new(b, via, "duplex", SessionRole::Host);
+        // Cross several send windows and verify exact frame boundaries in both directions.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for i in 0..16u8 {
+                left.send_binary(vec![i; 4096]).await.unwrap();
+                right.send_binary(vec![255 - i; 16384]).await.unwrap();
+            }
+            for i in 0..16u8 {
+                let (incoming, outgoing) = tokio::join!(left.recv_binary(), right.recv_binary());
+                assert!(incoming.unwrap() == vec![255 - i; 16384]);
+                assert!(outgoing.unwrap() == vec![i; 4096]);
+            }
+        })
+        .await
+        .expect("duplex stalled");
+        forward.abort();
+        let _ = tokio::join!(left.close(), right.close());
     }
 }

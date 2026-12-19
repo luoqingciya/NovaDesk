@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub mod session;
 use serde::Serialize;
 
 pub mod portal;

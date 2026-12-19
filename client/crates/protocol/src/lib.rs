@@ -39,6 +39,21 @@ pub fn decode_and_validate_envelope(bytes: &[u8]) -> Result<pb::Envelope, Protoc
     Ok(env)
 }
 
+fn validate_probe(session_id: &str, probe_id: &str, key: &[u8]) -> Result<(), ProtocolError> {
+    if session_id.is_empty()
+        || session_id.len() > 64
+        || probe_id.is_empty()
+        || probe_id.len() > 64
+        || !matches!(key.len(), 0 | 32)
+    {
+        return Err(ProtocolError::InvalidField {
+            field: "desktop_probe",
+            reason: "invalid session, probe or key",
+        });
+    }
+    Ok(())
+}
+
 pub fn validate_envelope(env: &pb::Envelope) -> Result<(), ProtocolError> {
     if env.protocol_version != PROTOCOL_VERSION_V1 {
         return Err(ProtocolError::UnsupportedVersion(env.protocol_version));
@@ -102,6 +117,21 @@ pub fn validate_envelope(env: &pb::Envelope) -> Result<(), ProtocolError> {
             }
         }
         pb::envelope::Payload::HeartbeatResponse(_) => {}
+        pb::envelope::Payload::DesktopQuery(query) => {
+            validate_probe(&query.session_id, &query.probe_id, &query.peer_public_key)?;
+        }
+        pb::envelope::Payload::DesktopReply(reply) => {
+            validate_probe(&reply.session_id, &reply.probe_id, &reply.peer_public_key)?;
+            if !matches!(
+                reply.state.as_str(),
+                "offline" | "waiting" | "locked" | "busy" | "ready" | "manual" | "expired"
+            ) {
+                return Err(ProtocolError::InvalidField {
+                    field: "desktop_reply.state",
+                    reason: "unknown status",
+                });
+            }
+        }
         pb::envelope::Payload::CallRequest(call) => {
             if call.session_id.trim().is_empty() {
                 return Err(ProtocolError::InvalidField {

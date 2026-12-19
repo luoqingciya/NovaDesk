@@ -96,7 +96,7 @@ class ReleaseManifestTests(unittest.TestCase):
     def test_extract_changelog_matches_version_and_falls_back(self):
         sample = (
             "# Changelog\n\n"
-            "## [Unreleased]\n\n"
+            "## [未发布]\n\n"
             "## [v0.1.0-Alpha.2] - 2026-12-15\n\n"
             "### Added\n"
             "- Bilingual zh-CN and en-US UI\n\n"
@@ -105,19 +105,19 @@ class ReleaseManifestTests(unittest.TestCase):
             "- Initial release\n"
         )
         notes = extract_notes(sample, "v0.1.0-Alpha.2", "abcdef1234567890")
-        self.assertIn("NovaDesk v0.1.0-Alpha.2 (commit `abcdef1`).", notes)
+        self.assertIn("NovaDesk v0.1.0-Alpha.2（提交 `abcdef1`）", notes)
         self.assertIn("Bilingual zh-CN and en-US UI", notes)
         self.assertNotIn("Initial release", notes)
-        self.assertIn("SHA256SUMS.txt", notes)
+        self.assertIn("使用 `SHA256SUMS.txt` 校验文件完整性", notes)
 
         fallback = extract_notes(sample, "v9.9.9", "abcdef1234567890")
-        self.assertIn("NovaDesk v9.9.9 (commit `abcdef1`).", fallback)
+        self.assertIn("NovaDesk v9.9.9（提交 `abcdef1`）", fallback)
         self.assertNotIn("Bilingual zh-CN and en-US UI", fallback)
 
     def test_resolve_pr_release_tag_validations(self):
         sample = (
             "# Changelog\n\n"
-            "## [Unreleased]\n\n"
+            "## [未发布]\n\n"
             "## [v0.1.0-Alpha.5] - 2026-12-16\n\n"
             "### Added\n"
             "- Automated PR-merge release workflow\n"

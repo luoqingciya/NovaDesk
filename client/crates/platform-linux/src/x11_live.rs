@@ -1,6 +1,6 @@
 use novadesk_domain::{
-    map_normalized_to_virtual_desktop, vk_to_x11_keysym, DisplayTopology, MonitorGeometry,
-    PointerButton, RemoteInputEvent,
+    map_normalized_to_virtual_desktop, vk_to_x11_keysym, DisplayTopology, PointerButton,
+    RemoteInputEvent,
 };
 use novadesk_host::HostInputInjector;
 use novadesk_media::codec::FrameSource;
@@ -43,17 +43,21 @@ impl X11LiveCapture {
     }
 
     pub fn topology(&self) -> DisplayTopology {
-        DisplayTopology {
-            monitors: vec![MonitorGeometry {
-                id: 1,
-                x: 0,
-                y: 0,
-                width: u32::from(self.width),
-                height: u32::from(self.height),
-                scale_factor: 1.0,
-                primary: true,
-            }],
-        }
+        use x11rb::protocol::randr::ConnectionExt as _;
+        let outputs = self
+            .conn
+            .randr_get_monitors(self.root, true)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| {
+                reply
+                    .monitors
+                    .into_iter()
+                    .map(|m| (m.x.into(), m.y.into(), m.width.into(), m.height.into()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        DisplayTopology::desktop(0, 0, self.width.into(), self.height.into(), outputs)
     }
 }
 

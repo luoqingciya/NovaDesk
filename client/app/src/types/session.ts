@@ -95,7 +95,15 @@ export interface MobileControlState {
   sticky_alt: boolean;
 }
 
+export interface Unattended {
+  enabled: boolean;
+  allow_control: boolean;
+  trusted: Record<string, string>;
+}
+
 export interface HostAuthState {
+  unattended: Unattended;
+  known_peers: Record<string, string>;
   one_time_password: string;
   one_time_password_enabled: boolean;
   has_permanent_password: boolean;
@@ -103,6 +111,8 @@ export interface HostAuthState {
 }
 
 export interface ClientSnapshot {
+  displays?: { id: number; x: number; y: number; width: number; height: number; primary: boolean; scale_factor: number }[];
+  audio_state?: "off" | "requested" | "live" | "failed";
   local_device_id: string;
   device_fingerprint: string;
   signal_url: string;

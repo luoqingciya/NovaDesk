@@ -1,9 +1,11 @@
 pub mod config;
+mod desktop;
 pub mod engine;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod hardware;
 pub mod host_runtime;
 mod stream;
+mod system_login;
 
 use crate::config::VideoQuality;
 use crate::engine::{AppState, ClientSnapshot};
@@ -55,6 +57,14 @@ fn remove_device(
 }
 
 #[tauri::command]
+async fn check_desktop(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<String, String> {
+    state.check_desktop(session_id).await
+}
+
+#[tauri::command]
 async fn start_call(
     state: State<'_, Arc<AppState>>,
     peer_id: String,
@@ -83,6 +93,24 @@ async fn reject_call(
     state.reject_call_async(session_id).await
 }
 
+#[cfg(desktop)]
+#[tauri::command]
+async fn share_action(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    action: engine::share::Action,
+    id: String,
+    text: Option<String>,
+) -> Result<engine::share::Status, String> {
+    state.share_action(session_id, action, id, text).await
+}
+
+#[cfg(not(desktop))]
+#[tauri::command]
+fn share_action() -> Result<(), String> {
+    Err("unsupported".into())
+}
+
 #[tauri::command]
 async fn revoke_control(state: State<'_, Arc<AppState>>) -> Result<ClientSnapshot, String> {
     state.revoke_control_async().await
@@ -106,6 +134,23 @@ fn reset_session(state: State<'_, Arc<AppState>>) -> Result<ClientSnapshot, Stri
 #[tauri::command]
 fn set_decoder_available(state: State<'_, Arc<AppState>>, available: bool) {
     state.set_decoder_available(available);
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn set_audio(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    enabled: bool,
+    channel: Channel<InvokeResponseBody>,
+) -> Result<(), String> {
+    state.set_audio(session_id, enabled, Some(channel))
+}
+
+#[cfg(not(desktop))]
+#[tauri::command]
+fn set_audio() -> Result<(), String> {
+    Err("unsupported".into())
 }
 
 #[tauri::command]
@@ -197,12 +242,14 @@ fn update_host_auth_config(
     require_password: bool,
     permanent_password: Option<String>,
     clear_permanent_password: bool,
+    unattended: Option<config::Unattended>,
 ) -> Result<ClientSnapshot, String> {
     state.update_host_auth_config_sync(
         one_time_password_enabled,
         require_password,
         permanent_password.as_deref(),
         clear_permanent_password,
+        unattended,
     )
 }
 
@@ -408,9 +455,52 @@ fn setup_system_tray(app: &tauri::App, initial_locale: &str) -> tauri::Result<()
     Ok(())
 }
 
+#[tauri::command]
+async fn system_login_status() -> Result<&'static str, String> {
+    tauri::async_runtime::spawn_blocking(system_login::status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn system_login_settings() -> Result<(), &'static str> {
+    system_login::settings()
+}
+
+#[tauri::command]
+fn connect_system_login(host: String, port: u16) -> Result<(), &'static str> {
+    system_login::connect(&host, port)
+}
+
+#[tauri::command]
+fn login_startup(app: AppHandle, enabled: Option<bool>) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        let manager = app.autolaunch();
+        if let Some(on) = enabled {
+            if on {
+                manager.enable()
+            } else {
+                manager.disable()
+            }
+            .map_err(|e| e.to_string())?;
+        }
+        manager.is_enabled().map_err(|e| e.to_string())
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, enabled);
+        Err("Desktop only".into())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_autostart::Builder::new().build());
+    builder
         .setup(|app| {
             let config_dir = app.path().app_config_dir().ok();
             let engine = Arc::new(AppState::new_with_path(config_dir));
@@ -432,6 +522,7 @@ pub fn run() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "remote-viewer" {
                     if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
+                        state.stop_listening();
                         let _ = state.release_all_inputs_sync();
                     }
                 } else if window.label() == "main" {
@@ -452,12 +543,15 @@ pub fn run() {
             reconnect_signal,
             save_device,
             remove_device,
+            check_desktop,
             start_call,
             accept_call,
             reject_call,
+            share_action,
             revoke_control,
             end_session,
             reset_session,
+            set_audio,
             attach_video_channel,
             set_decoder_available,
             send_remote_input,
@@ -468,6 +562,10 @@ pub fn run() {
             set_viewport_transform,
             trigger_app_background,
             trigger_app_resume,
+            system_login_status,
+            system_login_settings,
+            connect_system_login,
+            login_startup,
             set_close_to_tray,
             set_locale,
             refresh_one_time_password,

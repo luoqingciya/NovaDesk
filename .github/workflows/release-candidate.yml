@@ -58,6 +58,10 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: client/app/pnpm-lock.yaml
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Linux Tauri and RPM/DEB packaging deps
         run: |
@@ -75,6 +79,7 @@ jobs:
           VER_OVERRIDE="src-tauri/tauri.ver.tmp.conf.json"
           trap 'rm -f "${VER_OVERRIDE}"' EXIT
           node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({version: process.argv[2]}) + "\n")' "${VER_OVERRIDE}" "${CLEAN_VER}"
+          python3 ../../scripts/release/presence.py --tauri linux --config "${VER_OVERRIDE}"
           pnpm dlx @tauri-apps/cli@^2 build --bundles deb,rpm --config "${VER_OVERRIDE}"
       - name: Collect Linux artifacts
         run: |
@@ -108,6 +113,10 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: client/app/pnpm-lock.yaml
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
       - uses: dtolnay/rust-toolchain@stable
       - name: Build frontend and Windows installers
         shell: bash
@@ -125,6 +134,7 @@ jobs:
           trap 'rm -f "${VER_OVERRIDE}" "${MSI_OVERRIDE}"' EXIT
           node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({version: process.argv[2]}) + "\n")' "${VER_OVERRIDE}" "${CLEAN_VER}"
           MSI_MODE=$(node ../../scripts/release/msi_version.mjs src-tauri/tauri.conf.json "${MSI_OVERRIDE}" "${CLEAN_VER}" | tr -d '\r')
+          python ../../scripts/release/presence.py --tauri windows --config "${VER_OVERRIDE}" --msi "${MSI_OVERRIDE}"
           if [ "${MSI_MODE}" = "compatible" ]; then
             pnpm dlx @tauri-apps/cli@^2 build --bundles nsis,msi --config "${VER_OVERRIDE}"
           else

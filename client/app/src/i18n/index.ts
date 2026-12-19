@@ -271,6 +271,13 @@ export interface Messages {
   peerPasswordPlaceholder: string;
   peerPasswordHint: string;
   hostAuthHeading: string;
+  loginStartup: string;
+  unattended: string;
+  unattendedHelp: string;
+  autoControl: string;
+  trustedPeers: string;
+  trustedHelp: string;
+  trustDisabled: string;
   hostAuthDesc: string;
   enableOtpLabel: string;
   requirePwLabel: string;
@@ -517,6 +524,10 @@ const LOG_END_REASON_ZH: Record<string, string> = {
 
 const LOG_REJECT_REASON_ZH: Record<string, string> = {
   invalid_password: "访问密码错误",
+  desktop_unavailable: "对端桌面已锁定或会话不可用",
+  device_offline: "设备离线",
+  desktop_not_ready: "设备在线，桌面尚未就绪",
+  policy_changed: "对端安全策略已更改",
   password_required: "需要访问密码",
   too_many_password_attempts: "密码尝试次数过多",
   device_busy_or_controller_only: "对方正忙或仅支持控制端",
@@ -533,7 +544,20 @@ export function formatLogEntry(entry: string, locale: Locale): string {
     return entry;
   }
 
+  const trust = /^Trusted device (added|removed): (\d+)$/.exec(entry);
+  if (trust) return (trust[1] === "added" ? "已添加可信设备 " : "已移除可信设备 ") + trust[2];
+  const wait = /^Desktop wait (.+) -> (\w+)$/.exec(entry);
+  if (wait) {
+    const state = translateLogToken(wait[2], {
+      waiting: "等待系统登录", locked: "等待解锁", busy: "设备忙", ready: "桌面已就绪",
+      offline: "设备离线", manual: "需要手动连接", expired: "已过期", identity_changed: "设备身份已变化",
+    });
+    return `等待桌面（${wait[1]}）· ${state}`;
+  }
+
   switch (entry) {
+    case "Desktop unavailable, sharing stopped":
+      return "桌面不可用，已停止共享";
     case "Client initialized":
       return "客户端已初始化";
     case "Refreshed one-time access password":
@@ -635,6 +659,9 @@ export function formatLogEntry(entry: string, locale: Locale): string {
   }
   if ((m = entry.match(/^Auto-accepted (.+) via permanent password \(([^)]+)\)$/))) {
     return `已通过长期密码自动放行 ${m[1]}（${translateLogToken(m[2], LOG_SCOPE_ZH)}）`;
+  }
+  if ((m = entry.match(/^Auto-accepted (.+) via trusted device \(([^)]+)\)$/))) {
+    return `已通过信任设备验证自动放行 ${m[1]}（${translateLogToken(m[2], LOG_SCOPE_ZH)}）`;
   }
   if ((m = entry.match(/^Accepted (.+) \(([^)]+)\); negotiating transport\.\.\.$/))) {
     return `已同意 ${m[1]}（${translateLogToken(m[2], LOG_SCOPE_ZH)}），正在协商传输通道...`;
@@ -916,13 +943,20 @@ export const MESSAGES: Record<Locale, Messages> = {
     refreshOtpBtn: "刷新密码",
     permanentPwSetChip: "长期密码：已启用",
     permanentPwUnsetChip: "长期密码：未设置",
-    requirePwChip: "策略：仅密码直连",
+    requirePwChip: "策略：必须提供密码",
     allowPromptChip: "策略：允许弹窗授权",
     configureAuthBtn: "安全与密码设置",
     peerPasswordLabel: "访问密码（选填）",
     peerPasswordPlaceholder: "输入一次性或长期密码",
     peerPasswordHint: "若对端已开启密码验证，输入密码可通过端到端会话摘要直接鉴权连接。",
     hostAuthHeading: "访问密码与安全策略",
+    loginStartup: "登录系统后自动启动 NovaDesk",
+    unattended: "无人值守访问",
+    unattendedHelp: "密码验证通过或信任设备免密连接时自动接听。关闭后每次都需本机确认。",
+    autoControl: "允许无人值守远程控制（关闭时仅查看）",
+    trustedPeers: "信任设备免密访问",
+    trustedHelp: "仅勾选已核对身份的设备。成功连接后设备会出现在这里。取消勾选并保存即可撤销。",
+    trustDisabled: "已要求密码，信任设备也需输入密码。",
     hostAuthDesc: "一次性密码每次用后自动轮换；长期密码仅本地派生保存。",
     enableOtpLabel: "启用 6 位一次性密码",
     requirePwLabel: "仅允许密码连接",
@@ -933,6 +967,14 @@ export const MESSAGES: Record<Locale, Messages> = {
     clearPermanentPwBtn: "清除长期密码",
     rejectReasonText: (reason) => {
       switch (reason) {
+        case "desktop_unavailable":
+          return "对端桌面已锁定或会话不可用。解锁或切回原用户后，请重新连接。";
+        case "device_offline":
+          return "设备离线。";
+        case "desktop_not_ready":
+          return "设备在线，桌面尚未就绪。请登录系统并启动 NovaDesk 后重试。";
+        case "policy_changed":
+          return "对端安全策略已更改，请重新连接。";
         case "invalid_password":
           return "对端拒绝连接：访问密码错误。";
         case "password_required":
@@ -1197,6 +1239,13 @@ export const MESSAGES: Record<Locale, Messages> = {
     peerPasswordPlaceholder: "OTP or permanent password",
     peerPasswordHint: "Verified via a session-bound cryptographic proof; plaintext is never sent over signaling.",
     hostAuthHeading: "Access Passwords & Security Policy",
+    loginStartup: "Start NovaDesk at sign-in",
+    unattended: "Unattended access",
+    unattendedHelp: "Automatically accept valid passwords or trusted devices. When off, every call needs local approval.",
+    autoControl: "Allow unattended control (otherwise view only)",
+    trustedPeers: "Passwordless access for trusted devices",
+    trustedHelp: "Only select devices you verified. Devices appear after a successful connection. Uncheck and save to revoke.",
+    trustDisabled: "Password required even for trusted devices.",
     hostAuthDesc: "OTP rotates per use; permanent passwords store only a derived key.",
     enableOtpLabel: "Enable 6-character one-time password",
     requirePwLabel: "Require password for incoming connections (block promptless calls)",
@@ -1207,6 +1256,14 @@ export const MESSAGES: Record<Locale, Messages> = {
     clearPermanentPwBtn: "Clear Permanent Password",
     rejectReasonText: (reason) => {
       switch (reason) {
+        case "desktop_unavailable":
+          return "Remote desktop locked or unavailable. Unlock or return to the original session, then reconnect.";
+        case "device_offline":
+          return "Device offline.";
+        case "desktop_not_ready":
+          return "Device online. Sign in to the OS and start NovaDesk, then retry.";
+        case "policy_changed":
+          return "The host access policy changed. Please reconnect.";
         case "invalid_password":
           return "Rejected by peer: invalid access password.";
         case "password_required":

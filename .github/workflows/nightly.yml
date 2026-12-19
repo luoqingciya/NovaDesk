@@ -72,6 +72,7 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
+          cargo test -p novadesk-transport --test udp_stall -- --ignored
           NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -1d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)}}"
           TOOLCHAIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="${TOOLCHAIN}/aarch64-linux-android24-clang"
@@ -97,27 +98,4 @@ jobs:
           cd client
           cargo run --release -p novadesk-media --bin novadesk-media-bench
           cd ..
-          TMP_DIR="$(mktemp -d)"
-          trap 'kill "${SIGNAL_PID:-}" "${RELAY_PID:-}" >/dev/null 2>&1 || true; rm -rf "${TMP_DIR}"' EXIT
-          (
-            cd server
-            go build -o "${TMP_DIR}/signal" ./cmd/signal
-            go build -o "${TMP_DIR}/relay" ./cmd/relay
-          )
-          "${TMP_DIR}/signal" -gen-keys "${TMP_DIR}/keys"
-          NOVADESK_LISTEN_ADDR="127.0.0.1:18105" \
-          NOVADESK_PAIR_WAIT_TIMEOUT="10s" \
-          NOVADESK_VOUCHER_VERIFY_KEY_FILE="${TMP_DIR}/keys/voucher_verify.pub" \
-            "${TMP_DIR}/relay" >"${TMP_DIR}/relay.log" 2>&1 &
-          RELAY_PID=$!
-          NOVADESK_LISTEN_ADDR="127.0.0.1:18106" \
-          NOVADESK_LEASE_TTL="60s" \
-          NOVADESK_RELAY_PUBLIC_URL="ws://127.0.0.1:18105/ws/relay/v1" \
-          NOVADESK_VOUCHER_SIGNING_KEY_FILE="${TMP_DIR}/keys/voucher_signing.key" \
-            "${TMP_DIR}/signal" >"${TMP_DIR}/signal.log" 2>&1 &
-          SIGNAL_PID=$!
-          sleep 1
-          cd client
-          cargo run --release -p novadesk-transport --bin novadesk-relay-soak -- \
-            --signal-ws "ws://127.0.0.1:18106/ws/v1" \
-            --duration-secs "${SOAK_SECONDS}"
+          ./scripts/e2e/relay-soak.sh "${SOAK_SECONDS}"

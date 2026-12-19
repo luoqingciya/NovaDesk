@@ -35,7 +35,7 @@ def find_top_changelog_release(changelog_text: str) -> tuple[str, str]:
             if selected_heading is not None:
                 break
             heading = match.group(1).strip()
-            if heading.lower() == "unreleased":
+            if heading.lower() in {"unreleased", "未发布"}:
                 continue
             selected_heading = heading
             continue

@@ -1,4 +1,4 @@
-use novadesk_domain::DeviceId;
+use novadesk_domain::{DeviceId, SessionScope};
 use novadesk_transport::{DeviceKeypair, PeerIdentityStore};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,13 @@ impl VideoQuality {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unattended {
+    pub enabled: bool,
+    pub allow_control: bool,
+    pub trusted: std::collections::BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedConfig {
@@ -50,6 +57,7 @@ pub struct PersistedConfig {
     pub video_quality: VideoQuality,
     pub one_time_password_enabled: bool,
     pub permanent_password_key_hex: Option<String>,
+    pub unattended: Unattended,
     pub require_password: bool,
 }
 
@@ -68,6 +76,7 @@ impl Default for PersistedConfig {
             video_quality: VideoQuality::Balanced,
             one_time_password_enabled: cfg!(not(target_os = "android")),
             permanent_password_key_hex: None,
+            unattended: Unattended::default(),
             require_password: false,
         }
     }
@@ -192,6 +201,25 @@ impl PersistedConfig {
         self.recent_devices.truncate(32);
     }
 
+    pub fn trusted_caller(&self, id: &str, key: &[u8]) -> bool {
+        self.unattended.enabled
+            && !self.require_password
+            && key.len() == 32
+            && self.unattended.trusted.get(id).is_some_and(|pin| {
+                self.pinned_peers.get(id) == Some(pin) && *pin == encode_hex(key)
+            })
+    }
+
+    pub fn automatic_scope(&self, requested: SessionScope) -> Option<SessionScope> {
+        self.unattended
+            .enabled
+            .then_some(if self.unattended.allow_control {
+                requested
+            } else {
+                SessionScope::ViewOnly
+            })
+    }
+
     pub fn permanent_password_key(&self) -> Option<[u8; 32]> {
         let raw = self.permanent_password_key_hex.as_deref()?;
         decode_seed(raw)
@@ -260,6 +288,13 @@ fn decode_seed(raw: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_config_never_enables_automatic_access() {
+        let cfg: PersistedConfig = serde_json::from_str(r#"{"require_password":true}"#).unwrap();
+        assert!(cfg.require_password);
+        assert_eq!(cfg.unattended, Unattended::default());
+    }
 
     #[test]
     fn config_persists_device_id_keys_and_saved_devices() {

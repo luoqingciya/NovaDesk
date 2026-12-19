@@ -21,10 +21,14 @@ rand_core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tauri = { version = "2", features = [] }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["process"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 novadesk-host = { path = "../../crates/host" }
+tauri-plugin-autostart = "2"
+rfd = { version = "0.15.4", default-features = false, features = ["xdg-portal", "tokio"] }
+tempfile = "3"
+sha2 = { workspace = true }
 tauri = { version = "2", features = ["tray-icon"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -32,3 +36,8 @@ novadesk-platform-linux = { path = "../../crates/platform-linux" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 novadesk-platform-windows = { path = "../../crates/platform-windows" }
+cpal = "0.15.3"
+
+[dev-dependencies]
+futures-util = { workspace = true }
+tokio-tungstenite = { workspace = true }

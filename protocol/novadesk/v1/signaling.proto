@@ -142,6 +142,23 @@ message CandidateOffer {
   uint32 direct_timeout_ms = 4;
 }
 
+// A check refers to an ended call. The hub supplies the other party's
+// registered key on each hop. These messages never establish a session.
+message DesktopQuery {
+  string session_id = 1;
+  string probe_id = 2;
+  bytes peer_public_key = 3;
+  string caller_device_id = 4;
+}
+
+message DesktopReply {
+  string session_id = 1;
+  string probe_id = 2;
+  string state = 3;
+  bytes peer_public_key = 4;
+  string caller_device_id = 5;
+}
+
 message Envelope {
   uint32 protocol_version = 1;
   string message_id = 2;
@@ -162,5 +179,7 @@ message Envelope {
     RelayAuthRequest relay_auth_request = 21;
     RelayAuthResponse relay_auth_response = 22;
     CandidateOffer candidate_offer = 23;
+    DesktopQuery desktop_query = 24;
+    DesktopReply desktop_reply = 25;
   }
 }

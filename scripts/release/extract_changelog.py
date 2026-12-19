@@ -30,11 +30,11 @@ def extract_notes(changelog_text: str, version: str, commit_sha: str = "") -> st
     body = "\n".join(captured).strip()
     short_commit = commit_sha[:7] if commit_sha else ""
     header = (
-        f"NovaDesk {version} (commit `{short_commit}`)."
+        f"NovaDesk {version}（提交 `{short_commit}`）"
         if short_commit
-        else f"NovaDesk {version}."
+        else f"NovaDesk {version}"
     )
-    footer = "Verify downloads against `SHA256SUMS.txt` and `release-manifest.json`."
+    footer = "下载后，请对照 `release-manifest.json` 核对文件名和版本，并使用 `SHA256SUMS.txt` 校验文件完整性。"
 
     if body:
         return f"{header}\n\n{body}\n\n---\n{footer}\n"
