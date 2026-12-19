@@ -15,6 +15,9 @@ def impact(path):
         return ALL - {"docs", "package", "ui"}
     if path.startswith(("deploy/docker/", "server/Dockerfile")):
         return {"compose", "session"}
+    if path.startswith(("server/cmd/novadesk-service/", "client/packaging/service/",
+                        "scripts/release/presence.py", "scripts/release/build_presence.sh")):
+        return DESKTOP | {"package", "go", "session"}
     if path.startswith("server/"):
         return {"go", "contract", "compose", "session"}
     for platform in PLATFORMS:

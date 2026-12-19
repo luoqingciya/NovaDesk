@@ -1,3 +1,6 @@
+import { SessionAudio } from "./components/SessionAudio";
+import { SessionShare } from "./components/SessionShare";
+import { DesktopWait } from "./DesktopWait";
 import {
   ArrowRight, Check, Copy, Eye, EyeOff, History, Laptop, Monitor,
   MonitorSmartphone, MousePointer2, PanelLeftClose, PanelLeftOpen, RefreshCw, Settings, ShieldCheck,
@@ -10,6 +13,7 @@ import { createClientBridge, isValidDeviceId, type ClientBridge } from "./api/cl
 import { MobileDevices, phoneLabels } from "./components/MobileDevices";
 import { DeviceLibrary, formatGroupedDeviceId } from "./components/DeviceLibrary";
 import { useAppearance } from "./components/useAppearance";
+import { SystemLogin, SystemLoginSettings } from "./components/SystemLogin";
 import { IncomingCallModal } from "./components/IncomingCallModal";
 import { RemoteViewerWindow } from "./components/RemoteViewerWindow";
 import {
@@ -19,7 +23,7 @@ import {
   persistLocale,
   type Locale,
 } from "./i18n";
-import type { ClientSnapshot, SessionScope } from "./types/session";
+import type { ClientSnapshot, SessionScope, Unattended } from "./types/session";
 
 type WorkspaceTab = "assist" | "library" | "devices" | "session" | "settings" | "logs";
 type LogLevel = "error" | "warn" | "success" | "info";
@@ -100,6 +104,8 @@ export function App({
   const [showHostOtp, setShowHostOtp] = useState(false);
   const [copiedOtp, setCopiedOtp] = useState(false);
   const [copiedBundle, setCopiedBundle] = useState(false);
+  const [startup, setStartup] = useState<boolean | null>(null);
+  const [policyDraft, setPolicyDraft] = useState<Unattended | null>(null);
   const [otpEnabledDraft, setOtpEnabledDraft] = useState(true);
   const [requirePwDraft, setRequirePwDraft] = useState(false);
   const [permanentPwInput, setPermanentPwInput] = useState("");
@@ -205,6 +211,9 @@ export function App({
       .then((snap) => {
         if (mounted) {
           setSnapshot(snap);
+          if (snap.capabilities.can_host) {
+            void bridge.loginStartup().then(setStartup).catch((err) => setError(String(err)));
+          }
           setServerUrlInput(snap.signal_url);
           setLocalIdInput(snap.local_device_id);
           setOtpEnabledDraft(snap.host_auth.one_time_password_enabled);
@@ -221,6 +230,11 @@ export function App({
       .subscribe((snap) => {
         if (mounted) {
           setSnapshot(snap);
+          const active = snap.session;
+          if (active.kind === "active" && active.role === "controller" && active.granted_scope === "view_only") {
+            setLastOutbound(prev => prev?.sessionId === active.session_id && prev.scope === "control"
+              ? { ...prev, scope: "view_only" } : prev);
+          }
         }
       })
       .then((unsub) => {
@@ -365,16 +379,25 @@ export function App({
     );
   }
 
+  const needsDesktop = snapshot.last_reject_reason === "desktop_not_ready" || snapshot.last_reject_reason === "desktop_unavailable";
+  const canWait = needsDesktop || snapshot.last_reject_reason === "device_offline";
   const passwordRejected = snapshot.last_reject_reason === "invalid_password" ||
     snapshot.last_reject_reason === "password_required";
   const networkDirty = serverUrlInput !== snapshot.signal_url || localIdInput !== snapshot.local_device_id;
-  const securityDirty = otpEnabledDraft !== snapshot.host_auth.one_time_password_enabled ||
+  const policy = policyDraft ?? snapshot.host_auth.unattended;
+  const securityDirty = policyDraft !== null ||
+    otpEnabledDraft !== snapshot.host_auth.one_time_password_enabled ||
     requirePwDraft !== snapshot.host_auth.require_password || !!permanentPwInput;
   const logs = activeTab === "logs" ? snapshot.activity_log.map(entry => ({
     level: classifyLogEntry(entry), text: formatLogEntry(entry, locale),
   })).filter(item => (!issuesOnly || item.level === "warn" || item.level === "error") &&
     item.text.toLowerCase().includes(logQuery.trim().toLowerCase())) : [];
   const currentId = peerIdInput.replace(/\s/g, "");
+  const systemLogin = (id: string) => {
+    const peer = isValidDeviceId(id) && id !== snapshot.local_device_id ? id : "";
+    return <SystemLogin key={JSON.stringify([snapshot.signal_url, peer])} bridge={bridge} locale={locale}
+      peer={peer} server={snapshot.signal_url} fingerprint={snapshot.device_fingerprint} />;
+  };
   const changePeer = (id: string) => {
     if (id.replace(/\s/g, "") !== currentId) {
       setPeerPasswordInput("");
@@ -384,7 +407,7 @@ export function App({
     setPeerIdInput(id);
   };
 
-  const startOutboundCall = (id: string, scope: SessionScope) => {
+  const startOutboundCall = (id: string, scope: SessionScope, passwordless = false) => {
     const target = id.replace(/\s/g, "");
     if (!isIdle || !snapshot.online) return;
     if (!isValidDeviceId(target) || target === snapshot.local_device_id) {
@@ -395,7 +418,7 @@ export function App({
     setCalling(true);
     changePeer(target);
     void runAction(async () => {
-      const next = await bridge.startCall(target, scope, target === currentId ? peerPasswordInput : "");
+      const next = await bridge.startCall(target, scope, !passwordless && target === currentId ? peerPasswordInput : "");
       if (next.session.kind === "calling") {
         setLastOutbound({ sessionId: next.session.session_id, id: target, scope });
       }
@@ -425,10 +448,12 @@ export function App({
     saveSettings(async () => {
       const next = await bridge.updateHostAuthConfig({
         oneTimePasswordEnabled: otpEnabledDraft,
+        unattended: policy,
         requirePassword: requirePwDraft,
         permanentPassword: permanentPwInput,
         clearPermanentPassword: false,
       });
+      setPolicyDraft(null);
       setOtpEnabledDraft(next.host_auth.one_time_password_enabled);
       setRequirePwDraft(next.host_auth.require_password);
       setPermanentPwInput("");
@@ -722,6 +747,7 @@ export function App({
             <div>{t.keyFingerprint} <code>{snapshot.device_fingerprint}</code></div>
             <div>{t.controllerState(capabilities.can_control)}</div>
             <div>{t.hostState(capabilities.can_host)}</div>
+            {isDesktop && snapshot.host_auth.unattended.enabled && <div>{t.unattended} · {snapshot.host_auth.unattended.allow_control ? t.controlMode : t.viewOnlyThisDeviceBtn}</div>}
             {isDesktop && <div>{snapshot.host_auth.require_password ? t.requirePwChip : t.allowPromptChip}</div>}
           </details>
           <div className="uu-lang-switch" role="group" aria-label={t.langGroupAria}>
@@ -798,6 +824,9 @@ export function App({
             </div>
           )}
 
+          {isDesktop && session.kind === "active" && session.role === "host" &&
+            <SessionAudio key={session.session_id} host bridge={bridge} sid={session.session_id}
+              status={snapshot.audio_state} zh={locale === "zh-CN"} />}
           <div
             key={activeTab}
             className="uu-tab-panel"
@@ -977,6 +1006,7 @@ export function App({
                   </article>
                 </section>
                 )}
+                {isDesktop && systemLogin(currentId)}
                 {!isDesktop && session.kind === "calling" && (
                   <button className="primary" onClick={() => navigateTab("session")}>
                     {t.callingText(session.peer_id, session.requested_scope)}
@@ -1003,6 +1033,9 @@ export function App({
             {activeTab === "session" && (
               <section className="card" aria-labelledby="session-heading">
                 <h2 id="session-heading">{t.sessionHeading}</h2>
+                {isDesktop && session.kind === "active" && session.granted_scope === "control" && session.input_enabled && (
+                  <SessionShare key={session.session_id} sessionId={session.session_id} zh={locale === "zh-CN"} bridge={bridge} />
+                )}
                 {session.kind === "idle" && (
                   <div className="uu-stage">
                     <div className="uu-stage-canvas">
@@ -1114,13 +1147,20 @@ export function App({
                 {session.kind === "active" && session.role === "controller" && renderControllerCard()}
                 {session.kind === "ended" && (
                   <>
-                    {snapshot.last_reject_reason && (
+                    {snapshot.last_reject_reason && !(canWait && snapshot.online && !calling && lastOutbound?.sessionId === session.session_id) && (
                       <div className="error-banner" role="alert">
                         <span className="uu-banner-text">
                           {t.rejectReasonText(snapshot.last_reject_reason)}
                         </span>
                       </div>
                     )}
+                    {canWait && snapshot.online && !calling && lastOutbound?.sessionId === session.session_id && (
+                      <DesktopWait initial={t.rejectReasonText(snapshot.last_reject_reason ?? "")} key={session.session_id} sessionId={session.session_id} bridge={bridge}
+                        zh={locale === "zh-CN"} onReady={() => startOutboundCall(lastOutbound.id, lastOutbound.scope, true)} />
+                    )}
+                    {isDesktop && lastOutbound?.sessionId === session.session_id &&
+                      needsDesktop &&
+                      systemLogin(session.peer_id)}
                     <div className="uu-stage">
                       <div className="uu-stage-canvas">
                         {t.endedStageText(session.session_id, session.reason)}
@@ -1143,7 +1183,7 @@ export function App({
                             focusOnReturn.current = passwordRejected ? "peer-password-input" : "peer-id-input";
                             navigateTab(isDesktop ? "devices" : "assist");
                           }}>{passwordRejected ? t.editRetry : t.editConnection}</button>
-                          {!snapshot.last_reject_reason && (
+                          {(!snapshot.last_reject_reason || canWait) && (
                             <button disabled={!snapshot.online || !isIdle}
                               onClick={() => startOutboundCall(lastOutbound.id, lastOutbound.scope)}>{t.retry}</button>
                           )}
@@ -1227,6 +1267,16 @@ export function App({
                         </div>
                         {isDesktop && (
                           <>
+                            <label className="uu-setting-row">
+                              <span className="uu-setting-title">{t.loginStartup}</span>
+                              <input type="checkbox" className="uu-switch" checked={startup ?? false}
+                                disabled={saving || startup === null}
+                                onChange={(e) => {
+                                  setSaving(true);
+                                  void bridge.loginStartup(e.target.checked).then(setStartup)
+                                    .catch((err) => setError(String(err))).finally(() => setSaving(false));
+                                }} />
+                            </label>
                             <div className="uu-setting-row">
                               <div className="uu-setting-row-main">
                                 <span className="uu-setting-row-icon" aria-hidden="true">
@@ -1328,6 +1378,44 @@ export function App({
                         onSubmit={handleHostAuthSaveSubmit}
                       >
                         <div className="uu-setting-row">
+                          <div className="uu-setting-row-label">
+                            <label htmlFor="unattended" className="uu-setting-title">{t.unattended}</label>
+                            <span className="uu-device-sub">{t.unattendedHelp}</span>
+                          </div>
+                          <input id="unattended" type="checkbox" className="uu-switch" disabled={saving}
+                            checked={policy.enabled}
+                            onChange={(e) => setPolicyDraft({ ...policy, enabled: e.target.checked })} />
+                        </div>
+                        {policy.enabled && (
+                          <label className="uu-setting-row">
+                            <span className="uu-setting-title">{t.autoControl}</span>
+                            <input type="checkbox" className="uu-switch" disabled={saving}
+                              checked={policy.allow_control}
+                              onChange={(e) => setPolicyDraft({ ...policy, allow_control: e.target.checked })} />
+                          </label>
+                        )}
+                        {(policy.enabled || Object.keys(policy.trusted).length > 0) && (
+                          <div className="uu-setting-row">
+                            <div className="uu-setting-row-label">
+                              <strong className="uu-setting-title">{t.trustedPeers}</strong>
+                              <span className="uu-device-sub">{requirePwDraft ? t.trustDisabled : t.trustedHelp}</span>
+                              {Object.entries({ ...snapshot.host_auth.known_peers, ...policy.trusted }).map(([id, pin]) => (
+                                <label key={id} title={pin}>
+                                  <input type="checkbox" checked={policy.trusted[id] === pin}
+                                    disabled={saving || ((!policy.enabled || requirePwDraft) && !policy.trusted[id])}
+                                    onChange={(e) => {
+                                      const trusted = { ...policy.trusted };
+                                      if (e.target.checked) trusted[id] = pin;
+                                      else delete trusted[id];
+                                      setPolicyDraft({ ...policy, trusted });
+                                    }} />
+                                  {formatGroupedDeviceId(id)} · <code>{pin.slice(0, 16).toUpperCase().match(/.{4}/g)?.join("-")}</code>
+                                </label>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        <div className="uu-setting-row">
                           <div className="uu-setting-row-main">
                             <span className="uu-setting-row-icon" aria-hidden="true">
                               <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
@@ -1427,6 +1515,7 @@ export function App({
                                   <button type="button" disabled={saving} onClick={() => {
                                     setPermanentPwInput("");
                                     setShowPermanentPwInput(false);
+                                    setPolicyDraft(null);
                                     setOtpEnabledDraft(snapshot.host_auth.one_time_password_enabled);
                                     setRequirePwDraft(snapshot.host_auth.require_password);
                                   }}>{t.discard}</button>
@@ -1459,6 +1548,10 @@ export function App({
                         </div>
                       </form>
                     </section>
+                  )}
+
+                  {isDesktop && (settingsSubTab === "all" || settingsSubTab === "security") && (
+                    <SystemLoginSettings bridge={bridge} locale={locale} windows={capabilities.platform === "windows"} />
                   )}
 
                   {(settingsSubTab === "all" || settingsSubTab === "network") && (

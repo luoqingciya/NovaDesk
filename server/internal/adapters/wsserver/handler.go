@@ -26,8 +26,10 @@ const (
 )
 
 type clientConn struct {
-	ws      *websocket.Conn
-	writeMu sync.Mutex
+	desktop  desktopTicket
+	presence bool
+	ws       *websocket.Conn
+	writeMu  sync.Mutex
 }
 
 func (c *clientConn) sendEnvelope(env *protocolv1.Envelope) error {
@@ -54,8 +56,9 @@ type Hub struct {
 	msgSeq  atomic.Uint64
 	issuer  *voucherIssuer
 
-	mu    sync.RWMutex
-	conns map[string]*clientConn
+	leaseMu sync.Mutex // serialize lease changes with corresponding connection changes
+	mu      sync.RWMutex
+	conns   map[string]*clientConn
 
 	upgrader websocket.Upgrader
 }
@@ -84,6 +87,7 @@ func NewHub(svc *application.SignalService, version string, logger *slog.Logger)
 		logger:  logger,
 		conns:   make(map[string]*clientConn),
 		upgrader: websocket.Upgrader{
+			Subprotocols:    []string{protocol.PresenceProtocol},
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
 			CheckOrigin:     func(_ *http.Request) bool { return true },
@@ -130,7 +134,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws.SetReadLimit(maxMessageSize)
-	conn := &clientConn{ws: ws}
+	conn := &clientConn{ws: ws, presence: ws.Subprotocol() == protocol.PresenceProtocol}
 	h.handleConnection(r.Context(), conn)
 }
 
@@ -146,11 +150,14 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 		if deviceID == "" {
 			return
 		}
+		h.leaseMu.Lock()
 		removed := h.removeConnIfMatch(deviceID, conn)
 		if !removed {
+			h.leaseMu.Unlock()
 			return
 		}
 		ended, err := h.svc.Unregister(context.Background(), deviceID)
+		h.leaseMu.Unlock()
 		if err != nil {
 			h.logger.Warn("unregister on disconnect failed", "device_id", deviceID, "error", err)
 			return
@@ -190,6 +197,9 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 			continue
 		}
 
+		if conn.presence && env.GetHello() == nil && env.GetRegisterRequest() == nil && env.GetHeartbeatRequest() == nil {
+			return
+		}
 		switch p := env.Payload.(type) {
 		case *protocolv1.Envelope_Hello:
 			accepted := p.Hello.MinProtocolVersion <= protocol.ProtocolVersionV1 &&
@@ -212,6 +222,9 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 			}))
 
 		case *protocolv1.Envelope_RegisterRequest:
+			if deviceID != "" {
+				return
+			}
 			if !helloDone {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, "", "handshake_required", "send hello before register"))
 				continue
@@ -226,13 +239,30 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 				_ = conn.sendEnvelope(h.registerFail("invalid_capabilities"))
 				continue
 			}
-			lease, regErr := h.svc.RegisterWithProof(ctx, req.DeviceId, req.PublicKey, req.ProofSignature, req.Nonce, caps)
+			if proofErr := domain.VerifyRegisterProof(req.PublicKey, req.ProofSignature, req.DeviceId, req.Nonce); proofErr != nil {
+				_ = conn.sendEnvelope(h.registerFail(mapDomainErrorCode(proofErr)))
+				continue
+			}
+			h.leaseMu.Lock()
+			if conn.presence {
+				caps.CanControl = false
+				caps.CanHost = true
+				if existing, ok, err := h.svc.GetLease(ctx, req.DeviceId); err != nil || (ok && existing.IsActive(h.svc.Now())) {
+					h.leaseMu.Unlock()
+					_ = conn.sendEnvelope(h.registerFail("device_in_use"))
+					return
+				}
+			}
+			lease, regErr := h.svc.Register(ctx, req.DeviceId, req.PublicKey, caps)
+			if regErr == nil {
+				deviceID = lease.DeviceID
+				h.setConn(deviceID, conn)
+			}
+			h.leaseMu.Unlock()
 			if regErr != nil {
 				_ = conn.sendEnvelope(h.registerFail(mapDomainErrorCode(regErr)))
 				continue
 			}
-			deviceID = lease.DeviceID
-			h.setConn(deviceID, conn)
 			_ = conn.sendEnvelope(h.newEnvelope(&protocolv1.Envelope_RegisterResponse{
 				RegisterResponse: &protocolv1.RegisterResponse{
 					Accepted:        true,
@@ -249,7 +279,14 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, "", "duplicate_message", dupErr.Error()))
 				continue
 			}
-			if _, hbErr := h.svc.Heartbeat(ctx, deviceID); hbErr != nil {
+			h.leaseMu.Lock()
+			if h.connection(deviceID) != conn {
+				h.leaseMu.Unlock()
+				return
+			}
+			_, hbErr := h.svc.Heartbeat(ctx, deviceID)
+			h.leaseMu.Unlock()
+			if hbErr != nil {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, "", mapDomainErrorCode(hbErr), hbErr.Error()))
 				continue
 			}
@@ -260,6 +297,10 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 				},
 			}))
 
+		case *protocolv1.Envelope_DesktopQuery:
+			h.desktopQuery(ctx, conn, deviceID, p.DesktopQuery)
+		case *protocolv1.Envelope_DesktopReply:
+			h.desktopReply(ctx, conn, deviceID, p.DesktopReply)
 		case *protocolv1.Envelope_CallRequest:
 			if deviceID == "" {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.CallRequest.SessionId, "unauthorized", "device must register first"))
@@ -295,7 +336,23 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 			}
 			rec, callErr := h.svc.ForwardCall(ctx, call.SessionId, call.CallerDeviceId, call.CalleeDeviceId, scope, ttl)
 			if callErr != nil {
+				if errors.Is(callErr, domain.ErrDeviceOffline) {
+					conn.desktop.allow(call.SessionId, call.CalleeDeviceId)
+				}
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, call.SessionId, mapDomainErrorCode(callErr), callErr.Error()))
+				continue
+			}
+			// Never send access proofs or a relay grant to a presence-only agent.
+			target := h.connection(rec.CalleeID)
+			if target != nil && target.presence {
+				if _, err := h.svc.RespondCall(ctx, rec.SessionID, rec.CalleeID, domain.DecisionReject, domain.ScopeUnspecified); err != nil {
+					_ = conn.sendEnvelope(h.errorNotice(env.MessageId, rec.SessionID, mapDomainErrorCode(err), err.Error()))
+					continue
+				}
+				conn.desktop.allow(rec.SessionID, rec.CalleeID)
+				_ = conn.sendEnvelope(h.newEnvelope(&protocolv1.Envelope_CallResponse{
+					CallResponse: &protocolv1.CallResponse{SessionId: rec.SessionID, Decision: protocolv1.CallDecision_CALL_DECISION_REJECT, Reason: "desktop_not_ready"},
+				}))
 				continue
 			}
 			forwarded := h.newEnvelope(&protocolv1.Envelope_CallRequest{
@@ -309,7 +366,8 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 					AccessPasswordProof: append([]byte(nil), call.AccessPasswordProof...),
 				},
 			})
-			if !h.sendToDevice(rec.CalleeID, forwarded) {
+			if target == nil || target.sendEnvelope(forwarded) != nil {
+				conn.desktop.allow(rec.SessionID, rec.CalleeID)
 				_, _ = h.svc.EndSession(ctx, rec.SessionID, "")
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, rec.SessionID, "device_offline", "callee connection unavailable"))
 			}
@@ -333,6 +391,9 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 			if respErr != nil {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, resp.SessionId, mapDomainErrorCode(respErr), respErr.Error()))
 				continue
+			}
+			if decision == domain.DecisionReject && resp.Reason == "desktop_unavailable" {
+				h.allowDesktopWait(rec)
 			}
 			var calleePubKey []byte
 			if calleeLease, ok, leaseErr := h.svc.GetLease(ctx, rec.CalleeID); leaseErr == nil && ok {
@@ -369,6 +430,9 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 			if endErr != nil {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, end.SessionId, mapDomainErrorCode(endErr), endErr.Error()))
 				continue
+			}
+			if deviceID == rec.CalleeID && end.Detail == "desktop_unavailable" {
+				h.allowDesktopWait(rec)
 			}
 			peerID := rec.CallerID
 			if peerID == deviceID {
@@ -456,11 +520,15 @@ func (h *Hub) removeConnIfMatch(deviceID string, conn *clientConn) bool {
 	return false
 }
 
-func (h *Hub) sendToDevice(deviceID string, env *protocolv1.Envelope) bool {
+func (h *Hub) connection(deviceID string) *clientConn {
 	h.mu.RLock()
-	conn, ok := h.conns[deviceID]
-	h.mu.RUnlock()
-	if !ok {
+	defer h.mu.RUnlock()
+	return h.conns[deviceID]
+}
+
+func (h *Hub) sendToDevice(deviceID string, env *protocolv1.Envelope) bool {
+	conn := h.connection(deviceID)
+	if conn == nil {
 		return false
 	}
 	return conn.sendEnvelope(env) == nil
@@ -474,6 +542,10 @@ func (h *Hub) newEnvelope(payload isEnvelopePayload) *protocolv1.Envelope {
 		TimestampMs:     time.Now().UnixMilli(),
 	}
 	switch p := payload.(type) {
+	case *protocolv1.Envelope_DesktopQuery:
+		env.Payload = p
+	case *protocolv1.Envelope_DesktopReply:
+		env.Payload = p
 	case *protocolv1.Envelope_HelloAck:
 		env.Payload = p
 	case *protocolv1.Envelope_RegisterResponse:

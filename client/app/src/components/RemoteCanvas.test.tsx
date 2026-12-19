@@ -1,3 +1,4 @@
+import { displayRegion, sourceRect, type Geometry } from "./displayRegion";
 import { act, fireEvent, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { createTestBridge } from "../api/clientBridge";
@@ -8,13 +9,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function setup() {
+async function setup(region?: Geometry) {
   const h = createTestBridge(true);
   await h.bridge.startCall("918273645", "control", "");
   h.pushRemoteAccept("control");
   const decoded = vi.fn();
   const { getByLabelText } = render(
-    <RemoteCanvas bridge={h.bridge} inputEnabled scaleMode="fit" zoom={1} embedded
+    <RemoteCanvas region={region} bridge={h.bridge} inputEnabled scaleMode="fit" zoom={1} embedded
       waitingText="waiting" readOnlyHint="read only" controlHint="desktop"
       fullscreenBtnLabel="full" exitFullscreenBtnLabel="exit" onDecodedFrame={decoded} />
   );
@@ -51,4 +52,20 @@ it("decodes the latest frame immediately after a malformed frame", async () => {
   expect(decode.mock.calls[1][0].size).toBe(8);
   expect(decoded).toHaveBeenCalledTimes(1);
   expect(decoded.mock.calls[0][0].ptsMs).toBe(3);
+});
+
+it("crops a scaled desktop with negative origin and targets the same output", async () => {
+  const list = [
+    { id: 1, x: -1920, y: -120, width: 3840, height: 1200 },
+    { id: 2, x: -1920, y: -120, width: 1920, height: 1200 },
+    { id: 3, x: 0, y: 0, width: 1920, height: 1080 },
+  ];
+  const region = displayRegion(list, 3);
+  expect(sourceRect(1280, 400, region)).toEqual([640, 40, 640, 360]);
+  expect(sourceRect(1280, 400, displayRegion(list, 1))).toEqual([0, 0, 1280, 400]);
+  expect(displayRegion(list, 4)).toBeUndefined();
+  const { h, canvas } = await setup(region);
+  vi.stubGlobal("PointerEvent", MouseEvent);
+  fireEvent.pointerDown(canvas, { button: 0, clientX: 0, clientY: 0 });
+  expect(h.sentInputs[0]).toMatchObject({ kind: "pointer_move", monitor_id: 3 });
 });

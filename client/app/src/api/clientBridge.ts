@@ -14,12 +14,36 @@ import type {
 
 export interface HostAuthConfigOptions {
   oneTimePasswordEnabled: boolean;
+  unattended?: ClientSnapshot["host_auth"]["unattended"];
   requirePassword: boolean;
   permanentPassword?: string | null;
   clearPermanentPassword?: boolean;
 }
 
+export type LoginStatus = "running" | "disabled" | "temporary" | "stopped" | "unavailable";
+
+export type DesktopStatus = "offline" | "waiting" | "locked" | "busy" | "ready" | "manual" | "expired" | "identity_changed";
+
+export type ShareAction = "status" | "text" | "file" | "accept" | "cancel" | "save" | "dismiss" | "clear_history" | "clear_queue";
+export interface ShareStatus {
+  phase: "connecting" | "idle" | "offered" | "incoming" | "sending" | "receiving" | "received" | "sent" | "stopped" | "expired" | "saved" | "waiting_save" | "failed";
+  extended?: boolean;
+  queue?: string[];
+  history?: { name: string | null; size: number; result: ShareStatus["phase"]; outgoing: boolean; at: number }[];
+  id: string;
+  name: string | null;
+  size: number;
+  done: number;
+  text: string | null;
+}
+
 export interface ClientBridge {
+  shareAction(sessionId: string, action: ShareAction, id?: string, text?: string): Promise<ShareStatus>;
+  checkDesktop(sessionId: string): Promise<DesktopStatus>;
+  systemLoginStatus(): Promise<LoginStatus>;
+  systemLoginSettings(): Promise<void>;
+  connectSystemLogin(host: string, port: number): Promise<void>;
+  loginStartup(enabled?: boolean): Promise<boolean>;
   getSnapshot(): Promise<ClientSnapshot>;
   updateServerConfig(
     signalUrl: string,
@@ -44,6 +68,7 @@ export interface ClientBridge {
   endSession(reason?: EndReason): Promise<ClientSnapshot>;
   resetSession(): Promise<ClientSnapshot>;
   setDecoderAvailable?: (available: boolean) => Promise<void>;
+  setAudio(sessionId: string, enabled: boolean, onBlock?: (bytes: Uint8Array) => void): Promise<void>;
   attachVideoChannel(
     onFrame: (frame: VideoFrameMessage) => void,
   ): Promise<() => void>;
@@ -224,6 +249,8 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
     close_to_tray: initialCanHost,
     locale: "zh-CN",
     host_auth: {
+      unattended: { enabled: false, allow_control: false, trusted: {} },
+      known_peers: {},
       one_time_password: initialCanHost ? "A3K9M2" : "",
       one_time_password_enabled: initialCanHost,
       has_permanent_password: false,
@@ -231,6 +258,7 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
     },
     last_reject_reason: null,
   };
+  let startup = false;
   const listeners = new Set<(snapshot: ClientSnapshot) => void>();
   const videoListeners = new Set<(frame: VideoFrameMessage) => void>();
   const sentInputs: RemoteInputEvent[] = [];
@@ -254,6 +282,13 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
 
   const bridge: ClientBridge = {
     isNativeDesktopWindow: false,
+    async systemLoginStatus() { return "unavailable"; },
+    async systemLoginSettings() { throw new Error("unsupported"); },
+    async connectSystemLogin() { throw new Error("unsupported"); },
+    async loginStartup(enabled) {
+      startup = enabled ?? startup;
+      return startup;
+    },
     async getSnapshot() {
       return structuredClone(state);
     },
@@ -296,6 +331,8 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
       state[key] = state[key].filter((d) => d.id !== deviceId);
       return emit();
     },
+    async shareAction() { return { phase: "idle", id: "", name: null, size: 0, done: 0, text: null }; },
+    async checkDesktop() { return "waiting"; },
     async startCall(peerId, scope, accessPassword) {
       const trimmed = peerId.replace(/\s+/g, "");
       if (!isValidDeviceId(trimmed)) {
@@ -351,6 +388,8 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
         ? state.host_auth.one_time_password || "A3K9M2"
         : "";
       state.host_auth = {
+        ...state.host_auth,
+        unattended: options.unattended ?? state.host_auth.unattended,
         one_time_password: nextOtp,
         one_time_password_enabled: options.oneTimePasswordEnabled,
         has_permanent_password: nextHasPerm,
@@ -450,6 +489,7 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
       state.video_stats = { width: 0, height: 0, fps: 0 };
       return emit("Reset session to idle");
     },
+    async setAudio() {},
     async attachVideoChannel(onFrame) {
       videoListeners.add(onFrame);
       return () => {
@@ -643,7 +683,11 @@ export function createClientBridge(): ClientBridge {
   }
   return {
     isNativeDesktopWindow: true,
+    systemLoginStatus: () => invoke<LoginStatus>("system_login_status"),
+    systemLoginSettings: () => invoke<void>("system_login_settings"),
+    connectSystemLogin: (host, port) => invoke<void>("connect_system_login", { host, port }),
     setDecoderAvailable: available => invoke<void>("set_decoder_available", { available }),
+    loginStartup: (enabled) => invoke<boolean>("login_startup", { enabled: enabled ?? null }),
     getSnapshot: () => invoke<ClientSnapshot>("get_snapshot"),
     updateServerConfig: (signalUrl, localDeviceId) =>
       invoke<ClientSnapshot>("update_server_config", {
@@ -655,6 +699,9 @@ export function createClientBridge(): ClientBridge {
       invoke<ClientSnapshot>("save_device", { deviceId, alias }),
     removeDevice: (deviceId, recent = false) =>
       invoke<ClientSnapshot>("remove_device", { deviceId, recent }),
+    shareAction: (sessionId, action, id = "", text) =>
+      invoke<ShareStatus>("share_action", { sessionId, action, id, text: text ?? null }),
+    checkDesktop: sessionId => invoke<DesktopStatus>("check_desktop", { sessionId }),
     startCall: (peerId, scope, accessPassword) =>
       invoke<ClientSnapshot>("start_call", {
         peerId,
@@ -666,6 +713,7 @@ export function createClientBridge(): ClientBridge {
     updateHostAuthConfig: (options) =>
       invoke<ClientSnapshot>("update_host_auth_config", {
         oneTimePasswordEnabled: options.oneTimePasswordEnabled,
+        unattended: options.unattended ?? null,
         requirePassword: options.requirePassword,
         permanentPassword: options.permanentPassword?.trim() || null,
         clearPermanentPassword: Boolean(options.clearPermanentPassword),
@@ -678,6 +726,14 @@ export function createClientBridge(): ClientBridge {
     endSession: (reason = "user_ended") =>
       invoke<ClientSnapshot>("end_session", { reason }),
     resetSession: () => invoke<ClientSnapshot>("reset_session"),
+    async setAudio(sessionId, enabled, onBlock) {
+      const channel = new Channel<unknown>();
+      channel.onmessage = raw => {
+        const bytes = toContiguousBytes(raw);
+        if (bytes) onBlock?.(bytes);
+      };
+      await invoke<void>("set_audio", { sessionId, enabled, channel });
+    },
     async attachVideoChannel(onFrame) {
       const channel = new Channel<unknown>();
       let disposed = false;

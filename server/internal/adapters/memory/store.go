@@ -9,6 +9,7 @@ import (
 )
 
 const maxDedupEntriesPerDevice = 512
+const maxRecentEnded = 1024
 
 type dedupEntry struct {
 	id        string
@@ -16,19 +17,25 @@ type dedupEntry struct {
 }
 
 type Store struct {
-	mu       sync.RWMutex
-	leases   map[string]domain.DeviceLease
-	sessions map[string]domain.SessionRecord
-	vouchers map[string]domain.RelayVoucher
-	seenMsgs map[string][]dedupEntry
+	mu          sync.RWMutex
+	leases      map[string]domain.DeviceLease
+	sessions    map[string]domain.SessionRecord // pending and active only
+	recentEnded map[string]domain.SessionRecord
+	endedOrder  []string
+	nextEnded   int
+	retiredIDs  map[string]struct{}
+	vouchers    map[string]domain.RelayVoucher
+	seenMsgs    map[string][]dedupEntry
 }
 
 func NewStore() *Store {
 	return &Store{
-		leases:   make(map[string]domain.DeviceLease),
-		sessions: make(map[string]domain.SessionRecord),
-		vouchers: make(map[string]domain.RelayVoucher),
-		seenMsgs: make(map[string][]dedupEntry),
+		leases:      make(map[string]domain.DeviceLease),
+		sessions:    make(map[string]domain.SessionRecord),
+		recentEnded: make(map[string]domain.SessionRecord),
+		retiredIDs:  make(map[string]struct{}),
+		vouchers:    make(map[string]domain.RelayVoucher),
+		seenMsgs:    make(map[string][]dedupEntry),
 	}
 }
 
@@ -79,13 +86,39 @@ func (s *Store) CountActiveLeases(_ context.Context, now time.Time) (int, error)
 	return count, nil
 }
 
+// finishLocked removes terminal records from the live sweep immediately.
+// Keep recent details for late responses. Older IDs remain reserved for
+// the lifetime of this store, just as before compaction.
+func (s *Store) finishLocked(rec domain.SessionRecord) {
+	delete(s.sessions, rec.SessionID)
+	rec.Status = domain.StatusEnded
+	if len(s.endedOrder) < maxRecentEnded {
+		s.endedOrder = append(s.endedOrder, rec.SessionID)
+	} else {
+		oldest := s.endedOrder[s.nextEnded]
+		delete(s.recentEnded, oldest)
+		s.retiredIDs[oldest] = struct{}{}
+		s.endedOrder[s.nextEnded] = rec.SessionID
+		s.nextEnded = (s.nextEnded + 1) % maxRecentEnded
+	}
+	s.recentEnded[rec.SessionID] = rec
+}
+
 func (s *Store) CreateSession(_ context.Context, session domain.SessionRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.sessions[session.SessionID]; exists {
+	id := session.SessionID
+	_, live := s.sessions[id]
+	_, recent := s.recentEnded[id]
+	_, retired := s.retiredIDs[id]
+	if live || recent || retired {
 		return domain.ErrDuplicateSession
 	}
-	s.sessions[session.SessionID] = session
+	if session.Status == domain.StatusEnded {
+		s.finishLocked(session)
+	} else {
+		s.sessions[id] = session
+	}
 	return nil
 }
 
@@ -93,6 +126,9 @@ func (s *Store) GetSession(_ context.Context, sessionID string) (domain.SessionR
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rec, ok := s.sessions[sessionID]
+	if !ok {
+		rec, ok = s.recentEnded[sessionID]
+	}
 	return rec, ok, nil
 }
 
@@ -100,9 +136,19 @@ func (s *Store) UpdateSession(_ context.Context, session domain.SessionRecord) e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.sessions[session.SessionID]; !ok {
+		if _, ended := s.recentEnded[session.SessionID]; ended {
+			if session.Status == domain.StatusEnded {
+				return nil
+			}
+			return domain.ErrSessionExpired
+		}
 		return domain.ErrSessionNotFound
 	}
-	s.sessions[session.SessionID] = session
+	if session.Status == domain.StatusEnded {
+		s.finishLocked(session)
+	} else {
+		s.sessions[session.SessionID] = session
+	}
 	return nil
 }
 
@@ -110,13 +156,10 @@ func (s *Store) EndSessionsForDevice(_ context.Context, deviceID string) ([]doma
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var ended []domain.SessionRecord
-	for sid, rec := range s.sessions {
-		if rec.Status == domain.StatusEnded {
-			continue
-		}
+	for _, rec := range s.sessions {
 		if rec.CallerID == deviceID || rec.CalleeID == deviceID {
 			rec.Status = domain.StatusEnded
-			s.sessions[sid] = rec
+			s.finishLocked(rec)
 			ended = append(ended, rec)
 		}
 	}
@@ -127,10 +170,10 @@ func (s *Store) ExpirePendingSessions(_ context.Context, now time.Time) ([]domai
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var expired []domain.SessionRecord
-	for sid, rec := range s.sessions {
+	for _, rec := range s.sessions {
 		if rec.Status == domain.StatusPending && !now.Before(rec.ExpiresAt) {
 			rec.Status = domain.StatusEnded
-			s.sessions[sid] = rec
+			s.finishLocked(rec)
 			expired = append(expired, rec)
 		}
 	}

@@ -1301,6 +1301,152 @@ func (x *CandidateOffer) GetDirectTimeoutMs() uint32 {
 	return 0
 }
 
+// A check refers to an ended call. The hub supplies the other party's
+// registered key on each hop. These messages never establish a session.
+type DesktopQuery struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	SessionId      string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	ProbeId        string                 `protobuf:"bytes,2,opt,name=probe_id,json=probeId,proto3" json:"probe_id,omitempty"`
+	PeerPublicKey  []byte                 `protobuf:"bytes,3,opt,name=peer_public_key,json=peerPublicKey,proto3" json:"peer_public_key,omitempty"`
+	CallerDeviceId string                 `protobuf:"bytes,4,opt,name=caller_device_id,json=callerDeviceId,proto3" json:"caller_device_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *DesktopQuery) Reset() {
+	*x = DesktopQuery{}
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DesktopQuery) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DesktopQuery) ProtoMessage() {}
+
+func (x *DesktopQuery) ProtoReflect() protoreflect.Message {
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DesktopQuery.ProtoReflect.Descriptor instead.
+func (*DesktopQuery) Descriptor() ([]byte, []int) {
+	return file_novadesk_v1_signaling_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *DesktopQuery) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *DesktopQuery) GetProbeId() string {
+	if x != nil {
+		return x.ProbeId
+	}
+	return ""
+}
+
+func (x *DesktopQuery) GetPeerPublicKey() []byte {
+	if x != nil {
+		return x.PeerPublicKey
+	}
+	return nil
+}
+
+func (x *DesktopQuery) GetCallerDeviceId() string {
+	if x != nil {
+		return x.CallerDeviceId
+	}
+	return ""
+}
+
+type DesktopReply struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	SessionId      string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	ProbeId        string                 `protobuf:"bytes,2,opt,name=probe_id,json=probeId,proto3" json:"probe_id,omitempty"`
+	State          string                 `protobuf:"bytes,3,opt,name=state,proto3" json:"state,omitempty"`
+	PeerPublicKey  []byte                 `protobuf:"bytes,4,opt,name=peer_public_key,json=peerPublicKey,proto3" json:"peer_public_key,omitempty"`
+	CallerDeviceId string                 `protobuf:"bytes,5,opt,name=caller_device_id,json=callerDeviceId,proto3" json:"caller_device_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *DesktopReply) Reset() {
+	*x = DesktopReply{}
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DesktopReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DesktopReply) ProtoMessage() {}
+
+func (x *DesktopReply) ProtoReflect() protoreflect.Message {
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DesktopReply.ProtoReflect.Descriptor instead.
+func (*DesktopReply) Descriptor() ([]byte, []int) {
+	return file_novadesk_v1_signaling_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *DesktopReply) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *DesktopReply) GetProbeId() string {
+	if x != nil {
+		return x.ProbeId
+	}
+	return ""
+}
+
+func (x *DesktopReply) GetState() string {
+	if x != nil {
+		return x.State
+	}
+	return ""
+}
+
+func (x *DesktopReply) GetPeerPublicKey() []byte {
+	if x != nil {
+		return x.PeerPublicKey
+	}
+	return nil
+}
+
+func (x *DesktopReply) GetCallerDeviceId() string {
+	if x != nil {
+		return x.CallerDeviceId
+	}
+	return ""
+}
+
 type Envelope struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	ProtocolVersion uint32                 `protobuf:"varint,1,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
@@ -1322,6 +1468,8 @@ type Envelope struct {
 	//	*Envelope_RelayAuthRequest
 	//	*Envelope_RelayAuthResponse
 	//	*Envelope_CandidateOffer
+	//	*Envelope_DesktopQuery
+	//	*Envelope_DesktopReply
 	Payload       isEnvelope_Payload `protobuf_oneof:"payload"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1329,7 +1477,7 @@ type Envelope struct {
 
 func (x *Envelope) Reset() {
 	*x = Envelope{}
-	mi := &file_novadesk_v1_signaling_proto_msgTypes[16]
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1341,7 +1489,7 @@ func (x *Envelope) String() string {
 func (*Envelope) ProtoMessage() {}
 
 func (x *Envelope) ProtoReflect() protoreflect.Message {
-	mi := &file_novadesk_v1_signaling_proto_msgTypes[16]
+	mi := &file_novadesk_v1_signaling_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1354,7 +1502,7 @@ func (x *Envelope) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Envelope.ProtoReflect.Descriptor instead.
 func (*Envelope) Descriptor() ([]byte, []int) {
-	return file_novadesk_v1_signaling_proto_rawDescGZIP(), []int{16}
+	return file_novadesk_v1_signaling_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *Envelope) GetProtocolVersion() uint32 {
@@ -1511,6 +1659,24 @@ func (x *Envelope) GetCandidateOffer() *CandidateOffer {
 	return nil
 }
 
+func (x *Envelope) GetDesktopQuery() *DesktopQuery {
+	if x != nil {
+		if x, ok := x.Payload.(*Envelope_DesktopQuery); ok {
+			return x.DesktopQuery
+		}
+	}
+	return nil
+}
+
+func (x *Envelope) GetDesktopReply() *DesktopReply {
+	if x != nil {
+		if x, ok := x.Payload.(*Envelope_DesktopReply); ok {
+			return x.DesktopReply
+		}
+	}
+	return nil
+}
+
 type isEnvelope_Payload interface {
 	isEnvelope_Payload()
 }
@@ -1571,6 +1737,14 @@ type Envelope_CandidateOffer struct {
 	CandidateOffer *CandidateOffer `protobuf:"bytes,23,opt,name=candidate_offer,json=candidateOffer,proto3,oneof"`
 }
 
+type Envelope_DesktopQuery struct {
+	DesktopQuery *DesktopQuery `protobuf:"bytes,24,opt,name=desktop_query,json=desktopQuery,proto3,oneof"`
+}
+
+type Envelope_DesktopReply struct {
+	DesktopReply *DesktopReply `protobuf:"bytes,25,opt,name=desktop_reply,json=desktopReply,proto3,oneof"`
+}
+
 func (*Envelope_Hello) isEnvelope_Payload() {}
 
 func (*Envelope_HelloAck) isEnvelope_Payload() {}
@@ -1598,6 +1772,10 @@ func (*Envelope_RelayAuthRequest) isEnvelope_Payload() {}
 func (*Envelope_RelayAuthResponse) isEnvelope_Payload() {}
 
 func (*Envelope_CandidateOffer) isEnvelope_Payload() {}
+
+func (*Envelope_DesktopQuery) isEnvelope_Payload() {}
+
+func (*Envelope_DesktopReply) isEnvelope_Payload() {}
 
 var File_novadesk_v1_signaling_proto protoreflect.FileDescriptor
 
@@ -1696,7 +1874,20 @@ const file_novadesk_v1_signaling_proto_rawDesc = "" +
 	"\n" +
 	"candidates\x18\x03 \x03(\v2\x1c.novadesk.v1.DirectCandidateR\n" +
 	"candidates\x12*\n" +
-	"\x11direct_timeout_ms\x18\x04 \x01(\rR\x0fdirectTimeoutMs\"\xbd\b\n" +
+	"\x11direct_timeout_ms\x18\x04 \x01(\rR\x0fdirectTimeoutMs\"\x9a\x01\n" +
+	"\fDesktopQuery\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x19\n" +
+	"\bprobe_id\x18\x02 \x01(\tR\aprobeId\x12&\n" +
+	"\x0fpeer_public_key\x18\x03 \x01(\fR\rpeerPublicKey\x12(\n" +
+	"\x10caller_device_id\x18\x04 \x01(\tR\x0ecallerDeviceId\"\xb0\x01\n" +
+	"\fDesktopReply\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x19\n" +
+	"\bprobe_id\x18\x02 \x01(\tR\aprobeId\x12\x14\n" +
+	"\x05state\x18\x03 \x01(\tR\x05state\x12&\n" +
+	"\x0fpeer_public_key\x18\x04 \x01(\fR\rpeerPublicKey\x12(\n" +
+	"\x10caller_device_id\x18\x05 \x01(\tR\x0ecallerDeviceId\"\xc1\t\n" +
 	"\bEnvelope\x12)\n" +
 	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x12\x1d\n" +
 	"\n" +
@@ -1718,7 +1909,9 @@ const file_novadesk_v1_signaling_proto_rawDesc = "" +
 	"relayGrant\x12M\n" +
 	"\x12relay_auth_request\x18\x15 \x01(\v2\x1d.novadesk.v1.RelayAuthRequestH\x00R\x10relayAuthRequest\x12P\n" +
 	"\x13relay_auth_response\x18\x16 \x01(\v2\x1e.novadesk.v1.RelayAuthResponseH\x00R\x11relayAuthResponse\x12F\n" +
-	"\x0fcandidate_offer\x18\x17 \x01(\v2\x1b.novadesk.v1.CandidateOfferH\x00R\x0ecandidateOfferB\t\n" +
+	"\x0fcandidate_offer\x18\x17 \x01(\v2\x1b.novadesk.v1.CandidateOfferH\x00R\x0ecandidateOffer\x12@\n" +
+	"\rdesktop_query\x18\x18 \x01(\v2\x19.novadesk.v1.DesktopQueryH\x00R\fdesktopQuery\x12@\n" +
+	"\rdesktop_reply\x18\x19 \x01(\v2\x19.novadesk.v1.DesktopReplyH\x00R\fdesktopReplyB\t\n" +
 	"\apayload*e\n" +
 	"\fSessionScope\x12\x1d\n" +
 	"\x19SESSION_SCOPE_UNSPECIFIED\x10\x00\x12\x1b\n" +
@@ -1754,7 +1947,7 @@ func file_novadesk_v1_signaling_proto_rawDescGZIP() []byte {
 }
 
 var file_novadesk_v1_signaling_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_novadesk_v1_signaling_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
+var file_novadesk_v1_signaling_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
 var file_novadesk_v1_signaling_proto_goTypes = []any{
 	(SessionScope)(0),          // 0: novadesk.v1.SessionScope
 	(CallDecision)(0),          // 1: novadesk.v1.CallDecision
@@ -1776,7 +1969,9 @@ var file_novadesk_v1_signaling_proto_goTypes = []any{
 	(*RelayAuthResponse)(nil),  // 17: novadesk.v1.RelayAuthResponse
 	(*DirectCandidate)(nil),    // 18: novadesk.v1.DirectCandidate
 	(*CandidateOffer)(nil),     // 19: novadesk.v1.CandidateOffer
-	(*Envelope)(nil),           // 20: novadesk.v1.Envelope
+	(*DesktopQuery)(nil),       // 20: novadesk.v1.DesktopQuery
+	(*DesktopReply)(nil),       // 21: novadesk.v1.DesktopReply
+	(*Envelope)(nil),           // 22: novadesk.v1.Envelope
 }
 var file_novadesk_v1_signaling_proto_depIdxs = []int32{
 	4,  // 0: novadesk.v1.RegisterRequest.capabilities:type_name -> novadesk.v1.DeviceCapabilities
@@ -1800,11 +1995,13 @@ var file_novadesk_v1_signaling_proto_depIdxs = []int32{
 	16, // 18: novadesk.v1.Envelope.relay_auth_request:type_name -> novadesk.v1.RelayAuthRequest
 	17, // 19: novadesk.v1.Envelope.relay_auth_response:type_name -> novadesk.v1.RelayAuthResponse
 	19, // 20: novadesk.v1.Envelope.candidate_offer:type_name -> novadesk.v1.CandidateOffer
-	21, // [21:21] is the sub-list for method output_type
-	21, // [21:21] is the sub-list for method input_type
-	21, // [21:21] is the sub-list for extension type_name
-	21, // [21:21] is the sub-list for extension extendee
-	0,  // [0:21] is the sub-list for field type_name
+	20, // 21: novadesk.v1.Envelope.desktop_query:type_name -> novadesk.v1.DesktopQuery
+	21, // 22: novadesk.v1.Envelope.desktop_reply:type_name -> novadesk.v1.DesktopReply
+	23, // [23:23] is the sub-list for method output_type
+	23, // [23:23] is the sub-list for method input_type
+	23, // [23:23] is the sub-list for extension type_name
+	23, // [23:23] is the sub-list for extension extendee
+	0,  // [0:23] is the sub-list for field type_name
 }
 
 func init() { file_novadesk_v1_signaling_proto_init() }
@@ -1812,7 +2009,7 @@ func file_novadesk_v1_signaling_proto_init() {
 	if File_novadesk_v1_signaling_proto != nil {
 		return
 	}
-	file_novadesk_v1_signaling_proto_msgTypes[16].OneofWrappers = []any{
+	file_novadesk_v1_signaling_proto_msgTypes[18].OneofWrappers = []any{
 		(*Envelope_Hello)(nil),
 		(*Envelope_HelloAck)(nil),
 		(*Envelope_RegisterRequest)(nil),
@@ -1827,6 +2024,8 @@ func file_novadesk_v1_signaling_proto_init() {
 		(*Envelope_RelayAuthRequest)(nil),
 		(*Envelope_RelayAuthResponse)(nil),
 		(*Envelope_CandidateOffer)(nil),
+		(*Envelope_DesktopQuery)(nil),
+		(*Envelope_DesktopReply)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -1834,7 +2033,7 @@ func file_novadesk_v1_signaling_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_novadesk_v1_signaling_proto_rawDesc), len(file_novadesk_v1_signaling_proto_rawDesc)),
 			NumEnums:      4,
-			NumMessages:   17,
+			NumMessages:   19,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

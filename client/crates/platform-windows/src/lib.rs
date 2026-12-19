@@ -1,3 +1,5 @@
+#[cfg(windows)]
+pub mod session;
 use novadesk_domain::{
     map_normalized_to_virtual_desktop, DisplayTopology, MonitorGeometry, PointerButton,
     RemoteInputEvent,
@@ -82,17 +84,36 @@ pub fn enumerate_topology() -> DisplayTopology {
                 GetSystemMetrics(SM_CYSCREEN)
             };
             if w > 0 && h > 0 {
-                return DisplayTopology {
-                    monitors: vec![MonitorGeometry {
-                        id: 1,
-                        x,
-                        y,
-                        width: w as u32,
-                        height: h as u32,
-                        scale_factor: 1.0,
-                        primary: true,
-                    }],
-                };
+                use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::EnumDisplayMonitors};
+                type Outputs = Vec<(i32, i32, u32, u32)>;
+                unsafe extern "system" fn collect(
+                    _: isize,
+                    _: isize,
+                    rect: *mut RECT,
+                    context: isize,
+                ) -> i32 {
+                    // EnumDisplayMonitors invokes the callback synchronously.
+                    let r = unsafe { &*rect };
+                    let outputs = unsafe { &mut *(context as *mut Outputs) };
+                    outputs.push((
+                        r.left,
+                        r.top,
+                        (r.right - r.left) as u32,
+                        (r.bottom - r.top) as u32,
+                    ));
+                    1
+                }
+                let mut outputs = Outputs::new();
+                if EnumDisplayMonitors(
+                    0,
+                    std::ptr::null(),
+                    Some(collect),
+                    &mut outputs as *mut Outputs as isize,
+                ) == 0
+                {
+                    outputs.clear();
+                }
+                return DisplayTopology::desktop(x, y, w as u32, h as u32, outputs);
             }
         }
     }

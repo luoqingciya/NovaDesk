@@ -6,6 +6,7 @@ use novadesk_protocol::{
     decode_and_validate_envelope, encode_envelope, pb, to_pb_capabilities, to_pb_decision,
     to_pb_end_reason, to_pb_scope, PROTOCOL_VERSION_V1,
 };
+use rand_core::{OsRng, RngCore};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
@@ -19,20 +20,24 @@ pub struct SignalingClient {
     keypair: DeviceKeypair,
     lease_ttl_seconds: u32,
     msg_seq: AtomicU64,
+    heartbeat_deadline: Option<tokio::time::Instant>,
 }
 
 impl SignalingClient {
     pub async fn connect_raw(url: &str, keypair: DeviceKeypair) -> Result<Self, TransportError> {
         crate::ensure_tls_provider();
-        let (ws, _) = connect_async(url)
+        let (ws, _) = tokio::time::timeout(Duration::from_secs(10), connect_async(url))
             .await
+            .map_err(|_| TransportError::Timeout)?
             .map_err(|e| TransportError::WebSocket(e.to_string()))?;
         Ok(Self {
             ws,
             device_id: None,
             keypair,
             lease_ttl_seconds: 0,
-            msg_seq: AtomicU64::new(1),
+            heartbeat_deadline: None,
+            // Deduplication is keyed by device and survives desktop restarts.
+            msg_seq: AtomicU64::new(OsRng.next_u64()),
         })
     }
 
@@ -79,7 +84,9 @@ impl SignalingClient {
 
         let reg_env = client.recv_envelope(Duration::from_secs(5)).await?;
         match reg_env.payload {
-            Some(pb::envelope::Payload::RegisterResponse(resp)) if resp.accepted => {
+            Some(pb::envelope::Payload::RegisterResponse(resp))
+                if resp.accepted && resp.lease_ttl_seconds > 0 =>
+            {
                 client.device_id = Some(device_id);
                 client.lease_ttl_seconds = resp.lease_ttl_seconds;
                 Ok(client)
@@ -137,10 +144,13 @@ impl SignalingClient {
 
     pub async fn send_raw_envelope(&mut self, env: &pb::Envelope) -> Result<(), TransportError> {
         let bytes = encode_envelope(env);
-        self.ws
-            .send(Message::Binary(bytes.into()))
-            .await
-            .map_err(|e| TransportError::WebSocket(e.to_string()))
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            self.ws.send(Message::Binary(bytes.into())),
+        )
+        .await
+        .map_err(|_| TransportError::Timeout)?
+        .map_err(|e| TransportError::WebSocket(e.to_string()))
     }
 
     pub async fn heartbeat(&mut self) -> Result<pb::HeartbeatResponse, TransportError> {
@@ -180,7 +190,16 @@ impl SignalingClient {
         let env = self.build_envelope(pb::envelope::Payload::HeartbeatRequest(
             pb::HeartbeatRequest { device_id: dev },
         ));
-        self.send_raw_envelope(&env).await
+        self.send_raw_envelope(&env).await?;
+        // A second send must never extend an unanswered heartbeat's deadline.
+        let grace = self.heartbeat_interval() * 2;
+        self.heartbeat_deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + grace);
+        Ok(())
+    }
+
+    pub fn heartbeat_interval(&self) -> Duration {
+        Duration::from_secs(u64::from(self.lease_ttl_seconds.clamp(1, 30))) / 3
     }
 
     pub async fn send_call(
@@ -321,6 +340,29 @@ impl SignalingClient {
     }
 
     pub async fn next_envelope(&mut self) -> Result<pb::Envelope, TransportError> {
+        // Keep the deadline across cancelled reads in the actor's select loop.
+        let env = if let Some(deadline) = self.heartbeat_deadline {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(TransportError::Timeout);
+            }
+            tokio::time::timeout_at(deadline, self.read_frame())
+                .await
+                .map_err(|_| TransportError::Timeout)??
+        } else {
+            self.read_frame().await?
+        };
+        if let Some(pb::envelope::Payload::HeartbeatResponse(hb)) = &env.payload {
+            if hb.lease_ttl_seconds == 0 {
+                return Err(TransportError::UnexpectedResponse(
+                    "empty heartbeat lease".into(),
+                ));
+            }
+            self.heartbeat_deadline = None;
+        }
+        Ok(env)
+    }
+
+    async fn read_frame(&mut self) -> Result<pb::Envelope, TransportError> {
         while let Some(item) = self.ws.next().await {
             let msg = item.map_err(|e| TransportError::WebSocket(e.to_string()))?;
             match msg {
@@ -356,4 +398,72 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+
+    async fn pair() -> (SignalingClient, WebSocketStream<TcpStream>) {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", socket.local_addr().unwrap());
+        let (client, server) = tokio::join!(
+            SignalingClient::connect_raw(&url, DeviceKeypair::generate()),
+            async {
+                accept_async(socket.accept().await.unwrap().0)
+                    .await
+                    .unwrap()
+            }
+        );
+        let mut client = client.unwrap();
+        client.device_id = Some(DeviceId::new("123456789").unwrap());
+        client.lease_ttl_seconds = 1;
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn silent_server_times_out_despite_repeated_sends_and_cancelled_reads() {
+        let (mut client, mut server) = pair().await;
+        client.send_heartbeat().await.unwrap();
+        let first = client.heartbeat_deadline.unwrap();
+        assert!(matches!(
+            client.recv_envelope(Duration::from_millis(10)).await,
+            Err(TransportError::Timeout)
+        ));
+        client.send_heartbeat().await.unwrap();
+        assert_eq!(client.heartbeat_deadline, Some(first));
+        server.send(Message::Ping(vec![1].into())).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), client.next_envelope())
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(TransportError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn only_a_lease_acknowledgement_clears_the_timeout() {
+        let (mut client, mut server) = pair().await;
+        client.lease_ttl_seconds = 60;
+        assert_eq!(client.heartbeat_interval(), Duration::from_secs(10));
+        client.send_heartbeat().await.unwrap();
+        for ttl in [1, 0] {
+            let env = client.build_envelope(pb::envelope::Payload::HeartbeatResponse(
+                pb::HeartbeatResponse {
+                    lease_ttl_seconds: ttl,
+                    server_time_ms: 1,
+                },
+            ));
+            server
+                .send(Message::Binary(encode_envelope(&env).into()))
+                .await
+                .unwrap();
+            assert_eq!(client.next_envelope().await.is_ok(), ttl > 0);
+            if ttl > 0 {
+                assert!(client.heartbeat_deadline.is_none());
+                client.send_heartbeat().await.unwrap();
+            }
+        }
+        assert!(client.heartbeat_deadline.is_some());
+    }
 }

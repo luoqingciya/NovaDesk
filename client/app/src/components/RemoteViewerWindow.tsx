@@ -1,3 +1,6 @@
+import { SessionAudio } from "./SessionAudio";
+import { displayRegion } from "./displayRegion";
+import { SessionShare } from "./SessionShare";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   PanelsTopLeft, ChevronDown, ZoomIn, ZoomOut, Activity, Copy, Gauge, Keyboard, Maximize, Minimize, Minus, Monitor,
@@ -67,6 +70,12 @@ function ConnectedViewer({
   const [confirmEnd, setConfirmEnd] = useState(false);
   const composing = useRef(false);
   const [typing, setTyping] = useState(phone && initialTool === "keyboard" && session.input_enabled);
+  const [displayId, setDisplayId] = useState(1);
+  const displays = snapshot.displays ?? [];
+  const region = displayRegion(displays, displayId);
+  const zh = locale === "zh-CN";
+  const screenName = (id: number) => id === 1 ? (zh ? "全部屏幕" : "All screens")
+    : (zh ? "屏幕 " : "Screen ") + (id - 1);
   const [reset, setReset] = useState(0);
   const [softKeyText, setSoftKeyText] = useState("");
   const [maximized, setMaximized] = useState(false);
@@ -271,8 +280,9 @@ function ConnectedViewer({
             <img src={appIcon} alt="" draggable={false} /><span>{peer}</span>
           </div>
           <div className="viewer-display" title={resolution || t.primaryDisplay}>
-            <Monitor size={16} /><span>{t.primaryDisplay}</span>
+            <Monitor size={16} /><span>{displays.length > 1 ? screenName(region?.id ?? 1) : t.primaryDisplay}</span>
           </div>
+          {!phone && <SessionAudio bridge={bridge} sid={session.session_id} status={snapshot.audio_state} zh={zh} />}
           <button className="viewer-signal" title={rtt === null ? path : t.metricRtt(rtt)}
             aria-label={t.performance} aria-pressed={stats} onClick={() => setStats(v => !v)}>
             <Signal size={17} className={quality} />
@@ -303,7 +313,7 @@ function ConnectedViewer({
         <div className="viewer-screen" inert={phone && panel}>
           {phone && focusMode && <button className="restore-tools" aria-label={t.exitFocus}
             onClick={() => setFocusMode(false)}><SlidersHorizontal size={20} /></button>}
-          <RemoteCanvas embedded onTouchZoom={phone ? changeZoom : undefined} resetView={reset} bridge={bridge} inputEnabled={session.input_enabled}
+          <RemoteCanvas region={region} embedded onTouchZoom={phone ? changeZoom : undefined} resetView={reset} bridge={bridge} inputEnabled={session.input_enabled}
             scaleMode={snapshot.scale_mode} zoom={mobile.zoom} onDecodedFrame={recordFrame}
             waitingText={t.canvasWaitingFrame} readOnlyHint={t.canvasReadOnlyHint}
             controlHint={t.canvasControlHint} fullscreenBtnLabel={t.fullscreenBtn}
@@ -395,6 +405,18 @@ function ConnectedViewer({
                   <Activity size={16} />{t.performance}
                 </button>
               </div>
+              {displays.length > 1 && <>
+                <h3><Monitor size={16} />{zh ? "显示器" : "Displays"}</h3>
+                <div className="center-row" style={{ flexWrap: "wrap" }}>
+                  {displays.map(m => <button key={m.id} aria-pressed={m.id === (region?.id ?? 1)}
+                    disabled={m.id !== 1 && !displayRegion(displays, m.id)}
+                    onClick={() => {
+                      void bridge.releaseAllInputs().catch(() => setWindowError(true));
+                      setDisplayId(m.id);
+                      setReset(r => r + 1);
+                    }}>{screenName(m.id)} · {m.width}×{m.height}</button>)}
+                </div>
+              </>}
               <h3><Gauge size={16} />{t.qualityGroupAria}</h3>
               <div className="center-row" role="group" aria-label={t.qualityGroupAria}>
                 {(["smooth", "balanced", "sharp", "low_latency"] as const).map((value, i) => (
@@ -431,6 +453,8 @@ function ConnectedViewer({
                 ))}
               </div>
               {!phone && keyboardForm}
+              {!phone && session.input_enabled && session.granted_scope === "control" &&
+                <SessionShare bridge={bridge} sessionId={session.session_id} zh={locale === "zh-CN"} />}
               <div className="center-row">
                 <button onClick={() => void bridge.releaseAllInputs().catch(() => setWindowError(true))}>{t.backgroundBtn}</button>
                 {session.granted_scope === "control" && (

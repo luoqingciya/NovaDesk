@@ -1,6 +1,11 @@
+#[cfg(desktop)]
+mod audio;
+#[cfg(desktop)]
+pub(crate) mod share;
 use crate::config::{
-    encode_hex, normalize_device_id_input, PersistedConfig, SavedDevice, VideoQuality,
+    encode_hex, normalize_device_id_input, PersistedConfig, SavedDevice, Unattended, VideoQuality,
 };
+use crate::desktop::{checked_status, Desktop, PendingCheck};
 use crate::host_runtime::{CaptureStopHandle, LiveHostInjector, LiveHostRuntime};
 use crate::stream;
 use novadesk_domain::{
@@ -72,6 +77,8 @@ pub struct HostAuthState {
     pub one_time_password: String,
     pub one_time_password_enabled: bool,
     pub has_permanent_password: bool,
+    pub unattended: Unattended,
+    pub known_peers: std::collections::BTreeMap<String, String>,
     pub require_password: bool,
 }
 
@@ -85,6 +92,9 @@ pub struct ClientSnapshot {
     pub scale_mode: ScaleMode,
     pub video_quality: VideoQuality,
     pub video_stats: VideoStats,
+    pub displays: Vec<novadesk_domain::MonitorGeometry>,
+    #[cfg(desktop)]
+    pub audio_state: &'static str,
     pub controller_elapsed_ms: u64,
     pub connection: ConnectionStatus,
     pub mobile: MobileControlState,
@@ -120,7 +130,14 @@ impl LogSink {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    Prompt,
+    Automatic(SessionScope, &'static str),
+}
+
 struct MutableState {
+    auth_revision: u64,
     config: PersistedConfig,
     config_path: Option<PathBuf>,
     restore_store_path: Option<PathBuf>,
@@ -128,6 +145,9 @@ struct MutableState {
     signal_state: SignalConnectionState,
     scale_mode: ScaleMode,
     video_stats: VideoStats,
+    displays: Vec<novadesk_domain::MonitorGeometry>,
+    #[cfg(desktop)]
+    audio: audio::Audio,
     controller_since: Option<Instant>,
     connection: ConnectionStatus,
     mobile: MobileControlState,
@@ -138,6 +158,93 @@ struct MutableState {
 }
 
 impl MutableState {
+    fn note_remote_lock(&mut self, sid: &str) -> bool {
+        match &self.session {
+            SessionState::Calling { session_id, .. }
+            | SessionState::Active {
+                session_id,
+                role: SessionRole::Controller,
+                ..
+            }
+            | SessionState::Ended { session_id, .. }
+                if session_id == sid =>
+            {
+                self.last_reject_reason = Some("desktop_unavailable".into());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn admit_on_desktop(
+        &mut self,
+        desktop: Desktop,
+        req: &pb::CallRequest,
+        scope: SessionScope,
+        failures: &mut Vec<Instant>,
+    ) -> Result<Admission, &'static str> {
+        if desktop == Desktop::Unavailable {
+            return Err("desktop_unavailable");
+        }
+        let admission = self.admit(req, scope, failures)?;
+        Ok(if desktop == Desktop::Ready {
+            admission
+        } else {
+            Admission::Prompt
+        })
+    }
+
+    fn admit(
+        &mut self,
+        req: &pb::CallRequest,
+        scope: SessionScope,
+        failures: &mut Vec<Instant>,
+    ) -> Result<Admission, &'static str> {
+        let cfg = &self.config;
+        let method = if req.access_password_proof.is_empty() {
+            if cfg.require_password {
+                return Err("password_required");
+            }
+            if !cfg.trusted_caller(&req.caller_device_id, &req.caller_public_key) {
+                return Ok(Admission::Prompt);
+            }
+            "trusted device"
+        } else {
+            failures.retain(|t| t.elapsed() < Duration::from_secs(60));
+            if failures.len() >= 5 {
+                return Err("too_many_password_attempts");
+            }
+            let verify = |key: [u8; 32]| {
+                verify_session_password_proof(
+                    &req.access_password_proof,
+                    &key,
+                    &req.session_id,
+                    &cfg.device_id,
+                )
+            };
+            let otp = &self.one_time_password;
+            let method = if cfg.one_time_password_enabled
+                && !otp.is_empty()
+                && (verify(derive_password_key(otp))
+                    || verify(derive_password_key(&otp.to_ascii_lowercase())))
+            {
+                self.one_time_password = generate_one_time_password();
+                "one-time password (OTP rotated)"
+            } else if cfg.permanent_password_key().is_some_and(verify) {
+                "permanent password"
+            } else {
+                failures.push(Instant::now());
+                return Err("invalid_password");
+            };
+            failures.clear();
+            method
+        };
+        Ok(match cfg.automatic_scope(scope) {
+            Some(granted) => Admission::Automatic(granted, method),
+            None => Admission::Prompt,
+        })
+    }
+
     fn snapshot(&self, logs: &LogSink) -> ClientSnapshot {
         let keypair = self.config.keypair();
         let online = matches!(self.signal_state, SignalConnectionState::Connected);
@@ -151,6 +258,9 @@ impl MutableState {
             scale_mode: self.scale_mode,
             video_quality: self.config.video_quality,
             video_stats: self.video_stats.clone(),
+            displays: self.displays.clone(),
+            #[cfg(desktop)]
+            audio_state: self.audio.state(),
             controller_elapsed_ms: self
                 .controller_since
                 .map_or(0, |start| start.elapsed().as_millis() as u64),
@@ -172,6 +282,8 @@ impl MutableState {
                 one_time_password_enabled: self.capabilities.can_host
                     && self.config.one_time_password_enabled,
                 has_permanent_password: self.config.permanent_password_key().is_some(),
+                unattended: self.config.unattended.clone(),
+                known_peers: self.config.pinned_peers.clone().into_iter().collect(),
                 require_password: self.config.require_password,
             },
             last_reject_reason: self.last_reject_reason.clone(),
@@ -180,6 +292,10 @@ impl MutableState {
 }
 
 enum EngineCommand {
+    CheckDesktop {
+        session_id: String,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
     Reconnect,
     StartCall {
         peer_id: String,
@@ -259,6 +375,10 @@ impl TrackerHandle {
 
 enum OutgoingControl {
     Packet(E2EPacket),
+    #[cfg(desktop)]
+    FileChunk(E2EPacket, tokio::sync::OwnedSemaphorePermit),
+    #[cfg(desktop)]
+    Audio(audio::Block),
     Close,
 }
 
@@ -300,6 +420,12 @@ pub struct AppState {
     cmd_tx: Mutex<Option<mpsc::UnboundedSender<EngineCommand>>>,
     video_channel: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
     last_video_payload: Arc<Mutex<Option<Vec<u8>>>>,
+    #[cfg(desktop)]
+    share: Mutex<Option<share::Link>>,
+    #[cfg(desktop)]
+    resume_file: share::Cache,
+    #[cfg(desktop)]
+    share_dialog: AsyncMutex<()>,
     active_ctrl_tx: Mutex<Option<mpsc::UnboundedSender<OutgoingControl>>>,
     ctrl_input_seq: AtomicU64,
     quality_atomic: Arc<AtomicU8>,
@@ -331,6 +457,7 @@ impl AppState {
 
         Self {
             inner: Mutex::new(MutableState {
+                auth_revision: 0,
                 config,
                 config_path,
                 restore_store_path,
@@ -338,6 +465,9 @@ impl AppState {
                 signal_state: SignalConnectionState::Disconnected,
                 scale_mode: ScaleMode::Fit,
                 video_stats: VideoStats::default(),
+                displays: Vec::new(),
+                #[cfg(desktop)]
+                audio: audio::Audio::default(),
                 controller_since: None,
                 connection: ConnectionStatus::disconnected(),
                 mobile: MobileControlState::default(),
@@ -353,6 +483,12 @@ impl AppState {
             cmd_tx: Mutex::new(None),
             video_channel: Arc::new(Mutex::new(None)),
             last_video_payload: Arc::new(Mutex::new(None)),
+            #[cfg(desktop)]
+            share: Mutex::new(None),
+            #[cfg(desktop)]
+            resume_file: Default::default(),
+            #[cfg(desktop)]
+            share_dialog: AsyncMutex::new(()),
             active_ctrl_tx: Mutex::new(None),
             ctrl_input_seq: AtomicU64::new(1),
             quality_atomic: Arc::new(AtomicU8::new(quality_u8)),
@@ -626,6 +762,7 @@ impl AppState {
             if !guard.capabilities.can_host {
                 return Err("One-time password is only available on host platforms".to_string());
             }
+            guard.auth_revision += 1;
             guard.config.one_time_password_enabled = true;
             guard.one_time_password = generate_one_time_password();
             guard.config.save_to(guard.config_path.as_deref())?;
@@ -643,6 +780,7 @@ impl AppState {
         require_password: bool,
         permanent_password: Option<&str>,
         clear_permanent_password: bool,
+        unattended: Option<Unattended>,
     ) -> Result<ClientSnapshot, String> {
         let trimmed_pw = permanent_password.map(str::trim).filter(|s| !s.is_empty());
         if let Some(pw) = trimmed_pw {
@@ -658,19 +796,49 @@ impl AppState {
             if !guard.capabilities.can_host {
                 return Err("Host access passwords are only supported on desktop hosts".to_string());
             }
-            guard.config.one_time_password_enabled = one_time_password_enabled;
-            guard.config.require_password = require_password;
-            if let Some(hex) = derived_hex {
-                guard.config.permanent_password_key_hex = Some(hex);
-            } else if clear_permanent_password {
-                guard.config.permanent_password_key_hex = None;
+            let mut config = guard.config.clone();
+            if let Some(policy) = unattended {
+                for (id, pin) in &policy.trusted {
+                    if config.pinned_peers.get(id) != Some(pin) || pin.len() != 64 {
+                        return Err("Unknown device or changed public key".into());
+                    }
+                }
+                config.unattended = policy;
             }
+            config.one_time_password_enabled = one_time_password_enabled;
+            config.require_password = require_password;
+            if let Some(hex) = derived_hex {
+                config.permanent_password_key_hex = Some(hex);
+            } else if clear_permanent_password {
+                config.permanent_password_key_hex = None;
+            }
+            config.save_to(guard.config_path.as_deref())?;
+            let trust_changes: Vec<_> = config
+                .unattended
+                .trusted
+                .keys()
+                .filter(|id| !guard.config.unattended.trusted.contains_key(*id))
+                .map(|id| format!("Trusted device added: {id}"))
+                .chain(
+                    guard
+                        .config
+                        .unattended
+                        .trusted
+                        .keys()
+                        .filter(|id| !config.unattended.trusted.contains_key(*id))
+                        .map(|id| format!("Trusted device removed: {id}")),
+                )
+                .collect();
+            for entry in trust_changes {
+                self.logs.push(entry);
+            }
+            guard.config = config;
+            guard.auth_revision += 1;
             if one_time_password_enabled && guard.one_time_password.is_empty() {
                 guard.one_time_password = generate_one_time_password();
             } else if !one_time_password_enabled {
                 guard.one_time_password.clear();
             }
-            guard.config.save_to(guard.config_path.as_deref())?;
             guard.snapshot(&self.logs)
         };
         self.logs
@@ -851,6 +1019,47 @@ impl AppState {
             .map_err(|_| "signaling engine channel closed".to_string())
     }
 
+    pub async fn check_desktop(&self, session_id: String) -> Result<String, String> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor_cmd(EngineCommand::CheckDesktop { session_id, reply })?;
+        tokio::time::timeout(Duration::from_secs(6), rx)
+            .await
+            .map_err(|_| "probe_timeout".to_string())?
+            .map_err(|_| "disconnected".to_string())?
+    }
+
+    async fn answer_desktop_query(&self, sig: &mut SignalingClient, query: pb::DesktopQuery) {
+        let state = {
+            let Ok(g) = self.inner.lock() else { return };
+            if !g
+                .config
+                .trusted_caller(&query.caller_device_id, &query.peer_public_key)
+            {
+                Some("manual")
+            } else if !matches!(g.session, SessionState::Idle | SessionState::Ended { .. }) {
+                Some("busy")
+            } else {
+                None
+            }
+        };
+        let status = match state {
+            Some(value) => value,
+            None => match Desktop::probe().await {
+                Desktop::Ready => "ready",
+                Desktop::Unavailable => "locked",
+                Desktop::Unknown => "manual",
+            },
+        };
+        let env = sig.build_envelope(pb::envelope::Payload::DesktopReply(pb::DesktopReply {
+            session_id: query.session_id,
+            probe_id: query.probe_id,
+            caller_device_id: query.caller_device_id,
+            state: status.into(),
+            peer_public_key: Vec::new(),
+        }));
+        let _ = sig.send_raw_envelope(&env).await;
+    }
+
     pub async fn start_call_async(
         &self,
         peer_id: String,
@@ -933,7 +1142,6 @@ impl AppState {
             {
                 Ok(mut sig) => {
                     backoff_secs = 2;
-                    let lease_ttl = u64::from(sig.lease_ttl_seconds()).max(15);
                     {
                         if let Ok(mut guard) = self.inner.lock() {
                             guard.signal_state = SignalConnectionState::Connected;
@@ -943,11 +1151,12 @@ impl AppState {
                         .push(format!("Connected & registered at {signal_url}"));
                     self.emit_snapshot();
 
-                    self.run_connected_loop(&mut sig, lease_ttl, &signal_url, &mut cmd_rx)
+                    self.run_connected_loop(&mut sig, &signal_url, &mut cmd_rx)
                         .await;
 
-                    // Cleanup any leftover session on disconnect
+                    // Stop reporting online during the reconnect backoff, even when idle.
                     if let Ok(mut guard) = self.inner.lock() {
+                        guard.signal_state = SignalConnectionState::Disconnected;
                         if !matches!(
                             guard.session,
                             SessionState::Idle | SessionState::Ended { .. }
@@ -1018,6 +1227,9 @@ impl AppState {
 
     fn fail_offline_command(&self, cmd: EngineCommand) {
         match cmd {
+            EngineCommand::CheckDesktop { reply, .. } => {
+                let _ = reply.send(Err("disconnected".into()));
+            }
             EngineCommand::StartCall { reply, .. } => {
                 let _ = reply.send(Err("Not connected to signaling server".to_string()));
             }
@@ -1042,12 +1254,10 @@ impl AppState {
     async fn run_connected_loop(
         self: &Arc<Self>,
         sig: &mut SignalingClient,
-        lease_ttl_secs: u64,
         signal_url: &str,
         cmd_rx: &mut mpsc::UnboundedReceiver<EngineCommand>,
     ) {
-        let hb_secs = (lease_ttl_secs / 3).max(5);
-        let mut hb_interval = tokio::time::interval(Duration::from_secs(hb_secs));
+        let mut hb_interval = tokio::time::interval(sig.heartbeat_interval());
         hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         hb_interval.tick().await; // consume immediate first tick
 
@@ -1056,9 +1266,45 @@ impl AppState {
         let mut pending_ctrl: Option<PendingControllerGrant> = None;
         let mut active: Option<ActiveSessionHandles> = None;
         let mut password_failures: Vec<Instant> = Vec::new();
+        let mut check: Option<PendingCheck> = None;
+        let mut previous_status: Option<(String, String)> = None;
+        let mut desktop = Desktop::Unknown;
+        let mut monitor = tokio::time::interval(Duration::from_millis(750));
+        monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
+                _ = monitor.tick(), if pending_incoming.is_some() || pending_host.is_some() ||
+                    active.is_some() => {
+                    #[cfg(desktop)]
+                    if let Ok(mut slot) = self.share.lock() {
+                        if let Some(link) = slot.as_mut() { link.expire(); }
+                    }
+                    if active.as_ref().is_some_and(|a| a.host_ctrl.is_none()) {continue;}
+                    let next = Desktop::probe().await;
+                    if desktop.can_continue(next) {
+                        desktop = next;
+                        continue;
+                    }
+                    let (sid, incoming) = if let Some(call) = pending_incoming.take() {
+                        (call.session_id, true)
+                    } else if let Some(mut host) = pending_host.take() {
+                        host.runtime.stop();
+                        (host.session_id, false)
+                    } else if let Some(handles) = active.take() {
+                        let sid = handles.session_id.clone();
+                        #[cfg(desktop)]
+                        self.clear_share();
+                        self.teardown_active(handles).await;
+                        (sid, false)
+                    } else { continue };
+                    self.mark_desktop_unavailable(&sid);
+                    if incoming {
+                        let _ = sig.send_call_response(&sid, CallDecision::Reject, None, "desktop_unavailable").await;
+                    } else {
+                        let _ = sig.send_session_end(&sid, EndReason::Revoked, "desktop_unavailable").await;
+                    }
+                }
                 _ = hb_interval.tick() => {
                     if let Err(err) = sig.send_heartbeat().await {
                         self.logs.push(format!("Heartbeat failed: {err}"));
@@ -1076,44 +1322,21 @@ impl AppState {
                     if let Some(payload) = env.payload {
                         match payload {
                             pb::envelope::Payload::HeartbeatResponse(_) => {}
-                            pb::envelope::Payload::CallRequest(req) => {
-                                let (can_accept, local_id, otp_code, otp_enabled, perm_key, require_pw, quality_val, restore_path) = {
-                                    let guard = self.inner.lock().ok();
-                                    let can = guard.as_ref().is_some_and(|g| {
-                                        g.capabilities.can_host && matches!(g.session, SessionState::Idle | SessionState::Ended { .. })
-                                    });
-                                    let local_id = guard
-                                        .as_ref()
-                                        .map(|g| g.config.device_id.clone())
-                                        .unwrap_or_default();
-                                    let otp_code = guard
-                                        .as_ref()
-                                        .map(|g| g.one_time_password.clone())
-                                        .unwrap_or_default();
-                                    let otp_enabled = guard
-                                        .as_ref()
-                                        .is_some_and(|g| g.config.one_time_password_enabled);
-                                    let perm_key = guard
-                                        .as_ref()
-                                        .and_then(|g| g.config.permanent_password_key());
-                                    let require_pw = guard
-                                        .as_ref()
-                                        .is_some_and(|g| g.config.require_password);
-                                    let restore_path = guard
-                                        .as_ref()
-                                        .and_then(|g| g.restore_store_path.clone());
-                                    let quality_val = decode_quality(self.quality_atomic.load(Ordering::Relaxed));
-                                    (can, local_id, otp_code, otp_enabled, perm_key, require_pw, quality_val, restore_path)
-                                };
-                                if !can_accept {
-                                    let _ = sig.send_call_response(
-                                        &req.session_id,
-                                        CallDecision::Reject,
-                                        None,
-                                        "device_busy_or_controller_only",
-                                    ).await;
-                                    continue;
+                            pb::envelope::Payload::DesktopQuery(q) => self.answer_desktop_query(sig, q).await,
+                            pb::envelope::Payload::DesktopReply(msg) => {
+                                if !check.as_ref().is_some_and(|pending| pending.matches(&msg)) {continue}
+                                let Some(pending) = check.take() else {continue};
+                                if pending.reply.is_closed() {continue}
+                                let status=self.inner.lock().map(|g| checked_status(&g.config,&g.session,&msg)).unwrap_or_else(|_| "expired".into());
+                                let entry=(msg.session_id,status.clone());
+                                if previous_status.as_ref()!=Some(&entry) {
+                                    self.logs.push(format!("Desktop wait {} -> {}",entry.0,status));
+                                    previous_status=Some(entry);
+                                    self.emit_snapshot();
                                 }
+                                let _=pending.reply.send(Ok(status));
+                            }
+                            pb::envelope::Payload::CallRequest(req) => {
                                 let scope = novadesk_protocol::from_pb_scope(req.requested_scope)
                                     .unwrap_or(SessionScope::ViewOnly);
                                 let caller_id = match DeviceId::new(&req.caller_device_id) {
@@ -1121,68 +1344,35 @@ impl AppState {
                                     Err(_) => continue,
                                 };
 
-                                if !req.access_password_proof.is_empty() {
-                                    password_failures.retain(|t| t.elapsed() < Duration::from_secs(60));
-                                    if password_failures.len() >= 5 {
-                                        let _ = sig.send_call_response(
-                                            &req.session_id,
-                                            CallDecision::Reject,
-                                            None,
-                                            "too_many_password_attempts",
-                                        ).await;
-                                        self.logs.push(format!(
-                                            "Rejected {}: too many failed password attempts",
-                                            req.caller_device_id
-                                        ));
+                                let available = self.inner.lock().is_ok_and(|guard| guard.capabilities.can_host &&
+                                    matches!(guard.session, SessionState::Idle | SessionState::Ended { .. }));
+                                if !available {
+                                    let _ = sig.send_call_response(&req.session_id, CallDecision::Reject, None, "device_busy_or_controller_only").await;
+                                    continue;
+                                }
+                                desktop = Desktop::probe().await;
+                                let (admission, revision, restore_path) = {
+                                    let Ok(mut guard) = self.inner.lock() else { continue };
+                                    let result = guard.admit_on_desktop(desktop, &req, scope, &mut password_failures);
+                                    (result, guard.auth_revision, guard.restore_store_path.clone())
+                                };
+                                let admission = match admission {
+                                    Ok(value) => value,
+                                    Err(reason) => {
+                                        let _ = sig.send_call_response(&req.session_id, CallDecision::Reject, None, reason).await;
+                                        let message = match reason {
+                                            "password_required" => "access password required",
+                                            "invalid_password" => "invalid access password",
+                                            "too_many_password_attempts" => "too many failed password attempts",
+                                            other => other,
+                                        };
+                                        self.logs.push(format!("Rejected {}: {message}", req.caller_device_id));
                                         self.emit_snapshot();
                                         continue;
                                     }
-
-                                    let matched_otp = otp_enabled && !otp_code.is_empty() && (
-                                        verify_session_password_proof(
-                                            &req.access_password_proof,
-                                            &derive_password_key(&otp_code),
-                                            &req.session_id,
-                                            &local_id,
-                                        ) || verify_session_password_proof(
-                                            &req.access_password_proof,
-                                            &derive_password_key(&otp_code.to_ascii_lowercase()),
-                                            &req.session_id,
-                                            &local_id,
-                                        )
-                                    );
-                                    let matched_perm = !matched_otp && perm_key.is_some_and(|pk| {
-                                        verify_session_password_proof(
-                                            &req.access_password_proof,
-                                            &pk,
-                                            &req.session_id,
-                                            &local_id,
-                                        )
-                                    });
-
-                                    if !matched_otp && !matched_perm {
-                                        password_failures.push(Instant::now());
-                                        let _ = sig.send_call_response(
-                                            &req.session_id,
-                                            CallDecision::Reject,
-                                            None,
-                                            "invalid_password",
-                                        ).await;
-                                        self.logs.push(format!(
-                                            "Rejected {}: invalid access password",
-                                            req.caller_device_id
-                                        ));
-                                        self.emit_snapshot();
-                                        continue;
-                                    }
-
-                                    password_failures.clear();
-                                    if matched_otp {
-                                        if let Ok(mut guard) = self.inner.lock() {
-                                            guard.one_time_password = generate_one_time_password();
-                                        }
-                                    }
-
+                                };
+                                if let Admission::Automatic(scope, kind_label) = admission {
+                                    let quality_val = decode_quality(self.quality_atomic.load(Ordering::Relaxed));
                                     let (max_w, jpeg_q, _) = quality_val.params();
                                     let runtime = match LiveHostRuntime::start(scope, max_w, jpeg_q, restore_path).await {
                                         Ok(rt) => rt,
@@ -1206,6 +1396,19 @@ impl AppState {
                                         }
                                     };
 
+                                    if !desktop.can_continue(Desktop::probe().await) {
+                                        let mut runtime = runtime;
+                                        runtime.stop();
+                                        let _ = sig.send_call_response(&req.session_id, CallDecision::Reject, None, "desktop_unavailable").await;
+                                        continue;
+                                    }
+                                    // The system capture picker may have been open during a policy change.
+                                    if !self.inner.lock().is_ok_and(|g| g.auth_revision == revision) {
+                                        let mut runtime = runtime;
+                                        runtime.stop();
+                                        let _ = sig.send_call_response(&req.session_id, CallDecision::Reject, None, "policy_changed").await;
+                                        continue;
+                                    }
                                     let decision = match scope {
                                         SessionScope::ViewOnly => CallDecision::AcceptViewOnly,
                                         SessionScope::Control => CallDecision::AcceptControl,
@@ -1214,7 +1417,7 @@ impl AppState {
                                         &req.session_id,
                                         decision,
                                         Some(scope),
-                                        "password_authenticated",
+                                        if req.access_password_proof.is_empty() { "trusted_device" } else { "password_authenticated" },
                                     ).await.is_ok() {
                                         pending_host = Some(PendingHostGrant {
                                             session_id: req.session_id.clone(),
@@ -1234,11 +1437,6 @@ impl AppState {
                                             guard.connection = ConnectionStatus::negotiating_direct();
                                             guard.last_reject_reason = None;
                                         }
-                                        let kind_label = if matched_otp {
-                                            "one-time password (OTP rotated)"
-                                        } else {
-                                            "permanent password"
-                                        };
                                         self.logs.push(format!(
                                             "Auto-accepted {} via {kind_label} ({scope:?})",
                                             req.caller_device_id
@@ -1250,21 +1448,6 @@ impl AppState {
                                         let mut rt = runtime;
                                         rt.stop();
                                     }
-                                    continue;
-                                }
-
-                                if require_pw {
-                                    let _ = sig.send_call_response(
-                                        &req.session_id,
-                                        CallDecision::Reject,
-                                        None,
-                                        "password_required",
-                                    ).await;
-                                    self.logs.push(format!(
-                                        "Rejected {}: access password required",
-                                        req.caller_device_id
-                                    ));
-                                    self.emit_snapshot();
                                     continue;
                                 }
 
@@ -1343,11 +1526,15 @@ impl AppState {
                                 if let Some(host_p) = pending_host.take() {
                                     if host_p.session_id == grant.session_id {
                                         let peer_id = host_p.peer_id.clone();
-                                        match self.establish_host_data_plane(sig, signal_url, &grant, host_p).await {
+                                        match self.establish_host_data_plane(sig, signal_url, &grant, host_p, desktop).await {
                                             Ok(handles) => {
                                                 active = Some(handles);
                                             }
                                             Err(err) => {
+                                                if err == "desktop_unavailable" {
+                                                    self.mark_desktop_unavailable(&grant.session_id);
+                                                    continue;
+                                                }
                                                 self.logs.push(format!("Host transport setup failed: {err}"));
                                                 if let Ok(mut guard) = self.inner.lock() {
                                                     guard.session = SessionState::Ended {
@@ -1395,6 +1582,14 @@ impl AppState {
                                 let matches_pending_c = pending_ctrl.as_ref().is_some_and(|p| p.session_id == end.session_id);
                                 let matches_active = active.as_ref().is_some_and(|a| a.session_id == end.session_id);
 
+                                // A data-channel close may arrive ahead of the signaling reason.
+                                if end.detail == "desktop_unavailable" {
+                                    let updated = self.inner.lock().is_ok_and(|mut state|
+                                        state.note_remote_lock(&end.session_id));
+                                    if updated && !matches_active && !matches_pending_c {
+                                        self.emit_snapshot();
+                                    }
+                                }
                                 if matches_pending_in { pending_incoming = None; }
                                 if matches_pending_h {
                                     if let Some(mut p) = pending_host.take() { p.runtime.stop(); }
@@ -1402,11 +1597,14 @@ impl AppState {
                                 if matches_pending_c { pending_ctrl = None; }
                                 if matches_active {
                                     if let Some(a) = active.take() {
+                                        #[cfg(desktop)]
+                                        if matches!(end.detail.as_str(),"user_ended"|"desktop_unavailable") { self.clear_share(); }
                                         self.teardown_active(a).await;
                                     }
                                 }
                                 if matches_pending_in || matches_pending_h || matches_pending_c || matches_active {
                                     let reason = pb_end_reason_to_domain(end.reason);
+
                                     if let Ok(mut guard) = self.inner.lock() {
                                         let peer = peer_id_of(&guard.session).unwrap_or_else(|| DeviceId::new("unknown").unwrap());
                                         guard.session = SessionState::Ended {
@@ -1431,6 +1629,7 @@ impl AppState {
                                             EndReason::Timeout
                                         };
                                         if let Ok(mut guard) = self.inner.lock() {
+                                            if err.code == "device_offline" {guard.last_reject_reason=Some(err.code);}
                                             guard.session = SessionState::Ended {
                                                 session_id: p.session_id,
                                                 peer_id: p.peer_id,
@@ -1458,12 +1657,32 @@ impl AppState {
                             let _ = (pending_incoming, pending_ctrl);
                             break;
                         }
+                        EngineCommand::CheckDesktop {session_id,reply} => {
+                            if reply.is_closed() {continue}
+                            if !self.inner.lock().is_ok_and(|g| matches!(&g.session, SessionState::Ended{session_id:id,..} if id==&session_id)) {
+                                let _=reply.send(Ok("expired".into()));
+                                continue;
+                            }
+                            if check.as_ref().is_some_and(|p| !p.reply.is_closed()){
+                                let _=reply.send(Err("probe_pending".into()));
+                                continue;
+                            }
+                            let probe_id=generate_session_id();
+                            let env=sig.build_envelope(pb::envelope::Payload::DesktopQuery(pb::DesktopQuery{
+                                session_id:session_id.clone(),probe_id:probe_id.clone(),..Default::default()
+                            }));
+                            if sig.send_raw_envelope(&env).await.is_err(){
+                                let _=reply.send(Err("disconnected".into()));
+                            } else {
+                                check=Some(PendingCheck{session_id,probe_id,reply});
+                            }
+                        }
                         EngineCommand::StartCall { peer_id, scope, access_password, reply } => {
                             let res = self.handle_start_call(sig, &peer_id, scope, access_password.as_deref(), &mut pending_ctrl).await;
                             let _ = reply.send(res);
                         }
                         EngineCommand::AcceptCall { session_id, granted_scope, reply } => {
-                            let res = self.handle_accept_call(sig, &session_id, granted_scope, &mut pending_incoming, &mut pending_host).await;
+                            let res = self.handle_accept_call(sig, &session_id, granted_scope, desktop, &mut pending_incoming, &mut pending_host).await;
                             let _ = reply.send(res);
                         }
                         EngineCommand::RejectCall { session_id, reply } => {
@@ -1478,6 +1697,8 @@ impl AppState {
                             let sid = {
                                 if let Some(a) = active.take() {
                                     let s = a.session_id.clone();
+                                    #[cfg(desktop)]
+                                    self.clear_share();
                                     self.teardown_active(a).await;
                                     Some(s)
                                 } else if let Some(mut h) = pending_host.take() {
@@ -1524,6 +1745,29 @@ impl AppState {
                 }
             }
         }
+        // A lost signaling socket must not leave unmonitored capture/input tasks alive.
+        if let Some(handles) = active {
+            self.teardown_active(handles).await;
+        }
+        if let Some(mut host) = pending_host {
+            host.runtime.stop();
+        }
+    }
+
+    fn mark_desktop_unavailable(&self, sid: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            if let Some(peer_id) = peer_id_of(&g.session) {
+                g.session = SessionState::Ended {
+                    session_id: sid.to_string(),
+                    peer_id,
+                    reason: EndReason::Revoked,
+                };
+                g.connection = ConnectionStatus::disconnected();
+                g.last_reject_reason = None;
+            }
+        }
+        self.logs.push("Desktop unavailable, sharing stopped");
+        self.emit_snapshot();
     }
 
     async fn handle_start_call(
@@ -1590,6 +1834,7 @@ impl AppState {
         sig: &mut SignalingClient,
         session_id: &str,
         granted_scope: SessionScope,
+        desktop: Desktop,
         pending_incoming: &mut Option<PendingIncoming>,
         pending_host: &mut Option<PendingHostGrant>,
     ) -> Result<ClientSnapshot, String> {
@@ -1634,6 +1879,21 @@ impl AppState {
                 return Err(err);
             }
         };
+
+        if !desktop.can_continue(Desktop::probe().await) {
+            let mut runtime = runtime;
+            runtime.stop();
+            self.mark_desktop_unavailable(session_id);
+            let _ = sig
+                .send_call_response(
+                    session_id,
+                    CallDecision::Reject,
+                    None,
+                    "desktop_unavailable",
+                )
+                .await;
+            return self.get_snapshot_sync();
+        }
 
         let decision = match granted_scope {
             SessionScope::ViewOnly => CallDecision::AcceptViewOnly,
@@ -1715,14 +1975,16 @@ impl AppState {
         let Some(handles) = active else {
             return Err("No active session".to_string());
         };
+        #[cfg(desktop)]
+        self.clear_share();
         if let Some(host_ctrl) = &handles.host_ctrl {
             host_ctrl.input_enabled.store(false, Ordering::SeqCst);
             if let Ok(mut gs) = host_ctrl.granted_scope.lock() {
                 *gs = SessionScope::ViewOnly;
             }
+            let mut inj_guard = host_ctrl.injector.lock().await;
             let releases = host_ctrl.tracker.drain_releases();
             if !releases.is_empty() {
-                let mut inj_guard = host_ctrl.injector.lock().await;
                 if let Some(inj) = inj_guard.as_mut() {
                     for ev in releases {
                         let _ = inj.inject_input(&ev).await;
@@ -1764,6 +2026,7 @@ impl AppState {
         signal_url: &str,
         grant: &pb::RelayGrant,
         mut pending: PendingHostGrant,
+        desktop: Desktop,
     ) -> Result<ActiveSessionHandles, String> {
         let (keypair, mut identity_store) = {
             let guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
@@ -1796,6 +2059,17 @@ impl AppState {
             }
         };
 
+        if !desktop.can_continue(Desktop::probe().await) {
+            pending.runtime.stop();
+            let _ = sig
+                .send_session_end(
+                    &pending.session_id,
+                    EndReason::Revoked,
+                    "desktop_unavailable",
+                )
+                .await;
+            return Err("desktop_unavailable".into());
+        }
         let topology = pending.runtime.topology();
         let (mut tx, rx) = established.channel.split();
         let _ = tx
@@ -1841,6 +2115,22 @@ impl AppState {
         };
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<OutgoingControl>();
+        #[cfg(desktop)]
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.audio = audio::Audio::connected(ctrl_tx.clone());
+        }
+        #[cfg(desktop)]
+        if pending.granted_scope == SessionScope::Control {
+            if let Ok(mut slot) = self.share.lock() {
+                let mut link = share::Link::new(&pending.session_id, ctrl_tx.clone(), false);
+                link.bind_peer(
+                    pending.peer_id.as_str(),
+                    &pending.peer_pubkey,
+                    self.resume_file.clone(),
+                );
+                *slot = Some(link);
+            }
+        }
         // Single-slot latest-frame mailbox so writer never transmits stale buffered frames.
         let latest_video: Arc<(Mutex<Option<Vec<u8>>>, Notify)> =
             Arc::new((Mutex::new(None), Notify::new()));
@@ -1855,6 +2145,22 @@ impl AppState {
                     biased;
                     maybe_ctrl = ctrl_rx.recv() => {
                         match maybe_ctrl {
+                            #[cfg(desktop)]
+                            Some(OutgoingControl::Audio(block)) => {
+                                if let Some(pkt)=block.packet() {
+                                    if tx.send_packet(&pkt).await.is_err() {
+                                        engine_writer.notify_channel_ended(&sid_writer,EndReason::Timeout,"audio_send_failed");
+                                        break;
+                                    }
+                                }
+                            }
+                            #[cfg(desktop)]
+                            Some(OutgoingControl::FileChunk(pkt,_permit)) => {
+                                if tx.send_packet(&pkt).await.is_err() {
+                                    engine_writer.notify_channel_ended(&sid_writer,EndReason::Timeout,"transfer_send_failed");
+                                    break;
+                                }
+                            }
                             Some(OutgoingControl::Packet(pkt)) => {
                                 if tx.send_packet(&pkt).await.is_err() {
                                     engine_writer.notify_channel_ended(&sid_writer, EndReason::Timeout, "host_send_failed");
@@ -1951,6 +2257,9 @@ impl AppState {
         let (input_tx, mut input_rx) = mpsc::unbounded_channel::<RemoteInputEvent>();
         let injector_worker_ref = Arc::clone(&injector_arc);
         let tracker_worker = host_ctrl.tracker.clone();
+        let worker_enabled = Arc::clone(&host_ctrl.input_enabled);
+        #[cfg(desktop)]
+        let approval_state = Arc::clone(self);
         let input_worker_task = tokio::spawn(async move {
             let mut stashed: Option<RemoteInputEvent> = None;
             loop {
@@ -1963,8 +2272,8 @@ impl AppState {
                 };
 
                 if matches!(first, RemoteInputEvent::ReleaseAll) {
-                    let releases = tracker_worker.drain_releases();
                     let mut inj_opt = injector_worker_ref.lock().await;
+                    let releases = tracker_worker.drain_releases();
                     if let Some(inj) = inj_opt.as_mut() {
                         for ev in releases {
                             let _ = inj.inject_input(&ev).await;
@@ -1986,6 +2295,13 @@ impl AppState {
                 }
 
                 let mut inj_opt = injector_worker_ref.lock().await;
+                #[cfg(desktop)]
+                if approval_state.audio_pending() {
+                    continue;
+                }
+                if !worker_enabled.load(Ordering::SeqCst) {
+                    continue;
+                }
                 if let Some(inj) = inj_opt.as_mut() {
                     if inj.inject_input(&to_inject).await.is_ok() {
                         tracker_worker.record(&to_inject);
@@ -1998,6 +2314,10 @@ impl AppState {
         // Input & Control Receiver task
         let input_enabled_in = Arc::clone(&host_ctrl.input_enabled);
         let last_seq_in = Arc::clone(&host_ctrl.last_input_seq);
+        #[cfg(desktop)]
+        let approval_injector = Arc::clone(&injector_arc);
+        #[cfg(desktop)]
+        let approval_tracker = host_ctrl.tracker.clone();
         let sid_reader = pending.session_id.clone();
         let engine_reader = Arc::clone(self);
         let reader_task = tokio::spawn(async move {
@@ -2005,6 +2325,25 @@ impl AppState {
             let mut last_request = None::<Instant>;
             loop {
                 match rx.recv_packet().await {
+                    #[cfg(desktop)]
+                    Ok(E2EPacket::Video(frame)) if frame.starts_with(audio::MAGIC) => {
+                        if frame == audio::LISTEN {
+                            // Finish in-flight input before showing the host approval prompt.
+                            let mut inj = approval_injector.lock().await;
+                            if let Some(inj) = inj.as_mut() {
+                                for event in approval_tracker.drain_releases() {
+                                    let _ = inj.inject_input(&event).await;
+                                }
+                            }
+                            engine_reader.audio_frame(&sid_reader, &frame);
+                        } else {
+                            engine_reader.audio_frame(&sid_reader, &frame);
+                        }
+                    }
+                    #[cfg(desktop)]
+                    Ok(E2EPacket::Video(frame)) if frame.starts_with(share::MAGIC) => {
+                        engine_reader.receive_share(&sid_reader, &frame);
+                    }
                     Ok(E2EPacket::Video(bytes)) => {
                         if last_request.is_some_and(|at| at.elapsed() < Duration::from_millis(250))
                         {
@@ -2022,6 +2361,10 @@ impl AppState {
                         }
                     }
                     Ok(E2EPacket::Input(pkt)) => {
+                        #[cfg(desktop)]
+                        if engine_reader.audio_pending() {
+                            continue;
+                        }
                         if !input_enabled_in.load(Ordering::SeqCst) {
                             continue;
                         }
@@ -2032,8 +2375,31 @@ impl AppState {
                         last_seq_in.store(pkt.seq, Ordering::Relaxed);
                         let _ = input_tx.send(pkt.event);
                     }
-                    Ok(E2EPacket::Control(ControlPacket::RevokeControl)) => {
+                    Ok(E2EPacket::Control(
+                        ControlPacket::RevokeControl
+                        | ControlPacket::ScopeChanged {
+                            scope: SessionScope::ViewOnly,
+                        },
+                    )) => {
+                        #[cfg(desktop)]
+                        engine_reader.clear_share();
                         input_enabled_in.store(false, Ordering::SeqCst);
+                        let _ = input_tx.send(RemoteInputEvent::ReleaseAll);
+                        if let Ok(mut guard) = engine_reader.inner.lock() {
+                            if let SessionState::Active {
+                                session_id,
+                                granted_scope,
+                                input_enabled,
+                                ..
+                            } = &mut guard.session
+                            {
+                                if session_id == &sid_reader {
+                                    *granted_scope = SessionScope::ViewOnly;
+                                    *input_enabled = false;
+                                }
+                            }
+                        }
+                        engine_reader.emit_snapshot();
                     }
                     Ok(_) => {}
                     Err(err) => {
@@ -2092,8 +2458,24 @@ impl AppState {
 
         let (mut tx, mut rx) = established.channel.split();
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<OutgoingControl>();
+        #[cfg(desktop)]
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.audio = audio::Audio::connected(ctrl_tx.clone());
+        }
         if let Ok(mut guard) = self.active_ctrl_tx.lock() {
             *guard = Some(ctrl_tx.clone());
+        }
+        #[cfg(desktop)]
+        if granted_scope == SessionScope::Control {
+            if let Ok(mut slot) = self.share.lock() {
+                let mut link = share::Link::new(&pending.session_id, ctrl_tx.clone(), true);
+                link.bind_peer(
+                    pending.peer_id.as_str(),
+                    &peer_pubkey,
+                    self.resume_file.clone(),
+                );
+                *slot = Some(link);
+            }
         }
         self.ctrl_input_seq.store(1, Ordering::Relaxed);
         self.set_decoder_available(false);
@@ -2150,6 +2532,19 @@ impl AppState {
                     },
                 };
                 match first {
+                    #[cfg(desktop)]
+                    OutgoingControl::Audio(_) => continue,
+                    #[cfg(desktop)]
+                    OutgoingControl::FileChunk(pkt, _permit) => {
+                        if tx.send_packet(&pkt).await.is_err() {
+                            engine_writer.notify_channel_ended(
+                                &sid_writer,
+                                EndReason::Timeout,
+                                "transfer_send_failed",
+                            );
+                            break;
+                        }
+                    }
                     OutgoingControl::Packet(mut pkt) => {
                         if matches!(
                             pkt,
@@ -2203,6 +2598,14 @@ impl AppState {
             let mut sec_started = Instant::now();
             loop {
                 match rx.recv_packet().await {
+                    #[cfg(desktop)]
+                    Ok(E2EPacket::Video(frame)) if frame.starts_with(audio::MAGIC) => {
+                        engine_reader.audio_frame(&sid_reader, &frame);
+                    }
+                    #[cfg(desktop)]
+                    Ok(E2EPacket::Video(frame)) if frame.starts_with(share::MAGIC) => {
+                        engine_reader.receive_share(&sid_reader, &frame);
+                    }
                     Ok(E2EPacket::Video(mut pkt)) => {
                         let received = stream::now();
                         if let Some(rtt) = network.observe(&pkt, received) {
@@ -2245,6 +2648,10 @@ impl AppState {
                     }
                     Ok(E2EPacket::Control(ctrl)) => match ctrl {
                         ControlPacket::ScopeChanged { scope } => {
+                            #[cfg(desktop)]
+                            if scope != SessionScope::Control {
+                                engine_reader.clear_share();
+                            }
                             if let Ok(mut guard) = engine_reader.inner.lock() {
                                 if let SessionState::Active {
                                     ref mut granted_scope,
@@ -2262,6 +2669,8 @@ impl AppState {
                             engine_reader.emit_snapshot();
                         }
                         ControlPacket::RevokeControl => {
+                            #[cfg(desktop)]
+                            engine_reader.clear_share();
                             if let Ok(mut guard) = engine_reader.inner.lock() {
                                 if let SessionState::Active {
                                     ref mut granted_scope,
@@ -2282,6 +2691,13 @@ impl AppState {
                             if let Some(m) = topo.primary() {
                                 res_w_atomic.store(m.width, Ordering::Relaxed);
                                 res_h_atomic.store(m.height, Ordering::Relaxed);
+                                if let Ok(mut guard) = engine_reader.inner.lock() {
+                                    if matches!(&guard.session, SessionState::Active{session_id,..} if session_id==&sid_reader)
+                                    {
+                                        guard.displays =
+                                            topo.monitors.into_iter().take(65).collect();
+                                    }
+                                }
                                 engine_reader.emit_snapshot();
                             }
                         }
@@ -2316,6 +2732,19 @@ impl AppState {
     }
 
     async fn teardown_active(&self, handles: ActiveSessionHandles) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.displays.clear();
+            #[cfg(desktop)]
+            {
+                guard.audio = audio::Audio::default();
+            }
+        }
+        #[cfg(desktop)]
+        if let Ok(mut slot) = self.share.lock() {
+            if let Some(link) = slot.take() {
+                link.pause();
+            }
+        }
         if let Ok(mut guard) = self.active_ctrl_tx.lock() {
             *guard = None;
         }
@@ -2323,8 +2752,8 @@ impl AppState {
         if let Some(host_ctrl) = handles.host_ctrl {
             host_ctrl.input_enabled.store(false, Ordering::SeqCst);
             host_ctrl.capture_stop.stop();
-            let releases = host_ctrl.tracker.drain_releases();
             let mut inj_opt = host_ctrl.injector.lock().await;
+            let releases = host_ctrl.tracker.drain_releases();
             if let Some(mut inj) = inj_opt.take() {
                 for ev in releases {
                     let _ = inj.inject_input(&ev).await;
@@ -2663,6 +3092,219 @@ mod tests {
     }
 
     #[test]
+    fn late_lock_notice_must_match_the_session() {
+        let app = AppState::new();
+        let mut state = app.inner.lock().unwrap();
+        state.session = SessionState::Ended {
+            peer_id: DeviceId::new("123456789").unwrap(),
+            session_id: "current".into(),
+            reason: EndReason::PeerOffline,
+        };
+        assert!(!state.note_remote_lock("stale"));
+        assert!(state.last_reject_reason.is_none());
+        assert!(state.note_remote_lock("current"));
+        assert_eq!(
+            state.last_reject_reason.as_deref(),
+            Some("desktop_unavailable")
+        );
+    }
+
+    #[test]
+    fn locked_desktop_does_not_consume_otp_or_allow_trusted_peers() {
+        let app = AppState::new();
+        let mut state = app.inner.lock().unwrap();
+        state.config.unattended.enabled = true;
+        state.config.one_time_password_enabled = true;
+        state.one_time_password = "ABCDEF".to_string();
+        let mut req = pb::CallRequest {
+            session_id: "lock-test".into(),
+            caller_device_id: "123456789".into(),
+            caller_public_key: vec![7; 32],
+            access_password_proof: compute_session_password_proof(
+                &derive_password_key("ABCDEF"),
+                "lock-test",
+                &state.config.device_id,
+            )
+            .to_vec(),
+            ..Default::default()
+        };
+        let mut failures = Vec::new();
+        assert_eq!(
+            state.admit_on_desktop(
+                Desktop::Unavailable,
+                &req,
+                SessionScope::Control,
+                &mut failures
+            ),
+            Err("desktop_unavailable")
+        );
+        assert_eq!(state.one_time_password, "ABCDEF");
+        req.access_password_proof.clear();
+        let pin = encode_hex(&req.caller_public_key);
+        state
+            .config
+            .pinned_peers
+            .insert(req.caller_device_id.clone(), pin.clone());
+        state
+            .config
+            .unattended
+            .trusted
+            .insert(req.caller_device_id.clone(), pin);
+        assert_eq!(
+            state.admit_on_desktop(
+                Desktop::Unavailable,
+                &req,
+                SessionScope::Control,
+                &mut failures
+            ),
+            Err("desktop_unavailable")
+        );
+        assert_eq!(
+            state.admit_on_desktop(Desktop::Unknown, &req, SessionScope::Control, &mut failures),
+            Ok(Admission::Prompt)
+        );
+        assert_eq!(
+            state.admit_on_desktop(Desktop::Ready, &req, SessionScope::Control, &mut failures),
+            Ok(Admission::Automatic(
+                SessionScope::ViewOnly,
+                "trusted device"
+            ))
+        );
+        assert!(failures.is_empty());
+    }
+
+    #[test]
+    fn unattended_password_requires_opt_in_and_caps_scope() {
+        use SessionScope::{Control, ViewOnly};
+        let app = AppState::new();
+        let mut state = app.inner.lock().unwrap();
+        let mut failures = Vec::new();
+        let mut req = pb::CallRequest {
+            session_id: "test".into(),
+            ..Default::default()
+        };
+        let key = derive_password_key("example-password");
+        state.config.permanent_password_key_hex = Some(encode_hex(&key));
+        state.config.require_password = true;
+        state.config.one_time_password_enabled = false;
+        req.access_password_proof =
+            compute_session_password_proof(&key, "test", &state.config.device_id).to_vec();
+        assert_eq!(
+            state.admit(&req, Control, &mut failures),
+            Ok(Admission::Prompt)
+        );
+        state.config.unattended.enabled = true;
+        assert_eq!(
+            state.admit(&req, Control, &mut failures),
+            Ok(Admission::Automatic(ViewOnly, "permanent password"))
+        );
+        state.config.unattended.allow_control = true;
+        assert_eq!(
+            state.admit(&req, Control, &mut failures),
+            Ok(Admission::Automatic(Control, "permanent password"))
+        );
+        assert_eq!(
+            state.admit(&req, ViewOnly, &mut failures),
+            Ok(Admission::Automatic(ViewOnly, "permanent password"))
+        );
+        req.session_id = "different".into();
+        for _ in 0..5 {
+            assert_eq!(
+                state.admit(&req, Control, &mut failures),
+                Err("invalid_password")
+            );
+        }
+        assert_eq!(
+            state.admit(&req, Control, &mut failures),
+            Err("too_many_password_attempts")
+        );
+        failures.clear();
+        state.config.one_time_password_enabled = true;
+        state.one_time_password = "ABCDEF".into();
+        req.access_password_proof = compute_session_password_proof(
+            &derive_password_key("ABCDEF"),
+            "different",
+            &state.config.device_id,
+        )
+        .to_vec();
+        assert!(matches!(
+            state.admit(&req, Control, &mut failures),
+            Ok(Admission::Automatic(Control, _))
+        ));
+        assert_eq!(
+            state.admit(&req, Control, &mut failures),
+            Err("invalid_password")
+        );
+    }
+
+    #[test]
+    fn trust_requires_existing_pin_and_can_be_revoked() {
+        use SessionScope::ViewOnly;
+        let dir = std::env::temp_dir().join(format!(
+            "nova-trust-{}",
+            crate::config::generate_numeric_device_id()
+        ));
+        let app = AppState::new_with_path(Some(dir.clone()));
+        if !app.get_snapshot_sync().unwrap().capabilities.can_host {
+            return;
+        }
+        let mut req = pb::CallRequest {
+            caller_device_id: "123456789".into(),
+            caller_public_key: vec![8; 32],
+            ..Default::default()
+        };
+        let mut policy = Unattended {
+            enabled: true,
+            ..Default::default()
+        };
+        policy.trusted.insert(
+            req.caller_device_id.clone(),
+            encode_hex(&req.caller_public_key),
+        );
+        let save =
+            || app.update_host_auth_config_sync(false, false, None, false, Some(policy.clone()));
+        assert!(save().is_err());
+        app.inner
+            .lock()
+            .unwrap()
+            .config
+            .pinned_peers
+            .extend(policy.trusted.clone());
+        save().unwrap();
+        let restored = AppState::new_with_path(Some(dir.clone()));
+        let mut state = restored.inner.lock().unwrap();
+        let mut failures = Vec::new();
+        assert_eq!(
+            state.admit(&req, ViewOnly, &mut failures),
+            Ok(Admission::Automatic(ViewOnly, "trusted device"))
+        );
+        req.access_password_proof = vec![1; 32];
+        assert_eq!(
+            state.admit(&req, ViewOnly, &mut failures),
+            Err("invalid_password")
+        );
+        req.access_password_proof.clear();
+        state.config.require_password = true;
+        assert_eq!(
+            state.admit(&req, ViewOnly, &mut failures),
+            Err("password_required")
+        );
+        state.config.require_password = false;
+        req.caller_public_key[0] = 0;
+        assert_eq!(
+            state.admit(&req, ViewOnly, &mut failures),
+            Ok(Admission::Prompt)
+        );
+        req.caller_public_key[0] = 8;
+        state.config.unattended.trusted.clear();
+        assert_eq!(
+            state.admit(&req, ViewOnly, &mut failures),
+            Ok(Admission::Prompt)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn host_password_config_and_otp_refresh_work_on_desktop() {
         let dir = std::env::temp_dir().join(format!(
             "novadesk-eng-{}",
@@ -2681,17 +3323,17 @@ mod tests {
 
             // Reject <6 char permanent password
             assert!(state
-                .update_host_auth_config_sync(true, false, Some("12345"), false)
+                .update_host_auth_config_sync(true, false, Some("12345"), false, None)
                 .is_err());
 
             let updated = state
-                .update_host_auth_config_sync(true, true, Some("AlphaDesk#99"), false)
+                .update_host_auth_config_sync(true, true, Some("AlphaDesk#99"), false, None)
                 .unwrap();
             assert!(updated.host_auth.has_permanent_password);
             assert!(updated.host_auth.require_password);
 
             let cleared = state
-                .update_host_auth_config_sync(false, false, None, true)
+                .update_host_auth_config_sync(false, false, None, true, None)
                 .unwrap();
             assert!(!cleared.host_auth.one_time_password_enabled);
             assert!(cleared.host_auth.one_time_password.is_empty());
@@ -2701,3 +3343,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "reconnect_test.rs"]
+mod reconnect_test;

@@ -16,6 +16,12 @@
    - `active_sessions` / `active_leases` / `active_relays` 均为健康基线状态；若开启 STUN，可检查 `stun_listen_addr`（默认 `:3478`）。
 4. 客户端重新上线：由于首版服务端租约与等待配对记录保存在进程内存中，服务端重启后已断开的客户端会自动重连并重新执行 `Hello` + `RegisterRequest`（携带本地 Ed25519 密钥证明）恢复寻址能力，原有 TOFU 对端身份无需重新配对。
 
+### 信令服务的会话历史与内存
+
+信令服务只扫描待处理和活动会话。结束、拒绝、超时或因掉线终止的会话会立即退出扫描。内存中保留最近 1,024 条已结束会话的详细记录，以处理迟到的消息。更早的会话查询会返回找不到会话。服务进程仍保留这些会话的 ID 并拒绝重复创建，直到进程退出。
+
+因此，完整历史记录的数量有上限，ID 集合仍会随不同会话总数增长。评估高频短连接的内存时，应同时观察累计连接数量和活动数量。单条连接的长测无法覆盖这类增长。复测可参阅[内存采样和短连接基准测试](../tests/e2e/README.md#观察内存变化)。
+
 ## 2. TLS 证书更新与续期
 
 1. **`--tls auto`（Caddy）模式**：Caddy 自动完成 Let's Encrypt 证书续期与热加载，无需人工重启。
@@ -45,7 +51,7 @@
      --manifest release-manifest.json \
      --checksums SHA256SUMS.txt \
      --artifacts-dir ./artifacts \
-     --expected-version v0.1.0-Alpha.10
+     --expected-version v0.1.0-Alpha.11
    ```
 2. **桌面端（Windows / Linux）**：
    - Windows 使用 `NovaDesk-<version>-windows-x64-setup.exe`（NSIS）或 `NovaDesk-<version>-windows-x64.msi` 安装、升级与系统“应用与功能”卸载。

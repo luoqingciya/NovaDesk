@@ -31,6 +31,13 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan("review", []), plan("review", [".github/workflows/pr.yml"]))
         self.assertIn("package-windows", plan("review", ["scripts/build.sh"]))
 
+    def test_presence_packaging(self):
+        for path in ("server/cmd/novadesk-service/main.go", "client/packaging/service/manage-linux.sh",
+                     "scripts/release/presence.py"):
+            jobs = plan("review", [path])
+            self.assertTrue({"go-race", "package-linux", "package-windows"} <= set(jobs))
+            self.assertNotIn("package-android", jobs)
+
     def test_packaging(self):
         self.assertEqual(plan("review", ["client/packaging/linux/deb/control"]),
                          ["package-linux", "test-linux"])

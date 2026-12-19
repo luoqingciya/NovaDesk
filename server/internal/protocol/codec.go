@@ -17,6 +17,9 @@ const (
 	RegisterTranscriptPrefix        = "novadesk-register-v1:"
 )
 
+// PresenceProtocol requires explicit negotiation so old hubs cannot evict a desktop.
+const PresenceProtocol = "novadesk.presence.v1"
+
 func RegisterTranscript(deviceID, nonce string) []byte {
 	return []byte(RegisterTranscriptPrefix + deviceID + ":" + nonce)
 }
@@ -43,6 +46,10 @@ func DecodeAndValidateEnvelope(data []byte) (*protocolv1.Envelope, error) {
 		return nil, err
 	}
 	return &env, nil
+}
+
+func validProbe(sid, probe string, key []byte) bool {
+	return len(sid) > 0 && len(sid) <= 64 && len(probe) > 0 && len(probe) <= 64 && (len(key) == 0 || len(key) == ed25519.PublicKeySize)
 }
 
 func ValidateEnvelope(env *protocolv1.Envelope) error {
@@ -86,6 +93,21 @@ func ValidateEnvelope(env *protocolv1.Envelope) error {
 	case *protocolv1.Envelope_HeartbeatRequest:
 		if strings.TrimSpace(p.HeartbeatRequest.DeviceId) == "" {
 			return fmt.Errorf("%w: heartbeat_request.device_id", ErrInvalidField)
+		}
+	case *protocolv1.Envelope_DesktopQuery:
+		q := p.DesktopQuery
+		if !validProbe(q.SessionId, q.ProbeId, q.PeerPublicKey) {
+			return ErrInvalidField
+		}
+	case *protocolv1.Envelope_DesktopReply:
+		r := p.DesktopReply
+		if !validProbe(r.SessionId, r.ProbeId, r.PeerPublicKey) {
+			return ErrInvalidField
+		}
+		switch r.State {
+		case "ready", "locked", "manual", "busy", "waiting", "offline", "expired":
+		default:
+			return ErrInvalidField
 		}
 	case *protocolv1.Envelope_HeartbeatResponse:
 	case *protocolv1.Envelope_CallRequest:

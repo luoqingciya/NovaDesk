@@ -57,6 +57,50 @@ pub struct DisplayTopology {
 }
 
 impl DisplayTopology {
+    /// ID 1 remains the full captured surface for existing clients. Additional
+    /// IDs describe addressable regions in the same physical pixel space.
+    pub fn desktop(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        mut outputs: Vec<(i32, i32, u32, u32)>,
+    ) -> Self {
+        let mut monitors = vec![MonitorGeometry {
+            id: 1,
+            x,
+            y,
+            width,
+            height,
+            scale_factor: 1.0,
+            primary: true,
+        }];
+        outputs.retain(|&(left, top, w, h)| {
+            w > 0
+                && h > 0
+                && left >= x
+                && top >= y
+                && i64::from(left) + i64::from(w) <= i64::from(x) + i64::from(width)
+                && i64::from(top) + i64::from(h) <= i64::from(y) + i64::from(height)
+        });
+        outputs.sort_unstable();
+        outputs.dedup();
+        if outputs.len() > 1 {
+            for (x, y, width, height) in outputs {
+                monitors.push(MonitorGeometry {
+                    id: monitors.len() as u32 + 1,
+                    x,
+                    y,
+                    width,
+                    height,
+                    scale_factor: 1.0,
+                    primary: false,
+                });
+            }
+        }
+        Self { monitors }
+    }
+
     pub fn primary(&self) -> Option<&MonitorGeometry> {
         self.monitors
             .iter()
@@ -230,4 +274,32 @@ mod tests {
                 .unwrap();
         assert_eq!(origin_actual, (0.0, 0.0));
     }
+}
+
+#[test]
+fn desktop_regions_handle_negative_origins_and_clones() {
+    let left = (-1200, 160, 1200, 900);
+    let topo = DisplayTopology::desktop(
+        -1200,
+        0,
+        3120,
+        1080,
+        vec![(0, 0, 1920, 1080), left, left, (-2000, 0, 20, 20)],
+    );
+    assert_eq!(topo.monitors.len(), 3);
+    assert_eq!(topo.virtual_bounds(), Some((-1200, 0, 3120, 1080)));
+    assert_eq!(
+        map_normalized_to_virtual_desktop(&topo, 2, 1.0, 1.0),
+        Some((-1, 1059))
+    );
+    assert_eq!(
+        map_normalized_to_virtual_desktop(&topo, 3, 0.0, 0.0),
+        Some((0, 0))
+    );
+    assert_eq!(
+        DisplayTopology::desktop(-1200, 160, 1200, 900, vec![left, left])
+            .monitors
+            .len(),
+        1
+    );
 }
