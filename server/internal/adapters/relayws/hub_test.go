@@ -160,3 +160,58 @@ func TestRelayHubPairingForwardingReplayAndTimeout(t *testing.T) {
 		t.Fatalf("expected pair_timeout, got %+v", soloResp)
 	}
 }
+
+func TestRelayHubReapsSilentDeadPeer(t *testing.T) {
+	pub, priv := testRelayKeypair()
+	hub := NewHub(pub, time.Second, 10*1024*1024, nil)
+	hub.pingInterval = 40 * time.Millisecond
+	hub.pongWait = 120 * time.Millisecond
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	exp := time.Now().Add(30 * time.Second).UnixMilli()
+	ctrlVoucher, _ := domain.SignRelayVoucher(priv, domain.VoucherClaims{
+		TokenID:     "tok-dead-c",
+		SessionID:   "sess-dead",
+		DeviceID:    "ctrl-dead",
+		Role:        domain.RoleController,
+		ExpiresAtMs: exp,
+	})
+	hostVoucher, _ := domain.SignRelayVoucher(priv, domain.VoucherClaims{
+		TokenID:     "tok-dead-h",
+		SessionID:   "sess-dead",
+		DeviceID:    "host-dead",
+		Role:        domain.RoleHost,
+		ExpiresAtMs: exp,
+	})
+
+	type authResult struct {
+		ws   *websocket.Conn
+		resp *protocolv1.RelayAuthResponse
+	}
+	ctrlCh := make(chan authResult, 1)
+	go func() {
+		ws, resp := authRelay(t, wsURL, "sess-dead", "ctrl-dead", "controller", ctrlVoucher)
+		ctrlCh <- authResult{ws: ws, resp: resp}
+	}()
+	hostWS, hostResp := authRelay(t, wsURL, "sess-dead", "host-dead", "host", hostVoucher)
+	ctrlRes := <-ctrlCh
+	defer hostWS.Close()
+	defer ctrlRes.ws.Close()
+	if !ctrlRes.resp.Accepted || !hostResp.Accepted {
+		t.Fatalf("expected pairing success, ctrl=%+v host=%+v", ctrlRes.resp, hostResp)
+	}
+
+	// Neither side reads/answers pings, so the hub must reap the session promptly.
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		active, waiting := hub.Stats()
+		if active == 0 && waiting == 0 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	active, waiting := hub.Stats()
+	t.Fatalf("expected dead relay session to be reaped, got active=%d waiting=%d", active, waiting)
+}

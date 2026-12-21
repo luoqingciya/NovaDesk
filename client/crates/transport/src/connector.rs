@@ -1,5 +1,5 @@
 use crate::direct::{
-    connect_direct_candidates, discover_local_ipv6_ips, discover_local_lan_ip,
+    connect_direct_candidates, discover_local_ipv6_ips, discover_local_lan_ips,
     is_global_unicast_v6, DirectListener,
 };
 use crate::e2e_channel::{EncryptedSessionChannel, PeerEndpoint, PeerIdentityStore};
@@ -144,19 +144,26 @@ async fn gather_udp_punch_bundle(
     if let Some(sock) = &v4_socket {
         if let Ok(local_addr) = sock.local_addr() {
             let port = u32::from(local_addr.port());
-            let host_ip = if local_addr.ip().is_unspecified() {
-                discover_local_lan_ip().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            let host_ips: Vec<IpAddr> = if local_addr.ip().is_unspecified() {
+                let v4s = discover_local_lan_ips(stun_v4);
+                if v4s.is_empty() {
+                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+                } else {
+                    v4s
+                }
             } else {
-                local_addr.ip()
+                vec![local_addr.ip()]
             };
-            if seen.insert((host_ip.to_string(), port)) {
-                candidates.push(pb::DirectCandidate {
-                    ip: host_ip.to_string(),
-                    port,
-                    transport: "udp".to_string(),
-                    kind: pb::CandidateKind::Host as i32,
-                    priority: 115,
-                });
+            for host_ip in host_ips {
+                if seen.insert((host_ip.to_string(), port)) {
+                    candidates.push(pb::DirectCandidate {
+                        ip: host_ip.to_string(),
+                        port,
+                        transport: "udp".to_string(),
+                        kind: pb::CandidateKind::Host as i32,
+                        priority: 115,
+                    });
+                }
             }
             if let Some(ref_addr) = stun_v4 {
                 let r_port = u32::from(ref_addr.port());
@@ -443,8 +450,8 @@ impl SessionConnector {
                 Ok(HostIncomingTransport::Tcp(tcp, peer_addr)) => {
                     let remaining = deadline
                         .saturating_duration_since(Instant::now())
-                        .min(policy.handshake_timeout)
-                        .max(Duration::from_millis(50));
+                        .max(Duration::from_millis(500).min(policy.handshake_timeout))
+                        .min(policy.handshake_timeout);
                     let started = Instant::now();
                     let endpoint_label = peer_addr.to_string();
                     match EncryptedSessionChannel::establish_over_tcp(
@@ -488,8 +495,8 @@ impl SessionConnector {
                 Ok(HostIncomingTransport::Udp(udp, peer_addr)) => {
                     let remaining = deadline
                         .saturating_duration_since(Instant::now())
-                        .min(policy.handshake_timeout)
-                        .max(Duration::from_millis(50));
+                        .max(Duration::from_millis(500).min(policy.handshake_timeout))
+                        .min(policy.handshake_timeout);
                     let started = Instant::now();
                     let endpoint_label = format!("p2p-udp://{peer_addr}");
                     match EncryptedSessionChannel::establish_over_udp(
@@ -706,8 +713,8 @@ impl SessionConnector {
                     Ok(HostIncomingTransport::Tcp(tcp, peer_addr)) => {
                         let remaining = direct_deadline
                             .saturating_duration_since(Instant::now())
-                            .min(policy.handshake_timeout)
-                            .max(Duration::from_millis(50));
+                            .max(Duration::from_millis(400).min(effective_timeout))
+                            .min(policy.handshake_timeout);
                         let endpoint_label = peer_addr.to_string();
                         match EncryptedSessionChannel::establish_over_tcp(
                             tcp,
@@ -755,8 +762,8 @@ impl SessionConnector {
                     Ok(HostIncomingTransport::Udp(udp, peer_addr)) => {
                         let remaining = direct_deadline
                             .saturating_duration_since(Instant::now())
-                            .min(policy.handshake_timeout)
-                            .max(Duration::from_millis(50));
+                            .max(Duration::from_millis(400).min(effective_timeout))
+                            .min(policy.handshake_timeout);
                         let endpoint_label = format!("p2p-udp://{peer_addr}");
                         match EncryptedSessionChannel::establish_over_udp(
                             udp,

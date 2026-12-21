@@ -1,8 +1,10 @@
 use crate::TransportError;
 use rand_core::{OsRng, RngCore};
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
+use tokio::task::JoinSet;
 
 const STUN_HEADER_LEN: usize = 20;
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
@@ -173,8 +175,8 @@ pub async fn discover_reflexive_addr(
     Err(TransportError::Timeout)
 }
 
-/// Probes a prioritized list of STUN servers until the first reflexive address responds
-/// or the overall `timeout` expires.
+/// Probes all STUN servers concurrently on the same bound socket and returns
+/// the first valid reflexive address before `timeout` expires.
 pub async fn discover_reflexive_from_any(
     socket: &UdpSocket,
     stun_servers: &[String],
@@ -183,19 +185,72 @@ pub async fn discover_reflexive_from_any(
     if stun_servers.is_empty() || timeout.is_zero() {
         return None;
     }
+    let local_is_v6 = socket.local_addr().ok()?.is_ipv6();
     let deadline = Instant::now() + timeout;
-    let per_server = (timeout / u32::try_from(stun_servers.len()).unwrap_or(1).max(1))
-        .max(Duration::from_millis(180));
 
+    let resolve_budget = (timeout / 2).max(Duration::from_millis(120)).min(timeout);
+    let mut resolve_set = JoinSet::new();
     for server in stun_servers {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
+        let srv = server.clone();
+        resolve_set.spawn(async move {
+            tokio::time::timeout(resolve_budget, tokio::net::lookup_host(srv))
+                .await
+                .ok()?
+                .ok()
+                .map(|iter| {
+                    iter.filter(|addr| addr.is_ipv6() == local_is_v6)
+                        .collect::<Vec<_>>()
+                })
+        });
+    }
+
+    let mut seen = HashSet::new();
+    let mut targets: Vec<(SocketAddr, [u8; 12], [u8; STUN_HEADER_LEN])> = Vec::new();
+    while let Some(res) = resolve_set.join_next().await {
+        if let Ok(Some(addrs)) = res {
+            for addr in addrs {
+                if seen.insert(addr) {
+                    let mut tx_id = [0u8; 12];
+                    OsRng.fill_bytes(&mut tx_id);
+                    let req = build_binding_request(tx_id);
+                    targets.push((addr, tx_id, req));
+                }
+            }
+        }
+        if !targets.is_empty() && Instant::now() >= deadline {
             break;
         }
-        let attempt = rem.min(per_server);
-        if let Ok(addr) = discover_reflexive_addr(socket, server, attempt).await {
-            if !addr.ip().is_unspecified() && addr.port() > 0 {
-                return Some(addr);
+    }
+    if targets.is_empty() {
+        return None;
+    }
+
+    let retransmit_step = Duration::from_millis(120);
+    let mut recv_buf = [0u8; 1500];
+    while Instant::now() < deadline {
+        for (addr, _, req) in &targets {
+            let _ = socket.send_to(req, *addr).await;
+        }
+        let step_deadline = (Instant::now() + retransmit_step).min(deadline);
+        loop {
+            let rem = step_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, socket.recv_from(&mut recv_buf)).await {
+                Ok(Ok((n, from))) => {
+                    for (addr, tx_id, _) in &targets {
+                        if *addr == from {
+                            if let Some(mapped) = parse_binding_response(&recv_buf[..n], tx_id) {
+                                if !mapped.ip().is_unspecified() && mapped.port() > 0 {
+                                    return Some(mapped);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Err(_)) => return None,
+                Err(_) => break,
             }
         }
     }
@@ -282,6 +337,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(observed, cli_addr);
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn parallel_stun_bypasses_blackhole_primary_server() {
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+
+        let good_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let good_addr = good_srv.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let (n, peer) = good_srv.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, STUN_HEADER_LEN);
+            let tx: [u8; 12] = buf[8..20].try_into().unwrap();
+            let resp = encode_xor_response(tx, peer);
+            good_srv.send_to(&resp, peer).await.unwrap();
+        });
+
+        let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cli_addr = cli.local_addr().unwrap();
+        let started = Instant::now();
+        let observed = discover_reflexive_from_any(
+            &cli,
+            &[blackhole_addr.to_string(), good_addr.to_string()],
+            Duration::from_millis(500),
+        )
+        .await;
+        assert_eq!(observed, Some(cli_addr));
+        assert!(started.elapsed() < Duration::from_millis(200));
         srv_task.await.unwrap();
     }
 }

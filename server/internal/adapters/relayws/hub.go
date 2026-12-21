@@ -17,8 +17,10 @@ import (
 )
 
 const (
-	writeTimeout   = 5 * time.Second
-	maxRelayPacket = 4 * 1024 * 1024 // 4 MiB max opaque ciphertext frame
+	writeTimeout        = 10 * time.Second
+	defaultPingInterval = 15 * time.Second
+	defaultPongWait     = 45 * time.Second
+	maxRelayPacket      = 4 * 1024 * 1024 // 4 MiB max opaque ciphertext frame
 )
 
 type relayConn struct {
@@ -43,6 +45,13 @@ func (c *relayConn) sendBinary(raw []byte) error {
 	defer c.writeMu.Unlock()
 	_ = c.ws.SetWriteDeadline(time.Now().Add(writeTimeout))
 	return c.ws.WriteMessage(websocket.BinaryMessage, raw)
+}
+
+func (c *relayConn) sendPing() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_ = c.ws.SetWriteDeadline(time.Now().Add(writeTimeout))
+	return c.ws.WriteMessage(websocket.PingMessage, nil)
 }
 
 type sessionPair struct {
@@ -100,6 +109,8 @@ func (b *byteLimiter) wait(n int) {
 type Hub struct {
 	verifyKey       ed25519.PublicKey
 	pairWaitTimeout time.Duration
+	pingInterval    time.Duration
+	pongWait        time.Duration
 	maxBytesPerSec  int64
 	logger          *slog.Logger
 	msgSeq          atomic.Uint64
@@ -125,6 +136,8 @@ func NewHub(verifyKey ed25519.PublicKey, pairWaitTimeout time.Duration, maxBytes
 	return &Hub{
 		verifyKey:       verifyKey,
 		pairWaitTimeout: pairWaitTimeout,
+		pingInterval:    defaultPingInterval,
+		pongWait:        defaultPongWait,
 		maxBytesPerSec:  maxBytesPerSec,
 		logger:          logger,
 		now:             time.Now,
@@ -233,8 +246,36 @@ func (h *Hub) handleConn(ws *websocket.Conn) {
 		return
 	}
 
-	// Clear read deadline for paired relay forwarding loop
-	_ = ws.SetReadDeadline(time.Time{})
+	// Enable Ping/Pong keepalive for paired relay forwarding loop
+	pongWait := h.pongWait
+	if pongWait <= 0 {
+		pongWait = defaultPongWait
+	}
+	pingInterval := h.pingInterval
+	if pingInterval <= 0 {
+		pingInterval = defaultPingInterval
+	}
+	_ = ws.SetReadDeadline(time.Now().Add(pongWait))
+	ws.SetPongHandler(func(string) error {
+		return ws.SetReadDeadline(time.Now().Add(pongWait))
+	})
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		ticker := time.NewTicker(pingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := conn.sendPing(); err != nil {
+					_ = ws.Close()
+					return
+				}
+			}
+		}
+	}()
 	limiter := newByteLimiter(h.maxBytesPerSec)
 
 	for {
@@ -242,6 +283,7 @@ func (h *Hub) handleConn(ws *websocket.Conn) {
 		if readErr != nil {
 			return
 		}
+		_ = ws.SetReadDeadline(time.Now().Add(pongWait))
 		if mType != websocket.BinaryMessage {
 			continue
 		}

@@ -622,6 +622,76 @@ describe("NovaDesk UI", () => {
     expect((await bridge.getSnapshot()).host_auth.unattended.enabled).toBe(false);
   });
 
+  it("shows unattended readiness warnings and toggles start minimized", async () => {
+    const user = userEvent.setup();
+    const { bridge } = createTestBridge(true);
+    vi.spyOn(bridge, "presenceServiceStatus").mockResolvedValue("not_installed");
+    vi.spyOn(bridge, "waylandPortalStatus").mockResolvedValue({
+      is_wayland: true,
+      control_token_saved: false,
+      view_token_saved: true,
+    });
+    const preauth = vi.spyOn(bridge, "preauthorizeWayland").mockResolvedValue({
+      is_wayland: true,
+      control_token_saved: true,
+      view_token_saved: true,
+    });
+    render(<App bridge={bridge} initialLocale="en-US" />);
+    await user.click(await screen.findByRole("button", { name: "Server & Settings" }));
+    const minToggle = await screen.findByLabelText("Start minimized to system tray");
+    expect(minToggle).not.toBeChecked();
+    await user.click(minToggle);
+    expect((await bridge.getSnapshot()).start_minimized).toBe(true);
+
+    await user.click(screen.getByLabelText("Unattended access"));
+    expect(await screen.findByText(/no permanent password or trusted device/i)).toBeInTheDocument();
+    expect(screen.getByText("Not installed")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Authorize control" }));
+    expect(preauth).toHaveBeenCalledWith("control");
+  });
+
+  it("allows trusting a connected controller from the host session view", async () => {
+    const user = userEvent.setup();
+    const harness = createTestBridge(true);
+    const pin = "ab".repeat(32);
+    const orig = harness.bridge.getSnapshot.bind(harness.bridge);
+    const origAccept = harness.bridge.acceptCall.bind(harness.bridge);
+    const origSub = harness.bridge.subscribe.bind(harness.bridge);
+    const withPeer = <T extends { host_auth: { known_peers: Record<string, string> } }>(s: T): T => ({
+      ...s,
+      host_auth: { ...s.host_auth, known_peers: { "555666777": pin } },
+    });
+    vi.spyOn(harness.bridge, "getSnapshot").mockImplementation(async () => withPeer(await orig()));
+    vi.spyOn(harness.bridge, "acceptCall").mockImplementation(async (sid, sc) => withPeer(await origAccept(sid, sc)));
+    vi.spyOn(harness.bridge, "subscribe").mockImplementation((cb) => origSub((s) => cb(withPeer(s))));
+    const trustSpy = vi.spyOn(harness.bridge, "trustPeer").mockResolvedValue(withPeer(await orig()));
+    render(<App bridge={harness.bridge} initialLocale="en-US" />);
+    await screen.findByRole("button", { name: "Server & Settings" });
+    act(() => harness.pushIncomingCall("555666777", "control"));
+    await user.click(await screen.findByRole("button", { name: "Allow Control" }));
+    const trustBtn = await screen.findByRole("button", { name: "Trust this device" });
+    await user.click(trustBtn);
+    expect(trustSpy).toHaveBeenCalledWith("555666777", true);
+  });
+
+  it("triggers immediate signal reconnect when browser comes back online while offline", async () => {
+    const harness = createTestBridge(true);
+    const reconnectSpy = vi.spyOn(harness.bridge, "reconnectSignal");
+    render(<App bridge={harness.bridge} initialLocale="en-US" />);
+    await screen.findByRole("button", { name: "Server & Settings" });
+
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    expect(reconnectSpy).not.toHaveBeenCalled();
+
+    act(() => harness.pushOnlineState(false));
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    expect(reconnectSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("supports one-time/permanent password connections, OTP controls, and rejection messages", async () => {
     const user = userEvent.setup();
     const harness = createTestBridge(true);

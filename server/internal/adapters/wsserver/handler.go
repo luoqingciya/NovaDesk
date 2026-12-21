@@ -43,6 +43,13 @@ func (c *clientConn) sendEnvelope(env *protocolv1.Envelope) error {
 	return c.ws.WriteMessage(websocket.BinaryMessage, raw)
 }
 
+func (c *clientConn) sendPing() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_ = c.ws.SetWriteDeadline(time.Now().Add(writeTimeout))
+	return c.ws.WriteMessage(websocket.PingMessage, nil)
+}
+
 type voucherIssuer struct {
 	priv       ed25519.PrivateKey
 	relayURL   string
@@ -163,6 +170,9 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 			return
 		}
 		for _, rec := range ended {
+			if deviceID == rec.CalleeID {
+				h.allowDesktopWait(rec)
+			}
 			peerID := rec.CallerID
 			if peerID == deviceID {
 				peerID = rec.CalleeID
@@ -178,11 +188,36 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 		}
 	}()
 
+	pongWait := max(h.svc.LeaseTTL()*2, 45*time.Second)
+	pingInterval := max(h.svc.LeaseTTL()/2, 15*time.Second)
+	_ = conn.ws.SetReadDeadline(time.Now().Add(pongWait))
+	conn.ws.SetPongHandler(func(string) error {
+		return conn.ws.SetReadDeadline(time.Now().Add(pongWait))
+	})
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		ticker := time.NewTicker(pingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := conn.sendPing(); err != nil {
+					_ = conn.ws.Close()
+					return
+				}
+			}
+		}
+	}()
+
 	for {
 		msgType, raw, err := conn.ws.ReadMessage()
 		if err != nil {
 			return
 		}
+		_ = conn.ws.SetReadDeadline(time.Now().Add(pongWait))
 		if msgType != websocket.BinaryMessage {
 			_ = conn.sendEnvelope(h.errorNotice("", "", "unsupported_frame", "binary protobuf frame required"))
 			continue
@@ -392,7 +427,7 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, resp.SessionId, mapDomainErrorCode(respErr), respErr.Error()))
 				continue
 			}
-			if decision == domain.DecisionReject && resp.Reason == "desktop_unavailable" {
+			if decision == domain.DecisionReject && (resp.Reason == "desktop_unavailable" || resp.Reason == "device_busy_or_controller_only") {
 				h.allowDesktopWait(rec)
 			}
 			var calleePubKey []byte
@@ -431,7 +466,7 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, end.SessionId, mapDomainErrorCode(endErr), endErr.Error()))
 				continue
 			}
-			if deviceID == rec.CalleeID && end.Detail == "desktop_unavailable" {
+			if deviceID == rec.CalleeID && (end.Detail == "desktop_unavailable" || end.Reason == protocolv1.EndReason_END_REASON_TIMEOUT) {
 				h.allowDesktopWait(rec)
 			}
 			peerID := rec.CallerID

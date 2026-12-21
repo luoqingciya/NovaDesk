@@ -9,11 +9,17 @@ pub enum Desktop {
 
 impl Desktop {
     pub async fn probe() -> Self {
-        match tokio::time::timeout(Duration::from_millis(750), active()).await {
-            Ok(Some(true)) => Self::Ready,
-            Ok(Some(false)) => Self::Unavailable,
-            _ => Self::Unknown,
+        for attempt in 0..2 {
+            match tokio::time::timeout(Duration::from_millis(750), active()).await {
+                Ok(Some(true)) => return Self::Ready,
+                Ok(Some(false)) => return Self::Unavailable,
+                _ if attempt == 0 => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                _ => {}
+            }
         }
+        Self::Unknown
     }
 
     // Manual approval is still possible on desktops without a session monitor.
