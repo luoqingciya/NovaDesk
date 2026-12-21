@@ -6,18 +6,108 @@ use novadesk_host::HostInputInjector;
 use novadesk_media::codec::FrameSource;
 use novadesk_media::RawFrame;
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::time::{SystemTime, UNIX_EPOCH};
 use x11rb::connection::Connection;
+use x11rb::protocol::shm::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
 use x11rb::protocol::xtest;
 use x11rb::rust_connection::RustConnection;
 
-/// Captures frames from the X11 root window via `GetImage` (`ZPixmap`).
+const IPC_PRIVATE: i32 = 0;
+const IPC_CREAT: i32 = 0o1000;
+const IPC_RMID: i32 = 0;
+
+extern "C" {
+    fn shmget(key: i32, size: usize, shmflg: i32) -> i32;
+    fn shmat(shmid: i32, shmaddr: *const c_void, shmflg: i32) -> *mut c_void;
+    fn shmdt(shmaddr: *const c_void) -> i32;
+    fn shmctl(shmid: i32, cmd: i32, buf: *mut c_void) -> i32;
+}
+
+struct ShmCapture {
+    seg: u32,
+    ptr: *mut u8,
+    size: usize,
+    width: u16,
+    height: u16,
+}
+
+// Safety: `ptr` points to a SysV shared memory segment owned exclusively by this
+// `ShmCapture` instance and accessed only through `&mut self`.
+unsafe impl Send for ShmCapture {}
+
+impl ShmCapture {
+    fn create(conn: &RustConnection, width: u16, height: u16) -> Option<Self> {
+        let size = usize::from(width)
+            .checked_mul(usize::from(height))?
+            .checked_mul(4)?;
+        if size == 0 {
+            return None;
+        }
+        let shmid = unsafe { shmget(IPC_PRIVATE, size, IPC_CREAT | 0o600) };
+        if shmid < 0 {
+            return None;
+        }
+        let raw = unsafe { shmat(shmid, std::ptr::null(), 0) };
+        if raw.is_null() || raw as isize == -1 {
+            unsafe {
+                shmctl(shmid, IPC_RMID, std::ptr::null_mut());
+            }
+            return None;
+        }
+        let seg = conn.generate_id().ok()?;
+        let attach_ok = shm::attach(conn, seg, shmid as u32, false)
+            .ok()
+            .and_then(|cookie| cookie.check().ok())
+            .is_some();
+        // Mark segment for removal immediately so the kernel reclaims it even on crash.
+        unsafe {
+            shmctl(shmid, IPC_RMID, std::ptr::null_mut());
+        }
+        if !attach_ok {
+            unsafe {
+                shmdt(raw);
+            }
+            return None;
+        }
+        Some(Self {
+            seg,
+            ptr: raw.cast::<u8>(),
+            size,
+            width,
+            height,
+        })
+    }
+
+    fn detach(&mut self, conn: &RustConnection) {
+        if self.seg != 0 {
+            let _ = shm::detach(conn, self.seg);
+            self.seg = 0;
+        }
+    }
+}
+
+impl Drop for ShmCapture {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                shmdt(self.ptr.cast::<c_void>());
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Captures frames from the X11 root window via MIT-SHM `ShmGetImage`, falling
+/// back transparently to `GetImage` (`ZPixmap`) when SHM is unavailable.
 pub struct X11LiveCapture {
     conn: RustConnection,
     root: u32,
     width: u16,
     height: u16,
+    shm_supported: bool,
+    shm: Option<ShmCapture>,
     active: bool,
 }
 
@@ -33,13 +123,67 @@ impl X11LiveCapture {
         let root = screen.root;
         let width = screen.width_in_pixels;
         let height = screen.height_in_pixels;
+        let shm_supported = conn
+            .shm_query_version()
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some();
         Ok(Self {
             conn,
             root,
             width,
             height,
+            shm_supported,
+            shm: None,
             active: true,
         })
+    }
+
+    fn try_capture_shm(&mut self, width: u16, height: u16) -> Option<Vec<u8>> {
+        if !self.shm_supported {
+            return None;
+        }
+        let needs_alloc = self
+            .shm
+            .as_ref()
+            .is_none_or(|s| s.width != width || s.height != height);
+        if needs_alloc {
+            if let Some(mut old) = self.shm.take() {
+                old.detach(&self.conn);
+            }
+            self.shm = ShmCapture::create(&self.conn, width, height);
+            if self.shm.is_none() {
+                self.shm_supported = false;
+                return None;
+            }
+        }
+        let seg = self.shm.as_ref()?;
+        let reply = self
+            .conn
+            .shm_get_image(
+                self.root,
+                0,
+                0,
+                width,
+                height,
+                !0,
+                ImageFormat::Z_PIXMAP.into(),
+                seg.seg,
+                0,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        let expected = usize::from(width) * usize::from(height) * 4;
+        if (reply.size as usize) < expected || seg.size < expected {
+            return None;
+        }
+        let mut data = unsafe { std::slice::from_raw_parts(seg.ptr, expected) }.to_vec();
+        let (pixels, _) = data.as_chunks_mut::<4>();
+        for px in pixels {
+            px[3] = 255;
+        }
+        Some(data)
     }
 
     pub fn topology(&self) -> DisplayTopology {
@@ -61,6 +205,14 @@ impl X11LiveCapture {
     }
 }
 
+impl Drop for X11LiveCapture {
+    fn drop(&mut self) {
+        if let Some(mut seg) = self.shm.take() {
+            seg.detach(&self.conn);
+        }
+    }
+}
+
 impl FrameSource for X11LiveCapture {
     fn capture_frame(&mut self) -> Result<RawFrame, String> {
         if !self.active {
@@ -75,37 +227,42 @@ impl FrameSource for X11LiveCapture {
         self.width = geom.width;
         self.height = geom.height;
 
-        let reply = self
-            .conn
-            .get_image(
-                ImageFormat::Z_PIXMAP,
-                self.root,
-                0,
-                0,
-                self.width,
-                self.height,
-                !0,
-            )
-            .map_err(|e| format!("X11 get_image failed: {e}"))?
-            .reply()
-            .map_err(|e| format!("X11 get_image reply failed: {e}"))?;
+        let data = if let Some(shm_data) = self.try_capture_shm(self.width, self.height) {
+            shm_data
+        } else {
+            let reply = self
+                .conn
+                .get_image(
+                    ImageFormat::Z_PIXMAP,
+                    self.root,
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    !0,
+                )
+                .map_err(|e| format!("X11 get_image failed: {e}"))?
+                .reply()
+                .map_err(|e| format!("X11 get_image reply failed: {e}"))?;
 
-        let mut data = reply.data;
-        let expected = usize::from(self.width) * usize::from(self.height) * 4;
-        if data.len() < expected {
-            return Err(format!(
-                "unexpected X11 image depth {} ({} bytes < {})",
-                reply.depth,
-                data.len(),
-                expected
-            ));
-        }
-        data.truncate(expected);
-        // X11 ZPixmap at 24/32bpp is BGRX/BGRA little-endian; force alpha to 255.
-        let (pixels, _) = data.as_chunks_mut::<4>();
-        for px in pixels {
-            px[3] = 255;
-        }
+            let mut data = reply.data;
+            let expected = usize::from(self.width) * usize::from(self.height) * 4;
+            if data.len() < expected {
+                return Err(format!(
+                    "unexpected X11 image depth {} ({} bytes < {})",
+                    reply.depth,
+                    data.len(),
+                    expected
+                ));
+            }
+            data.truncate(expected);
+            // X11 ZPixmap at 24/32bpp is BGRX/BGRA little-endian; force alpha to 255.
+            let (pixels, _) = data.as_chunks_mut::<4>();
+            for px in pixels {
+                px[3] = 255;
+            }
+            data
+        };
 
         let pts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)

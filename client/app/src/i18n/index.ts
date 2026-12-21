@@ -14,7 +14,7 @@ import type {
 export type Locale = "zh-CN" | "en-US";
 
 export const LOCALE_STORAGE_KEY = "novadesk.locale";
-const APP_VERSION_LABEL = `v${typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.1.0-Alpha.3"}`;
+const APP_VERSION_LABEL = `v${typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.1.0-Beta.1"}`;
 
 export function detectInitialLocale(explicit?: Locale): Locale {
   if (explicit === "zh-CN" || explicit === "en-US") {
@@ -272,12 +272,29 @@ export interface Messages {
   peerPasswordHint: string;
   hostAuthHeading: string;
   loginStartup: string;
+  startMinimized: string;
   unattended: string;
   unattendedHelp: string;
   autoControl: string;
   trustedPeers: string;
   trustedHelp: string;
   trustDisabled: string;
+  unattendedReadinessTitle: string;
+  presenceServiceLabel: string;
+  presenceStatusText: (s: string) => string;
+  presenceInstallHint: string;
+  presenceRefreshBtn: string;
+  unattendedNoCredentialWarn: string;
+  unattendedRequirePwNoPermWarn: string;
+  waylandPortalTitle: string;
+  waylandTokenReady: string;
+  waylandTokenMissing: string;
+  waylandPreauthControlBtn: string;
+  waylandPreauthViewBtn: string;
+  waylandClearTokensBtn: string;
+  trustThisDeviceBtn: string;
+  untrustThisDeviceBtn: string;
+  trustedBadge: string;
   hostAuthDesc: string;
   enableOtpLabel: string;
   requirePwLabel: string;
@@ -620,6 +637,15 @@ export function formatLogEntry(entry: string, locale: Locale): string {
   if ((m = entry.match(/^Close to tray -> (true|false)$/))) {
     return `关闭窗口驻留托盘：${m[1] === "true" ? "开启" : "关闭"}`;
   }
+  if ((m = entry.match(/^Start minimized -> (true|false)$/))) {
+    return `启动时最小化到托盘：${m[1] === "true" ? "开启" : "关闭"}`;
+  }
+  if ((m = entry.match(/^Pre-authorized Wayland portal \(([^)]+)\)$/))) {
+    return `已预授权 Wayland 屏幕共享（${translateLogToken(m[1], LOG_SCOPE_ZH)}）`;
+  }
+  if (entry === "Cleared saved Wayland portal tokens") {
+    return "已清除已保存的 Wayland 共享令牌";
+  }
   if ((m = entry.match(/^Locale -> (.+)$/))) {
     const label = m[1] === "zh-CN" ? "简体中文" : m[1] === "en-US" ? "English" : m[1];
     return `界面语言已切换：${label}`;
@@ -951,12 +977,42 @@ export const MESSAGES: Record<Locale, Messages> = {
     peerPasswordHint: "若对端已开启密码验证，输入密码可通过端到端会话摘要直接鉴权连接。",
     hostAuthHeading: "访问密码与安全策略",
     loginStartup: "登录系统后自动启动 NovaDesk",
+    startMinimized: "启动时最小化到系统托盘",
     unattended: "无人值守访问",
     unattendedHelp: "密码验证通过或信任设备免密连接时自动接听。关闭后每次都需本机确认。",
     autoControl: "允许无人值守远程控制（关闭时仅查看）",
     trustedPeers: "信任设备免密访问",
     trustedHelp: "仅勾选已核对身份的设备。成功连接后设备会出现在这里。取消勾选并保存即可撤销。",
     trustDisabled: "已要求密码，信任设备也需输入密码。",
+    unattendedReadinessTitle: "无人值守就绪状态",
+    presenceServiceLabel: "登录前在线服务",
+    presenceStatusText: (s) => {
+      switch (s) {
+        case "running":
+          return "运行中";
+        case "stopped":
+          return "已启用但未运行";
+        case "disabled":
+          return "已安装未启用";
+        case "not_installed":
+          return "未安装";
+        default:
+          return "无法检测";
+      }
+    },
+    presenceInstallHint: "如需在登录系统前显示在线状态，请运行安装包内 presence 目录的管理脚本。",
+    presenceRefreshBtn: "刷新状态",
+    unattendedNoCredentialWarn: "已开启无人值守，但尚未设置长期密码或信任设备，远端仍需本机确认。",
+    unattendedRequirePwNoPermWarn: "已要求仅允许密码连接但未设置长期密码，请设置长期密码或启用一次性密码。",
+    waylandPortalTitle: "Wayland 屏幕共享预授权",
+    waylandTokenReady: "已保存",
+    waylandTokenMissing: "未授权",
+    waylandPreauthControlBtn: "预授权远程控制",
+    waylandPreauthViewBtn: "预授权仅查看",
+    waylandClearTokensBtn: "清除授权令牌",
+    trustThisDeviceBtn: "设为信任设备",
+    untrustThisDeviceBtn: "取消信任",
+    trustedBadge: "已信任",
     hostAuthDesc: "一次性密码每次用后自动轮换；长期密码仅本地派生保存。",
     enableOtpLabel: "启用 6 位一次性密码",
     requirePwLabel: "仅允许密码连接",
@@ -1240,12 +1296,42 @@ export const MESSAGES: Record<Locale, Messages> = {
     peerPasswordHint: "Verified via a session-bound cryptographic proof; plaintext is never sent over signaling.",
     hostAuthHeading: "Access Passwords & Security Policy",
     loginStartup: "Start NovaDesk at sign-in",
+    startMinimized: "Start minimized to system tray",
     unattended: "Unattended access",
     unattendedHelp: "Automatically accept valid passwords or trusted devices. When off, every call needs local approval.",
     autoControl: "Allow unattended control (otherwise view only)",
     trustedPeers: "Passwordless access for trusted devices",
     trustedHelp: "Only select devices you verified. Devices appear after a successful connection. Uncheck and save to revoke.",
     trustDisabled: "Password required even for trusted devices.",
+    unattendedReadinessTitle: "Unattended readiness",
+    presenceServiceLabel: "Pre-login presence service",
+    presenceStatusText: (s) => {
+      switch (s) {
+        case "running":
+          return "Running";
+        case "stopped":
+          return "Enabled but stopped";
+        case "disabled":
+          return "Installed (disabled)";
+        case "not_installed":
+          return "Not installed";
+        default:
+          return "Unavailable";
+      }
+    },
+    presenceInstallHint: "To show online status before sign-in, install the service from the bundled presence folder.",
+    presenceRefreshBtn: "Refresh",
+    unattendedNoCredentialWarn: "Unattended access is on, but no permanent password or trusted device is configured yet.",
+    unattendedRequirePwNoPermWarn: "Password-only mode is on without a permanent password. Set one for reliable unattended access.",
+    waylandPortalTitle: "Wayland screen-share pre-authorization",
+    waylandTokenReady: "Saved",
+    waylandTokenMissing: "Not authorized",
+    waylandPreauthControlBtn: "Authorize control",
+    waylandPreauthViewBtn: "Authorize view-only",
+    waylandClearTokensBtn: "Clear tokens",
+    trustThisDeviceBtn: "Trust this device",
+    untrustThisDeviceBtn: "Remove trust",
+    trustedBadge: "Trusted",
     hostAuthDesc: "OTP rotates per use; permanent passwords store only a derived key.",
     enableOtpLabel: "Enable 6-character one-time password",
     requirePwLabel: "Require password for incoming connections (block promptless calls)",

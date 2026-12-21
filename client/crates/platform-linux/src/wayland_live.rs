@@ -296,26 +296,19 @@ impl WaylandLiveSession {
         Self::open(scope, 1920, 0, restore_store_path, true).await
     }
 
-    async fn open(
+    async fn open_portal_session(
+        conn: &Connection,
         scope: SessionScope,
-        max_width: u32,
-        quality: u8,
-        restore_store_path: Option<PathBuf>,
-        raw_mode: bool,
-    ) -> Result<Self, String> {
-        let conn = Connection::session()
-            .await
-            .map_err(|e| format!("D-Bus session connect failed: {e}"))?;
-
+        restore_store_path: Option<&std::path::Path>,
+    ) -> Result<(OwnedObjectPath, HashMap<String, OwnedValue>, bool), String> {
         let desk_env = DesktopEnvironment::from_xdg_desktop(
             std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
         );
         let local_user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
         let restore_key = RestoreTokenKey::new(local_user, desk_env, scope);
 
-        let mut token_store = restore_store_path
-            .as_ref()
-            .and_then(|p| FileRestoreTokenStore::open(p.clone()).ok());
+        let mut token_store =
+            restore_store_path.and_then(|p| FileRestoreTokenStore::open(p.to_path_buf()).ok());
         let saved_token = token_store.as_ref().and_then(|s| s.get(&restore_key));
 
         let session_iface = portal_session_interface(scope);
@@ -326,7 +319,7 @@ impl WaylandLiveSession {
         create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
 
         let (_code, create_res) =
-            portal_call_with_response(&conn, session_iface, "CreateSession", &(create_opts,))
+            portal_call_with_response(conn, session_iface, "CreateSession", &(create_opts,))
                 .await?;
 
         let session_path_str: String = extract_string(&create_res, "session_handle")
@@ -341,7 +334,7 @@ impl WaylandLiveSession {
             let dev_token = unique_token("nvddev");
             let dev_opts = build_select_devices_opts(&dev_token, true, saved_token.as_deref());
             let (code, _) = match portal_call_with_response(
-                &conn,
+                conn,
                 IFACE_REMOTE_DESKTOP,
                 "SelectDevices",
                 &(&session_path, dev_opts),
@@ -363,7 +356,7 @@ impl WaylandLiveSession {
                         let retry_token = unique_token("nvddevr");
                         let retry_opts = build_select_devices_opts(&retry_token, false, None);
                         portal_call_with_response(
-                            &conn,
+                            conn,
                             IFACE_REMOTE_DESKTOP,
                             "SelectDevices",
                             &(&session_path, retry_opts),
@@ -386,7 +379,7 @@ impl WaylandLiveSession {
         let src_opts =
             build_select_sources_opts(&src_token, scope, true, true, saved_token.as_deref());
         let (src_code, _) = match portal_call_with_response(
-            &conn,
+            conn,
             IFACE_SCREEN_CAST,
             "SelectSources",
             &(&session_path, src_opts),
@@ -400,7 +393,7 @@ impl WaylandLiveSession {
                     let retry_opts =
                         build_select_sources_opts(&retry_token, scope, false, false, None);
                     portal_call_with_response(
-                        &conn,
+                        conn,
                         IFACE_SCREEN_CAST,
                         "SelectSources",
                         &(&session_path, retry_opts),
@@ -420,7 +413,7 @@ impl WaylandLiveSession {
         let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
         start_opts.insert("handle_token", Value::from(start_token.as_str()));
         let (start_code, start_res) = portal_call_with_response(
-            &conn,
+            conn,
             session_iface,
             "Start",
             &(&session_path, "", start_opts),
@@ -435,11 +428,30 @@ impl WaylandLiveSession {
             ));
         }
 
+        let mut token_saved = false;
         if let Some(new_tok) = extract_string(&start_res, "restore_token") {
             if let Some(store) = &mut token_store {
-                let _ = store.put(restore_key, new_tok);
+                if store.put(restore_key, new_tok).is_ok() {
+                    token_saved = true;
+                }
             }
         }
+        Ok((session_path, start_res, token_saved))
+    }
+
+    async fn open(
+        scope: SessionScope,
+        max_width: u32,
+        quality: u8,
+        restore_store_path: Option<PathBuf>,
+        raw_mode: bool,
+    ) -> Result<Self, String> {
+        let conn = Connection::session()
+            .await
+            .map_err(|e| format!("D-Bus session connect failed: {e}"))?;
+
+        let (session_path, start_res, _) =
+            Self::open_portal_session(&conn, scope, restore_store_path.as_deref()).await?;
 
         let (node_id, stream_w, stream_h) = extract_stream_info(&start_res)
             .ok_or_else(|| "Portal Start returned no PipeWire streams".to_string())?;
@@ -958,6 +970,43 @@ fn extract_stream_info(
 }
 
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn has_saved_restore_token(scope: SessionScope, restore_store_path: &std::path::Path) -> bool {
+    let desk_env =
+        DesktopEnvironment::from_xdg_desktop(std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref());
+    let local_user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+    let restore_key = RestoreTokenKey::new(local_user, desk_env, scope);
+    FileRestoreTokenStore::open(restore_store_path.to_path_buf())
+        .ok()
+        .and_then(|s| s.get(&restore_key))
+        .is_some()
+}
+
+pub fn clear_saved_restore_tokens(restore_store_path: &std::path::Path) -> Result<(), String> {
+    let mut store = FileRestoreTokenStore::open(restore_store_path.to_path_buf())?;
+    store.clear_all()
+}
+
+pub async fn preauthorize_portal(
+    scope: SessionScope,
+    restore_store_path: PathBuf,
+) -> Result<bool, String> {
+    let conn = Connection::session()
+        .await
+        .map_err(|e| format!("D-Bus session connect failed: {e}"))?;
+    let (session_path, _start_res, token_saved) =
+        WaylandLiveSession::open_portal_session(&conn, scope, Some(&restore_store_path)).await?;
+    let _ = conn
+        .call_method(
+            Some(PORTAL_BUS),
+            session_path.as_str(),
+            Some(IFACE_SESSION),
+            "Close",
+            &(),
+        )
+        .await;
+    Ok(token_saved)
+}
 
 fn unique_token(prefix: &str) -> String {
     let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);

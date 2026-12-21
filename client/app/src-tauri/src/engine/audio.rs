@@ -138,9 +138,12 @@ impl Audio {
 
 impl AppState {
     pub(super) fn audio_pending(&self) -> bool {
-        self.inner
-            .lock()
-            .map_or(true, |g| g.audio.state() == "requested")
+        self.audio_pending_atomic.load(Ordering::Acquire)
+    }
+
+    fn sync_audio_pending(&self, audio: &Audio) {
+        self.audio_pending_atomic
+            .store(audio.state() == "requested", Ordering::Release);
     }
 
     fn expire_request(self: &Arc<Self>, audio: &mut Audio) {
@@ -162,6 +165,7 @@ impl AppState {
                 }
                 g.audio.stop();
                 g.audio.notify(OFF);
+                app.sync_audio_pending(&g.audio);
             }
             app.emit_snapshot();
         });
@@ -182,6 +186,9 @@ impl AppState {
             let changed = g.audio.receive(role, bytes);
             if changed && g.audio.state() == "requested" {
                 self.expire_request(&mut g.audio);
+            }
+            if changed {
+                self.sync_audio_pending(&g.audio);
             }
             changed
         });
@@ -253,6 +260,7 @@ impl AppState {
             audio.status = Some("live");
             audio.notify(LIVE);
         }
+        self.sync_audio_pending(&g.audio);
         drop(g);
         self.emit_snapshot();
         Ok(())
@@ -355,6 +363,7 @@ impl AppState {
             }
             g.audio.stop();
             g.audio.notify(OFF);
+            self.sync_audio_pending(&g.audio);
         }
         self.emit_snapshot();
     }

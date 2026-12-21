@@ -21,6 +21,10 @@ test("resolveMsiVersion derives numeric pre-release versions for alphanumeric ta
     compatible: false,
     msiVersion: "0.1.0-1",
   });
+  assert.deepEqual(resolveMsiVersion("0.1.0-Beta.1"), {
+    compatible: false,
+    msiVersion: "0.1.0-1",
+  });
   assert.deepEqual(resolveMsiVersion("0.1.0-rc.12"), {
     compatible: false,
     msiVersion: "0.1.0-12",
@@ -39,15 +43,15 @@ test("CLI writes override config file for tauri.conf.json and explicit version o
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "novadesk-msi-test-"));
   try {
     const configPath = path.join(tmpDir, "tauri.conf.json");
-    fs.writeFileSync(configPath, JSON.stringify({ version: "0.1.0-Alpha.11" }));
+    fs.writeFileSync(configPath, JSON.stringify({ version: "0.1.0-Beta.1" }));
     const overridePath = path.join(tmpDir, "tauri.msi.tmp.conf.json");
     const stdout = execFileSync(process.execPath, [SCRIPT_PATH, configPath, overridePath], {
       encoding: "utf8",
     }).trim();
 
-    assert.equal(stdout, "override:0.1.0-11");
+    assert.equal(stdout, "override:0.1.0-1");
     const written = JSON.parse(fs.readFileSync(overridePath, "utf8"));
-    assert.deepEqual(written, { version: "0.1.0-11" });
+    assert.deepEqual(written, { version: "0.1.0-1" });
 
     const explicitOut = path.join(tmpDir, "tauri.msi.explicit.conf.json");
     const explicitStdout = execFileSync(

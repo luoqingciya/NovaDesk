@@ -2,7 +2,7 @@ use crate::signaling::WsStream;
 use crate::TransportError;
 use futures_util::{SinkExt, StreamExt};
 use novadesk_protocol::{decode_and_validate_envelope, encode_envelope, pb, PROTOCOL_VERSION_V1};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 
 pub struct RelayClient;
@@ -19,10 +19,17 @@ impl RelayClient {
         timeout: Duration,
     ) -> Result<WsStream, TransportError> {
         crate::ensure_tls_provider();
+        let deadline = Instant::now() + timeout;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(TransportError::Timeout);
+        }
         // Match direct TCP: small input packets must not wait for a prior ACK.
-        let (mut ws, _) = connect_async_with_config(relay_url, None, true)
-            .await
-            .map_err(|e| TransportError::WebSocket(e.to_string()))?;
+        let (mut ws, _) =
+            tokio::time::timeout(rem, connect_async_with_config(relay_url, None, true))
+                .await
+                .map_err(|_| TransportError::Timeout)?
+                .map_err(|e| TransportError::WebSocket(e.to_string()))?;
 
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -43,11 +50,20 @@ impl RelayClient {
             )),
         };
         let raw = encode_envelope(&auth);
-        ws.send(Message::Binary(raw.into()))
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(TransportError::Timeout);
+        }
+        tokio::time::timeout(rem, ws.send(Message::Binary(raw.into())))
             .await
+            .map_err(|_| TransportError::Timeout)?
             .map_err(|e| TransportError::WebSocket(e.to_string()))?;
 
-        let resp_env = tokio::time::timeout(timeout, async {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(TransportError::Timeout);
+        }
+        let resp_env = tokio::time::timeout(rem, async {
             while let Some(item) = ws.next().await {
                 let msg = item.map_err(|e| TransportError::WebSocket(e.to_string()))?;
                 match msg {
@@ -80,5 +96,36 @@ impl RelayClient {
                 "expected RelayAuthResponse".to_string(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn connect_and_pair_times_out_against_silent_tcp_blackhole() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let _accepted = listener.accept().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let started = Instant::now();
+        let url = format!("ws://{addr}/ws/relay/v1");
+        let res = RelayClient::connect_and_pair(
+            &url,
+            "sess-timeout",
+            "123456789",
+            "controller",
+            "tok",
+            Duration::from_millis(180),
+        )
+        .await;
+        assert!(matches!(res, Err(TransportError::Timeout)));
+        assert!(started.elapsed() < Duration::from_millis(600));
+        accept_task.abort();
     }
 }

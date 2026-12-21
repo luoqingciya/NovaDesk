@@ -9,7 +9,7 @@ import {
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { flushSync } from "react-dom";
 import appIcon from "./assets/novadesk-icon.png";
-import { createClientBridge, isValidDeviceId, type ClientBridge } from "./api/clientBridge";
+import { createClientBridge, isValidDeviceId, type ClientBridge, type PresenceServiceStatus, type WaylandPortalStatus } from "./api/clientBridge";
 import { MobileDevices, phoneLabels } from "./components/MobileDevices";
 import { DeviceLibrary, formatGroupedDeviceId } from "./components/DeviceLibrary";
 import { useAppearance } from "./components/useAppearance";
@@ -105,6 +105,8 @@ export function App({
   const [copiedOtp, setCopiedOtp] = useState(false);
   const [copiedBundle, setCopiedBundle] = useState(false);
   const [startup, setStartup] = useState<boolean | null>(null);
+  const [presenceStatus, setPresenceStatus] = useState<PresenceServiceStatus>("unavailable");
+  const [waylandStatus, setWaylandStatus] = useState<WaylandPortalStatus | null>(null);
   const [policyDraft, setPolicyDraft] = useState<Unattended | null>(null);
   const [otpEnabledDraft, setOtpEnabledDraft] = useState(true);
   const [requirePwDraft, setRequirePwDraft] = useState(false);
@@ -213,6 +215,8 @@ export function App({
           setSnapshot(snap);
           if (snap.capabilities.can_host) {
             void bridge.loginStartup().then(setStartup).catch((err) => setError(String(err)));
+            void bridge.presenceServiceStatus().then(setPresenceStatus).catch(() => setPresenceStatus("unavailable"));
+            void bridge.waylandPortalStatus().then(setWaylandStatus).catch(() => setWaylandStatus(null));
           }
           setServerUrlInput(snap.signal_url);
           setLocalIdInput(snap.local_device_id);
@@ -251,6 +255,18 @@ export function App({
   const sessionKind = snapshot?.session.kind ?? null;
   const sessionRole =
     snapshot?.session.kind === "active" ? snapshot.session.role : null;
+  const onlineRef = useRef(false);
+  onlineRef.current = snapshot?.online ?? false;
+
+  useEffect(() => {
+    const onBrowserOnline = () => {
+      if (!onlineRef.current) {
+        void bridge.reconnectSignal().catch(() => {});
+      }
+    };
+    window.addEventListener("online", onBrowserOnline);
+    return () => window.removeEventListener("online", onBrowserOnline);
+  }, [bridge]);
 
   useEffect(() => {
     if (!sessionKind || !platformKind) {
@@ -380,7 +396,7 @@ export function App({
   }
 
   const needsDesktop = snapshot.last_reject_reason === "desktop_not_ready" || snapshot.last_reject_reason === "desktop_unavailable";
-  const canWait = needsDesktop || snapshot.last_reject_reason === "device_offline";
+  const canWait = needsDesktop || snapshot.last_reject_reason === "device_offline" || snapshot.last_reject_reason === "device_busy_or_controller_only";
   const passwordRejected = snapshot.last_reject_reason === "invalid_password" ||
     snapshot.last_reject_reason === "password_required";
   const networkDirty = serverUrlInput !== snapshot.signal_url || localIdInput !== snapshot.local_device_id;
@@ -1124,6 +1140,18 @@ export function App({
                         <h3>{t.hostSharingHeading(session.peer_id)}</h3>
                         <p>{t.hostSharingDesc(session.input_enabled)}</p>
                         <div className="actions" style={{ justifyContent: "center" }}>
+                          {snapshot.host_auth.known_peers[session.peer_id] && (() => {
+                            const pin = snapshot.host_auth.known_peers[session.peer_id];
+                            const isTrusted = snapshot.host_auth.unattended.trusted[session.peer_id] === pin;
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => void runAction(() => bridge.trustPeer(session.peer_id, !isTrusted))}
+                              >
+                                {isTrusted ? t.untrustThisDeviceBtn : t.trustThisDeviceBtn}
+                              </button>
+                            );
+                          })()}
                           {session.granted_scope === "control" && (
                             <button
                               type="button"
@@ -1277,6 +1305,12 @@ export function App({
                                     .catch((err) => setError(String(err))).finally(() => setSaving(false));
                                 }} />
                             </label>
+                            <label className="uu-setting-row">
+                              <span className="uu-setting-title">{t.startMinimized}</span>
+                              <input type="checkbox" className="uu-switch" checked={snapshot.start_minimized ?? false}
+                                disabled={saving}
+                                onChange={(e) => void runAction(() => bridge.setStartMinimized(e.target.checked))} />
+                            </label>
                             <div className="uu-setting-row">
                               <div className="uu-setting-row-main">
                                 <span className="uu-setting-row-icon" aria-hidden="true">
@@ -1387,31 +1421,91 @@ export function App({
                             onChange={(e) => setPolicyDraft({ ...policy, enabled: e.target.checked })} />
                         </div>
                         {policy.enabled && (
-                          <label className="uu-setting-row">
-                            <span className="uu-setting-title">{t.autoControl}</span>
-                            <input type="checkbox" className="uu-switch" disabled={saving}
-                              checked={policy.allow_control}
-                              onChange={(e) => setPolicyDraft({ ...policy, allow_control: e.target.checked })} />
-                          </label>
+                          <>
+                            <label className="uu-setting-row">
+                              <span className="uu-setting-title">{t.autoControl}</span>
+                              <input type="checkbox" className="uu-switch" disabled={saving}
+                                checked={policy.allow_control}
+                                onChange={(e) => setPolicyDraft({ ...policy, allow_control: e.target.checked })} />
+                            </label>
+                            <div className="uu-setting-row uu-setting-row-stackable">
+                              <div className="uu-setting-row-label">
+                                <strong className="uu-setting-title">{t.unattendedReadinessTitle}</strong>
+                                <span className="uu-device-sub">
+                                  {t.presenceServiceLabel} · <strong>{t.presenceStatusText(presenceStatus)}</strong>
+                                </span>
+                                {presenceStatus === "not_installed" && (
+                                  <span className="uu-device-sub">{t.presenceInstallHint}</span>
+                                )}
+                                {requirePwDraft && !snapshot.host_auth.has_permanent_password && !permanentPwInput.trim() && (
+                                  <span className="uu-device-sub" role="alert">{t.unattendedRequirePwNoPermWarn}</span>
+                                )}
+                                {!requirePwDraft && !snapshot.host_auth.has_permanent_password && !permanentPwInput.trim() && Object.keys(policy.trusted).length === 0 && (
+                                  <span className="uu-device-sub" role="alert">{t.unattendedNoCredentialWarn}</span>
+                                )}
+                              </div>
+                              <div className="actions">
+                                <button type="button" onClick={() => {
+                                  void bridge.presenceServiceStatus().then(setPresenceStatus).catch(() => setPresenceStatus("unavailable"));
+                                  void bridge.waylandPortalStatus().then(setWaylandStatus).catch(() => setWaylandStatus(null));
+                                }}>{t.presenceRefreshBtn}</button>
+                              </div>
+                            </div>
+                            {waylandStatus?.is_wayland && (
+                              <div className="uu-setting-row uu-setting-row-stackable">
+                                <div className="uu-setting-row-label">
+                                  <strong className="uu-setting-title">{t.waylandPortalTitle}</strong>
+                                  <span className="uu-device-sub">
+                                    {t.controlMode}: {waylandStatus.control_token_saved ? t.waylandTokenReady : t.waylandTokenMissing}
+                                    {" · "}
+                                    {t.requestViewOnlyBtn}: {waylandStatus.view_token_saved ? t.waylandTokenReady : t.waylandTokenMissing}
+                                  </span>
+                                </div>
+                                <div className="actions">
+                                  <button type="button" disabled={saving} onClick={() => {
+                                    setSaving(true);
+                                    void bridge.preauthorizeWayland("control").then(setWaylandStatus)
+                                      .catch((err) => setError(String(err))).finally(() => setSaving(false));
+                                  }}>{t.waylandPreauthControlBtn}</button>
+                                  <button type="button" disabled={saving} onClick={() => {
+                                    setSaving(true);
+                                    void bridge.preauthorizeWayland("view_only").then(setWaylandStatus)
+                                      .catch((err) => setError(String(err))).finally(() => setSaving(false));
+                                  }}>{t.waylandPreauthViewBtn}</button>
+                                  {(waylandStatus.control_token_saved || waylandStatus.view_token_saved) && (
+                                    <button type="button" disabled={saving} onClick={() => {
+                                      setSaving(true);
+                                      void bridge.clearWaylandTokens().then(setWaylandStatus)
+                                        .catch((err) => setError(String(err))).finally(() => setSaving(false));
+                                    }}>{t.waylandClearTokensBtn}</button>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </>
                         )}
                         {(policy.enabled || Object.keys(policy.trusted).length > 0) && (
                           <div className="uu-setting-row">
                             <div className="uu-setting-row-label">
                               <strong className="uu-setting-title">{t.trustedPeers}</strong>
                               <span className="uu-device-sub">{requirePwDraft ? t.trustDisabled : t.trustedHelp}</span>
-                              {Object.entries({ ...snapshot.host_auth.known_peers, ...policy.trusted }).map(([id, pin]) => (
-                                <label key={id} title={pin}>
-                                  <input type="checkbox" checked={policy.trusted[id] === pin}
-                                    disabled={saving || ((!policy.enabled || requirePwDraft) && !policy.trusted[id])}
-                                    onChange={(e) => {
-                                      const trusted = { ...policy.trusted };
-                                      if (e.target.checked) trusted[id] = pin;
-                                      else delete trusted[id];
-                                      setPolicyDraft({ ...policy, trusted });
-                                    }} />
-                                  {formatGroupedDeviceId(id)} · <code>{pin.slice(0, 16).toUpperCase().match(/.{4}/g)?.join("-")}</code>
-                                </label>
-                              ))}
+                              {Object.entries({ ...snapshot.host_auth.known_peers, ...policy.trusted }).map(([id, pin]) => {
+                                const alias = snapshot.saved_devices.find((d) => d.id === id)?.alias;
+                                return (
+                                  <label key={id} title={pin}>
+                                    <input type="checkbox" checked={policy.trusted[id] === pin}
+                                      disabled={saving || ((!policy.enabled || requirePwDraft) && !policy.trusted[id])}
+                                      onChange={(e) => {
+                                        const trusted = { ...policy.trusted };
+                                        if (e.target.checked) trusted[id] = pin;
+                                        else delete trusted[id];
+                                        setPolicyDraft({ ...policy, trusted });
+                                      }} />
+                                    {alias && alias !== id ? `${alias} · ` : ""}
+                                    {formatGroupedDeviceId(id)} · <code>{pin.slice(0, 16).toUpperCase().match(/.{4}/g)?.join("-")}</code>
+                                  </label>
+                                );
+                              })}
                             </div>
                           </div>
                         )}

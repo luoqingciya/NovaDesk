@@ -2,7 +2,7 @@ use crate::TransportError;
 use novadesk_protocol::pb;
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, IoSlice};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -10,6 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
 const MAX_DIRECT_FRAME_LEN: usize = 16 * 1024 * 1024;
+const INLINE_FRAME_LIMIT: usize = 4096;
 
 pub(crate) async fn write_framed<W: AsyncWrite + Unpin>(
     stream: &mut W,
@@ -23,11 +24,46 @@ pub(crate) async fn write_framed<W: AsyncWrite + Unpin>(
     }
     let len = u32::try_from(data.len())
         .map_err(|_| TransportError::DirectFailed("frame length overflow".to_string()))?;
-    stream
-        .write_all(&len.to_be_bytes())
-        .await
-        .map_err(map_tcp_io_err)?;
-    stream.write_all(data).await.map_err(map_tcp_io_err)?;
+    let len_buf = len.to_be_bytes();
+    if data.len() <= INLINE_FRAME_LIMIT {
+        let mut combined = [0u8; 4 + INLINE_FRAME_LIMIT];
+        combined[..4].copy_from_slice(&len_buf);
+        combined[4..4 + data.len()].copy_from_slice(data);
+        stream
+            .write_all(&combined[..4 + data.len()])
+            .await
+            .map_err(map_tcp_io_err)?;
+    } else {
+        let mut hdr_off = 0usize;
+        let mut body_off = 0usize;
+        while hdr_off < len_buf.len() || body_off < data.len() {
+            let written = if hdr_off < len_buf.len() {
+                let slices = [
+                    IoSlice::new(&len_buf[hdr_off..]),
+                    IoSlice::new(&data[body_off..]),
+                ];
+                stream
+                    .write_vectored(&slices)
+                    .await
+                    .map_err(map_tcp_io_err)?
+            } else {
+                stream
+                    .write(&data[body_off..])
+                    .await
+                    .map_err(map_tcp_io_err)?
+            };
+            if written == 0 {
+                return Err(TransportError::Closed);
+            }
+            if hdr_off < len_buf.len() {
+                let take_hdr = written.min(len_buf.len() - hdr_off);
+                hdr_off += take_hdr;
+                body_off += written - take_hdr;
+            } else {
+                body_off += written;
+            }
+        }
+    }
     stream.flush().await.map_err(map_tcp_io_err)
 }
 
@@ -74,20 +110,39 @@ fn is_link_local_v6(ip: Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xffc0) == 0xfe80
 }
 
-/// Discovers the primary outbound IPv4 LAN IP without transmitting packets.
-pub fn discover_local_lan_ip() -> Option<IpAddr> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    for target in ["192.0.2.1:80", "8.8.8.8:80"] {
+/// Discovers routable local IPv4 LAN/VPN addresses without transmitting packets
+/// by querying kernel route selection.
+pub fn discover_local_lan_ips(extra_probe: Option<SocketAddr>) -> Vec<IpAddr> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        return found;
+    };
+    let mut targets: Vec<SocketAddr> = vec![
+        "192.0.2.1:80".parse().unwrap(),
+        "8.8.8.8:80".parse().unwrap(),
+    ];
+    if let Some(extra) = extra_probe {
+        if extra.is_ipv4() {
+            targets.insert(0, extra);
+        }
+    }
+    for target in targets {
         if sock.connect(target).is_ok() {
             if let Ok(addr) = sock.local_addr() {
                 let ip = addr.ip();
-                if !ip.is_unspecified() && !ip.is_loopback() {
-                    return Some(ip);
+                if !ip.is_unspecified() && !ip.is_loopback() && seen.insert(ip) {
+                    found.push(ip);
                 }
             }
         }
     }
-    None
+    found
+}
+
+/// Discovers the primary outbound IPv4 LAN IP without transmitting packets.
+pub fn discover_local_lan_ip() -> Option<IpAddr> {
+    discover_local_lan_ips(None).into_iter().next()
 }
 
 /// Discovers routable local IPv6 addresses (Global Unicast `2000::/3` and ULA `fc00::/7`)
@@ -205,33 +260,40 @@ impl DirectListener {
             }
         }
 
-        // Primary socket candidate (IPv4 LAN or explicit bind address such as [::1] / 127.0.0.1)
+        // Primary socket candidates (IPv4 LAN/VPN or explicit bind address such as [::1] / 127.0.0.1)
         let port = u32::from(self.local_addr.port());
-        let primary_ip = if self.local_addr.ip().is_unspecified() {
+        let primary_ips: Vec<IpAddr> = if self.local_addr.ip().is_unspecified() {
             if self.local_addr.is_ipv6() {
-                discover_local_ipv6_ips(None)
+                vec![discover_local_ipv6_ips(None)
                     .into_iter()
                     .next()
-                    .unwrap_or(IpAddr::V6(Ipv6Addr::LOCALHOST))
+                    .unwrap_or(IpAddr::V6(Ipv6Addr::LOCALHOST))]
             } else {
-                discover_local_lan_ip().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                let v4s = discover_local_lan_ips(None);
+                if v4s.is_empty() {
+                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+                } else {
+                    v4s
+                }
             }
         } else {
-            self.local_addr.ip()
+            vec![self.local_addr.ip()]
         };
-        let primary_prio = match primary_ip {
-            IpAddr::V6(v6) if is_global_unicast_v6(v6) => 140,
-            IpAddr::V6(_) => 135,
-            IpAddr::V4(_) => 120,
-        };
-        if seen.insert((primary_ip.to_string(), port)) {
-            out.push(pb::DirectCandidate {
-                ip: primary_ip.to_string(),
-                port,
-                transport: "tcp".to_string(),
-                kind: pb::CandidateKind::Host as i32,
-                priority: primary_prio,
-            });
+        for primary_ip in primary_ips {
+            let primary_prio = match primary_ip {
+                IpAddr::V6(v6) if is_global_unicast_v6(v6) => 140,
+                IpAddr::V6(_) => 135,
+                IpAddr::V4(_) => 120,
+            };
+            if seen.insert((primary_ip.to_string(), port)) {
+                out.push(pb::DirectCandidate {
+                    ip: primary_ip.to_string(),
+                    port,
+                    transport: "tcp".to_string(),
+                    kind: pb::CandidateKind::Host as i32,
+                    priority: primary_prio,
+                });
+            }
         }
 
         out.sort_by_key(|c| Reverse(c.priority));

@@ -195,12 +195,13 @@ impl JpegVideoPacket {
             let eh = enc_h as usize;
             let columns: Vec<_> = (0..ew).map(|x| x * src_w / ew).collect();
             let (source, _) = frame.data.as_chunks::<4>();
-            let mut data = Vec::with_capacity(ew * eh * 4);
-            for y in 0..eh {
+            let mut data = vec![0u8; ew * eh * 4];
+            let (dst_pixels, _) = data.as_chunks_mut::<4>();
+            for (y, dst_row) in dst_pixels.chunks_exact_mut(ew).enumerate() {
                 let offset = (y * src_h / eh) * src_w;
                 let row = &source[offset..offset + src_w];
-                for &x in &columns {
-                    data.extend_from_slice(&row[x]);
+                for (dst, &x) in dst_row.iter_mut().zip(columns.iter()) {
+                    *dst = row[x];
                 }
             }
             scaled = data;

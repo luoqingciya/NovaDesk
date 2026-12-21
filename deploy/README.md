@@ -94,14 +94,14 @@ sudo firewall-cmd --reload
 ### 第 2 步：下载或克隆仓库并执行安装
 
 ```bash
-# 方式 A：下载脚本后执行（建议将 --version 改为当前最新 Release 标签，如 v0.1.0-Alpha.11）
+# 方式 A：下载脚本后执行（建议将 --version 改为当前最新 Release 标签，如 v0.1.0-Beta.1）
 curl -fsSLO https://raw.githubusercontent.com/luoqingciya/NovaDesk/main/deploy/online/install.sh
 chmod +x install.sh
 sudo ./install.sh \
   --runtime docker \
   --domain desk.example.com \
   --tls auto \
-  --version v0.1.0-Alpha.11 \
+  --version v0.1.0-Beta.1 \
   --non-interactive
 ```
 
@@ -112,7 +112,7 @@ sudo ./deploy/online/install.sh \
   --runtime docker \
   --domain desk.example.com \
   --tls auto \
-  --version v0.1.0-Alpha.11 \
+  --version v0.1.0-Beta.1 \
   --non-interactive
 ```
 
@@ -161,7 +161,7 @@ sudo ./deploy/online/install.sh \
   --tls custom \
   --tls-cert /root/certs/fullchain.pem \
   --tls-key /root/certs/privkey.pem \
-  --version v0.1.0-Alpha.11 \
+  --version v0.1.0-Beta.1 \
   --non-interactive
 ```
 
@@ -174,7 +174,7 @@ sudo ./deploy/online/install.sh \
   --tls custom \
   --tls-cert /root/certs/fullchain.pem \
   --tls-key /root/certs/privkey.pem \
-  --version v0.1.0-Alpha.11
+  --version v0.1.0-Beta.1
 ```
 
 - **方式 C：离线无 Root 便携二进制模式（在解压后的离线包目录内执行）**
@@ -213,7 +213,7 @@ sudo ./deploy/online/install.sh \
   --bind-ip 127.0.0.1 \
   --tls off \
   --relay-public-url wss://desk.example.com/ws/relay/v1 \
-  --version v0.1.0-Alpha.11 \
+  --version v0.1.0-Beta.1 \
   --non-interactive
 ```
 
@@ -307,22 +307,22 @@ desk.example.com {
 ```bash
 # 可传 --arch amd64 或 --arch arm64
 ./scripts/deploy/build-offline-bundle.sh \
-  --version v0.1.0-Alpha.11 \
+  --version v0.1.0-Beta.1 \
   --arch amd64 \
   --with-docker-images \
   --output-dir ./dist-server
 ```
 
 输出产物：
-- `./dist-server/NovaDesk-server-offline-0.1.0-Alpha.11-linux-amd64.tar.gz`
-- `./dist-server/NovaDesk-server-offline-0.1.0-Alpha.11-linux-amd64.tar.gz.sha256`
+- `./dist-server/NovaDesk-server-offline-0.1.0-Beta.1-linux-amd64.tar.gz`
+- `./dist-server/NovaDesk-server-offline-0.1.0-Beta.1-linux-amd64.tar.gz.sha256`
 
 ### 第 2 步：拷贝至离线服务器并校验解压
 
 ```bash
-sha256sum -c NovaDesk-server-offline-0.1.0-Alpha.11-linux-amd64.tar.gz.sha256
-tar -xzf NovaDesk-server-offline-0.1.0-Alpha.11-linux-amd64.tar.gz
-cd NovaDesk-server-offline-0.1.0-Alpha.11-linux-amd64
+sha256sum -c NovaDesk-server-offline-0.1.0-Beta.1-linux-amd64.tar.gz.sha256
+tar -xzf NovaDesk-server-offline-0.1.0-Beta.1-linux-amd64.tar.gz
+cd NovaDesk-server-offline-0.1.0-Beta.1-linux-amd64
 ```
 
 ### 第 3 步：选择一种离线模式一键安装

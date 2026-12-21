@@ -130,6 +130,7 @@ export interface ClientSnapshot {
   recent_devices: SavedDevice[];
   activity_log: string[];
   close_to_tray: boolean;
+  start_minimized?: boolean;
   locale: string;
   host_auth: HostAuthState;
   last_reject_reason: string | null;

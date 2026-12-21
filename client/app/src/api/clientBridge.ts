@@ -22,6 +22,14 @@ export interface HostAuthConfigOptions {
 
 export type LoginStatus = "running" | "disabled" | "temporary" | "stopped" | "unavailable";
 
+export type PresenceServiceStatus = "running" | "stopped" | "disabled" | "not_installed" | "unavailable";
+
+export interface WaylandPortalStatus {
+  is_wayland: boolean;
+  control_token_saved: boolean;
+  view_token_saved: boolean;
+}
+
 export type DesktopStatus = "offline" | "waiting" | "locked" | "busy" | "ready" | "manual" | "expired" | "identity_changed";
 
 export type ShareAction = "status" | "text" | "file" | "accept" | "cancel" | "save" | "dismiss" | "clear_history" | "clear_queue";
@@ -43,6 +51,11 @@ export interface ClientBridge {
   systemLoginStatus(): Promise<LoginStatus>;
   systemLoginSettings(): Promise<void>;
   connectSystemLogin(host: string, port: number): Promise<void>;
+  presenceServiceStatus(): Promise<PresenceServiceStatus>;
+  waylandPortalStatus(): Promise<WaylandPortalStatus>;
+  preauthorizeWayland(scope: SessionScope): Promise<WaylandPortalStatus>;
+  clearWaylandTokens(): Promise<WaylandPortalStatus>;
+  trustPeer(peerId: string, trusted: boolean): Promise<ClientSnapshot>;
   loginStartup(enabled?: boolean): Promise<boolean>;
   getSnapshot(): Promise<ClientSnapshot>;
   updateServerConfig(
@@ -85,6 +98,7 @@ export interface ClientBridge {
   triggerAppResume(): Promise<ClientSnapshot>;
   isNativeDesktopWindow?: boolean;
   setCloseToTray(enabled: boolean): Promise<ClientSnapshot>;
+  setStartMinimized(enabled: boolean): Promise<ClientSnapshot>;
   setLocale(locale: Locale): Promise<ClientSnapshot>;
   hideToTray(): Promise<void>;
   openRemoteWindow(): Promise<void>;
@@ -247,6 +261,7 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
     recent_devices: [],
     activity_log: ["Client initialized"],
     close_to_tray: initialCanHost,
+    start_minimized: false,
     locale: "zh-CN",
     host_auth: {
       unattended: { enabled: false, allow_control: false, trusted: {} },
@@ -285,6 +300,36 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
     async systemLoginStatus() { return "unavailable"; },
     async systemLoginSettings() { throw new Error("unsupported"); },
     async connectSystemLogin() { throw new Error("unsupported"); },
+    async presenceServiceStatus() { return "not_installed"; },
+    async waylandPortalStatus() {
+      return { is_wayland: false, control_token_saved: false, view_token_saved: false };
+    },
+    async preauthorizeWayland() {
+      return { is_wayland: false, control_token_saved: false, view_token_saved: false };
+    },
+    async clearWaylandTokens() {
+      return { is_wayland: false, control_token_saved: false, view_token_saved: false };
+    },
+    async trustPeer(peerId, trusted) {
+      if (!state.capabilities.can_host) {
+        throw new Error("Trusted peers are only supported on desktop hosts");
+      }
+      const nextTrusted = { ...state.host_auth.unattended.trusted };
+      if (trusted) {
+        const pin = state.host_auth.known_peers[peerId];
+        if (!pin || pin.length !== 64) {
+          throw new Error("Unknown device or changed public key");
+        }
+        nextTrusted[peerId] = pin;
+      } else {
+        delete nextTrusted[peerId];
+      }
+      state.host_auth = {
+        ...state.host_auth,
+        unattended: { ...state.host_auth.unattended, trusted: nextTrusted },
+      };
+      return emit(trusted ? `Trusted device added: ${peerId}` : `Trusted device removed: ${peerId}`);
+    },
     async loginStartup(enabled) {
       startup = enabled ?? startup;
       return startup;
@@ -556,6 +601,10 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
       state.close_to_tray = state.capabilities.platform === "android" ? false : enabled;
       return emit(`Close to tray -> ${state.close_to_tray}`);
     },
+    async setStartMinimized(enabled) {
+      state.start_minimized = state.capabilities.platform === "android" ? false : enabled;
+      return emit(`Start minimized -> ${state.start_minimized}`);
+    },
     async setLocale(locale) {
       state.locale = locale;
       return emit(`Locale -> ${locale}`);
@@ -686,6 +735,11 @@ export function createClientBridge(): ClientBridge {
     systemLoginStatus: () => invoke<LoginStatus>("system_login_status"),
     systemLoginSettings: () => invoke<void>("system_login_settings"),
     connectSystemLogin: (host, port) => invoke<void>("connect_system_login", { host, port }),
+    presenceServiceStatus: () => invoke<PresenceServiceStatus>("presence_service_status"),
+    waylandPortalStatus: () => invoke<WaylandPortalStatus>("wayland_portal_status"),
+    preauthorizeWayland: (scope) => invoke<WaylandPortalStatus>("preauthorize_wayland", { scope }),
+    clearWaylandTokens: () => invoke<WaylandPortalStatus>("clear_wayland_tokens"),
+    trustPeer: (peerId, trusted) => invoke<ClientSnapshot>("trust_peer", { peerId, trusted }),
     setDecoderAvailable: available => invoke<void>("set_decoder_available", { available }),
     loginStartup: (enabled) => invoke<boolean>("login_startup", { enabled: enabled ?? null }),
     getSnapshot: () => invoke<ClientSnapshot>("get_snapshot"),
@@ -765,6 +819,8 @@ export function createClientBridge(): ClientBridge {
     triggerAppResume: () => invoke<ClientSnapshot>("trigger_app_resume"),
     setCloseToTray: (enabled) =>
       invoke<ClientSnapshot>("set_close_to_tray", { enabled }),
+    setStartMinimized: (enabled) =>
+      invoke<ClientSnapshot>("set_start_minimized", { enabled }),
     setLocale: (locale) => invoke<ClientSnapshot>("set_locale", { locale }),
     hideToTray: () => invoke<void>("hide_to_tray"),
     openRemoteWindow: () => invoke<void>("open_remote_window"),

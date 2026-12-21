@@ -42,7 +42,7 @@ func TestHealthzReadyzAndInfo(t *testing.T) {
 }
 
 func TestWithTLSStoresCertPaths(t *testing.T) {
-	srv := New("relay", ":0", "0.1.0-Alpha.11", nil, nil).WithTLS("/tmp/server.crt", "/tmp/server.key")
+	srv := New("relay", ":0", "0.1.0-Beta.1", nil, nil).WithTLS("/tmp/server.crt", "/tmp/server.key")
 	if srv.tlsCertFile != "/tmp/server.crt" || srv.tlsKeyFile != "/tmp/server.key" {
 		t.Fatalf("unexpected tls config: cert=%q key=%q", srv.tlsCertFile, srv.tlsKeyFile)
 	}

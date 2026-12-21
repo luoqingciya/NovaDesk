@@ -130,12 +130,86 @@ pub fn enumerate_topology() -> DisplayTopology {
     }
 }
 
-/// Captures frames on Windows via GDI BitBlt when an interactive desktop exists,
-/// optionally falling back to a test pattern in headless Session 0 CI.
+#[cfg(target_os = "windows")]
+struct GdiSurface {
+    mem_dc: windows_sys::Win32::Graphics::Gdi::HDC,
+    dib_bmp: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+    old_obj: windows_sys::Win32::Graphics::Gdi::HGDIOBJ,
+    bits_ptr: *mut u8,
+    width: i32,
+    height: i32,
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for GdiSurface {}
+
+#[cfg(target_os = "windows")]
+impl GdiSurface {
+    fn create(
+        screen_dc: windows_sys::Win32::Graphics::Gdi::HDC,
+        width: i32,
+        height: i32,
+    ) -> Option<Self> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        };
+        unsafe {
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc == 0 {
+                return None;
+            }
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = width;
+            bmi.bmiHeader.biHeight = -height; // top-down BGRA
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let dib_bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
+            if dib_bmp == 0 || bits.is_null() {
+                if dib_bmp != 0 {
+                    DeleteObject(dib_bmp);
+                }
+                DeleteDC(mem_dc);
+                return None;
+            }
+            let old_obj = SelectObject(mem_dc, dib_bmp);
+            Some(Self {
+                mem_dc,
+                dib_bmp,
+                old_obj,
+                bits_ptr: bits.cast::<u8>(),
+                width,
+                height,
+            })
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for GdiSurface {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, SelectObject};
+        unsafe {
+            SelectObject(self.mem_dc, self.old_obj);
+            DeleteObject(self.dib_bmp);
+            DeleteDC(self.mem_dc);
+        }
+    }
+}
+
+/// Captures frames on Windows via GDI BitBlt into a reusable DIBSection when an
+/// interactive desktop exists, optionally falling back to a test pattern in
+/// headless Session 0 CI.
 pub struct WindowsScreenCapture {
     fallback: TestPatternFrameSource,
     allow_fallback: bool,
     active: bool,
+    #[cfg(target_os = "windows")]
+    surface: Option<GdiSurface>,
 }
 
 impl WindowsScreenCapture {
@@ -144,6 +218,8 @@ impl WindowsScreenCapture {
             fallback: TestPatternFrameSource::new(width, height),
             allow_fallback: true,
             active: true,
+            #[cfg(target_os = "windows")]
+            surface: None,
         }
     }
 
@@ -152,6 +228,8 @@ impl WindowsScreenCapture {
             fallback: TestPatternFrameSource::new(1280, 720),
             allow_fallback: false,
             active: true,
+            #[cfg(target_os = "windows")]
+            surface: None,
         }
     }
 
@@ -167,7 +245,7 @@ impl FrameSource for WindowsScreenCapture {
         }
         #[cfg(target_os = "windows")]
         {
-            if let Some(frame) = try_capture_gdi() {
+            if let Some(frame) = try_capture_gdi(&mut self.surface) {
                 return Ok(frame);
             }
         }
@@ -181,6 +259,10 @@ impl FrameSource for WindowsScreenCapture {
     fn stop(&mut self) {
         self.active = false;
         self.fallback.stop();
+        #[cfg(target_os = "windows")]
+        {
+            self.surface = None;
+        }
     }
 }
 
@@ -322,14 +404,10 @@ fn send_windows_input(event: &RemoteInputEvent, topology: &DisplayTopology) -> R
 }
 
 #[cfg(target_os = "windows")]
-fn try_capture_gdi() -> Option<RawFrame> {
+fn try_capture_gdi(surface_slot: &mut Option<GdiSurface>) -> Option<RawFrame> {
     ensure_dpi_aware();
     use std::time::{SystemTime, UNIX_EPOCH};
-    use windows_sys::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        SRCCOPY,
-    };
+    use windows_sys::Win32::Graphics::Gdi::{BitBlt, GetDC, ReleaseDC, SRCCOPY};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
         SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -360,41 +438,29 @@ fn try_capture_gdi() -> Option<RawFrame> {
         if screen_dc == 0 {
             return None;
         }
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        if mem_dc == 0 {
-            ReleaseDC(0, screen_dc);
-            return None;
+        let needs_alloc = surface_slot
+            .as_ref()
+            .is_none_or(|s| s.width != width || s.height != height);
+        if needs_alloc {
+            *surface_slot = None;
+            *surface_slot = GdiSurface::create(screen_dc, width, height);
         }
-        let bmp = CreateCompatibleBitmap(screen_dc, width, height);
-        if bmp == 0 {
-            DeleteDC(mem_dc);
-            ReleaseDC(0, screen_dc);
-            return None;
-        }
-        let old = SelectObject(mem_dc, bmp);
-        let blt_ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, vx, vy, SRCCOPY);
         let mut out = None;
-        if blt_ok != 0 {
-            let mut bmi: BITMAPINFO = std::mem::zeroed();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = width;
-            bmi.bmiHeader.biHeight = -height; // top-down BGRA
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-
-            let byte_len = (width as usize) * (height as usize) * 4;
-            let mut data = vec![0u8; byte_len];
-            let lines = GetDIBits(
-                mem_dc,
-                bmp,
+        if let Some(surface) = surface_slot.as_ref() {
+            let blt_ok = BitBlt(
+                surface.mem_dc,
                 0,
-                height as u32,
-                data.as_mut_ptr().cast(),
-                &mut bmi,
-                DIB_RGB_COLORS,
+                0,
+                width,
+                height,
+                screen_dc,
+                vx,
+                vy,
+                SRCCOPY,
             );
-            if lines > 0 {
+            if blt_ok != 0 {
+                let byte_len = (width as usize) * (height as usize) * 4;
+                let data = std::slice::from_raw_parts(surface.bits_ptr, byte_len).to_vec();
                 let pts_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -407,9 +473,6 @@ fn try_capture_gdi() -> Option<RawFrame> {
                 });
             }
         }
-        SelectObject(mem_dc, old);
-        DeleteObject(bmp);
-        DeleteDC(mem_dc);
         ReleaseDC(0, screen_dc);
         out
     }

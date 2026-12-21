@@ -53,6 +53,7 @@ pub struct PersistedConfig {
     pub saved_devices: Vec<SavedDevice>,
     pub recent_devices: Vec<SavedDevice>,
     pub close_to_tray: bool,
+    pub start_minimized: bool,
     pub locale: String,
     pub video_quality: VideoQuality,
     pub one_time_password_enabled: bool,
@@ -72,6 +73,7 @@ impl Default for PersistedConfig {
             saved_devices: Vec::new(),
             recent_devices: Vec::new(),
             close_to_tray: cfg!(not(target_os = "android")),
+            start_minimized: false,
             locale: "zh-CN".to_string(),
             video_quality: VideoQuality::Balanced,
             one_time_password_enabled: cfg!(not(target_os = "android")),
@@ -98,6 +100,7 @@ impl PersistedConfig {
                     }
                     if cfg!(target_os = "android") {
                         cfg.close_to_tray = false;
+                        cfg.start_minimized = false;
                         cfg.one_time_password_enabled = false;
                     }
                     let _ = save_atomic(&path, &cfg);
@@ -293,7 +296,23 @@ mod tests {
     fn legacy_config_never_enables_automatic_access() {
         let cfg: PersistedConfig = serde_json::from_str(r#"{"require_password":true}"#).unwrap();
         assert!(cfg.require_password);
+        assert!(!cfg.start_minimized);
         assert_eq!(cfg.unattended, Unattended::default());
+    }
+
+    #[test]
+    fn start_minimized_defaults_false_and_persists() {
+        let dir =
+            std::env::temp_dir().join(format!("novadesk-min-{}", generate_numeric_device_id()));
+        let cfg_path = dir.join("config.json");
+        let (mut cfg, path_opt) = PersistedConfig::load_or_create(cfg_path.clone());
+        assert!(!cfg.start_minimized);
+        cfg.start_minimized = true;
+        cfg.save_to(path_opt.as_deref()).unwrap();
+
+        let (reloaded, _) = PersistedConfig::load_or_create(cfg_path);
+        assert!(reloaded.start_minimized);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

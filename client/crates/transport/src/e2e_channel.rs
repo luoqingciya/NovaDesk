@@ -27,6 +27,7 @@ use x25519_dalek::{EphemeralSecret, PublicKey};
 const HANDSHAKE_FRAME_LEN: usize = 4 + 32 + 64; // magic "NDK1" + 32B eph_pub + 64B ed25519 sig
 const HANDSHAKE_MAGIC: &[u8; 4] = b"NDK1";
 const DATA_MAGIC: &[u8; 4] = b"NDDF";
+const DATA_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const CHANNEL_VIDEO: u8 = 0x01;
 const CHANNEL_INPUT: u8 = 0x02;
 const CHANNEL_CONTROL: u8 = 0x03;
@@ -152,8 +153,8 @@ impl PeerIdentityStore {
 pub struct SessionCipherState {
     session_id: String,
     role: SessionRole,
-    tx_key: [u8; 32],
-    rx_key: [u8; 32],
+    tx_cipher: ChaCha20Poly1305,
+    rx_cipher: ChaCha20Poly1305,
     tx_seq: u64,
     rx_seq: u64,
     short_auth_code: String,
@@ -193,11 +194,13 @@ impl SessionCipherState {
             SessionRole::Controller => (c2h_key, h2c_key),
             SessionRole::Host => (h2c_key, c2h_key),
         };
+        let tx_cipher = ChaCha20Poly1305::new_from_slice(&tx_key).expect("32-byte key");
+        let rx_cipher = ChaCha20Poly1305::new_from_slice(&rx_key).expect("32-byte key");
         Self {
             session_id: session_id.to_string(),
             role,
-            tx_key,
-            rx_key,
+            tx_cipher,
+            rx_cipher,
             tx_seq: 1,
             rx_seq: 1,
             short_auth_code,
@@ -221,9 +224,8 @@ impl SessionCipherState {
         };
         let nonce_bytes = seq_nonce(seq);
         let aad = build_aad(&self.session_id, dir_byte, seq);
-        let cipher = ChaCha20Poly1305::new_from_slice(&self.tx_key)
-            .map_err(|e| TransportError::AeadError(e.to_string()))?;
-        let ciphertext = cipher
+        let ciphertext = self
+            .tx_cipher
             .encrypt(
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
@@ -244,7 +246,7 @@ impl SessionCipherState {
         let mut rx = SessionRxCipher {
             session_id: self.session_id.clone(),
             role: self.role,
-            rx_key: self.rx_key,
+            rx_cipher: self.rx_cipher.clone(),
             rx_seq: self.rx_seq,
         };
         let out = rx.decrypt_frame(frame)?;
@@ -257,14 +259,14 @@ impl SessionCipherState {
             SessionTxCipher {
                 session_id: self.session_id.clone(),
                 role: self.role,
-                tx_key: self.tx_key,
+                tx_cipher: self.tx_cipher,
                 tx_seq: self.tx_seq,
                 short_auth_code: self.short_auth_code,
             },
             SessionRxCipher {
                 session_id: self.session_id,
                 role: self.role,
-                rx_key: self.rx_key,
+                rx_cipher: self.rx_cipher,
                 rx_seq: self.rx_seq,
             },
         )
@@ -275,7 +277,7 @@ impl SessionCipherState {
 pub struct SessionTxCipher {
     session_id: String,
     role: SessionRole,
-    tx_key: [u8; 32],
+    tx_cipher: ChaCha20Poly1305,
     tx_seq: u64,
     short_auth_code: String,
 }
@@ -298,9 +300,8 @@ impl SessionTxCipher {
         };
         let nonce_bytes = seq_nonce(seq);
         let aad = build_aad(&self.session_id, dir_byte, seq);
-        let cipher = ChaCha20Poly1305::new_from_slice(&self.tx_key)
-            .map_err(|e| TransportError::AeadError(e.to_string()))?;
-        let ciphertext = cipher
+        let ciphertext = self
+            .tx_cipher
             .encrypt(
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
@@ -322,7 +323,7 @@ impl SessionTxCipher {
 pub struct SessionRxCipher {
     session_id: String,
     role: SessionRole,
-    rx_key: [u8; 32],
+    rx_cipher: ChaCha20Poly1305,
     rx_seq: u64,
 }
 
@@ -346,9 +347,8 @@ impl SessionRxCipher {
         };
         let nonce_bytes = seq_nonce(seq);
         let aad = build_aad(&self.session_id, peer_dir, seq);
-        let cipher = ChaCha20Poly1305::new_from_slice(&self.rx_key)
-            .map_err(|e| TransportError::AeadError(e.to_string()))?;
-        let plaintext = cipher
+        let plaintext = self
+            .rx_cipher
             .decrypt(
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
@@ -680,11 +680,17 @@ impl EncryptedSessionSender {
     pub async fn send_encrypted(&mut self, plaintext: &[u8]) -> Result<(), TransportError> {
         let frame = self.cipher.encrypt_frame(plaintext)?;
         match &mut self.writer {
-            ChannelWriter::WebSocket(sink) => sink
-                .send(Message::Binary(frame.into()))
-                .await
-                .map_err(|e| TransportError::WebSocket(e.to_string())),
-            ChannelWriter::DirectTcp(tcp) => write_framed(tcp, &frame).await,
+            ChannelWriter::WebSocket(sink) => {
+                tokio::time::timeout(DATA_WRITE_TIMEOUT, sink.send(Message::Binary(frame.into())))
+                    .await
+                    .map_err(|_| TransportError::Timeout)?
+                    .map_err(|e| TransportError::WebSocket(e.to_string()))
+            }
+            ChannelWriter::DirectTcp(tcp) => {
+                tokio::time::timeout(DATA_WRITE_TIMEOUT, write_framed(tcp, &frame))
+                    .await
+                    .map_err(|_| TransportError::Timeout)?
+            }
             ChannelWriter::DirectUdp(udp) => udp.send_binary(frame).await,
         }
     }

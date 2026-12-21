@@ -77,6 +77,7 @@ pub fn answer(bytes: &[u8], host: u64) -> Option<(u8, bool, u8, Vec<u8>)> {
 pub struct Network {
     pub tier: u8,
     healthy: u8,
+    jitter_streak: u8,
     offset: Option<i64>,
     best: Option<u32>,
     worst_delivery: u64,
@@ -95,25 +96,38 @@ impl Network {
             return None;
         }
         let rtt = rtt as u32;
+        let age = received.saturating_sub(self.synced_at);
         // The least queued round trip gives the best clock offset estimate.
+        // Avoid re-baselining on a transient jitter spike right after 30s.
         if self.best.is_none_or(|best| rtt <= best)
-            || received.saturating_sub(self.synced_at) > 30000
+            || (age > 30000 && self.best.is_none_or(|best| rtt <= best + 60))
+            || age > 60000
         {
             self.synced_at = received;
             self.offset = Some(host as i64 - (sent + rtt as u64 / 2) as i64);
             self.best = Some(rtt);
         }
         let delivery = std::mem::take(&mut self.worst_delivery);
-        if rtt >= 150 || delivery >= 100 || rtt > self.best.unwrap_or(rtt) + 60 {
+        if rtt >= 150 || delivery >= 100 {
             self.tier = (self.tier + 1).min(3);
             self.healthy = 0;
+            self.jitter_streak = 0;
+        } else if rtt > self.best.unwrap_or(rtt) + 60 {
+            self.healthy = 0;
+            self.jitter_streak = self.jitter_streak.saturating_add(1);
+            if self.jitter_streak >= 2 {
+                self.tier = (self.tier + 1).min(3);
+                self.jitter_streak = 0;
+            }
         } else if rtt < 95 && delivery < 60 {
+            self.jitter_streak = 0;
             self.healthy += 1;
             if self.healthy >= 6 {
                 self.tier = self.tier.saturating_sub(1);
                 self.healthy = 0;
             }
         } else {
+            self.jitter_streak = 0;
             self.healthy = 0;
         }
         Some(rtt)
@@ -218,5 +232,32 @@ mod tests {
         assert!(answer(&request(3, true, 8, 0), 0).is_none());
         assert!(!Profile::new(VideoQuality::LowLatency, None).h264);
         assert!(dimensions(&bytes[..40]).is_none());
+    }
+
+    #[test]
+    fn single_moderate_jitter_spike_does_not_degrade_tier() {
+        let mut net = Network::default();
+        let (_, _, _, base) = answer(&request(3, true, 0, 1000), 1010).unwrap();
+        assert_eq!(net.observe(&base, 1020), Some(20));
+        assert_eq!(net.tier, 0);
+
+        // Single moderate jitter (+70ms over baseline, still < 150ms)
+        let (_, _, _, jitter) = answer(&request(3, true, 0, 1000), 1045).unwrap();
+        assert_eq!(net.observe(&jitter, 1090), Some(90));
+        assert_eq!(net.tier, 0);
+
+        // Healthy sample resets streak
+        assert_eq!(net.observe(&base, 1020), Some(20));
+        assert_eq!(net.observe(&jitter, 1090), Some(90));
+        assert_eq!(net.tier, 0);
+
+        // Two consecutive moderate jitter spikes degrade once
+        assert_eq!(net.observe(&jitter, 1090), Some(90));
+        assert_eq!(net.tier, 1);
+
+        // Severe spike degrades immediately
+        let (_, _, _, severe) = answer(&request(3, true, 0, 1000), 1080).unwrap();
+        assert_eq!(net.observe(&severe, 1160), Some(160));
+        assert_eq!(net.tier, 2);
     }
 }

@@ -115,6 +115,8 @@ export function RemoteCanvas({
     srcH: 1080,
   });
   const latestBitmapRef = useRef<ImageBitmap | HTMLImageElement | VideoFrame | null>(null);
+  const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const boundsRef = useRef<DOMRect | null>(null);
   const pendingMoveRef = useRef<{ nx: number; ny: number } | null>(null);
   const lastMoveSentAtRef = useRef(0);
   const moveTimerRef = useRef<number | null>(null);
@@ -146,14 +148,17 @@ export function RemoteCanvas({
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
+      ctxRef.current = null;
     }
-    const ctx = canvas.getContext("2d");
+    let ctx = ctxRef.current;
+    if (!ctx || ctx.canvas !== canvas) {
+      ctx = canvas.getContext("2d", { alpha: false });
+      ctxRef.current = ctx;
+    }
     if (!ctx) {
       return;
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = mobileCanvas ? "#000" : "#080d16";
-    ctx.fillRect(0, 0, cssW, cssH);
 
     const rect = computeDrawRect(
       cssW,
@@ -169,8 +174,20 @@ export function RemoteCanvas({
       srcW: imgW,
       srcH: imgH,
     };
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "medium";
+    const fill = mobileCanvas ? "#000" : "#080d16";
+    // Only paint letterbox margins instead of filling the full canvas under the frame.
+    if (rect.dx > 0.5 || rect.dy > 0.5 || rect.dx + rect.dw < cssW - 0.5 || rect.dy + rect.dh < cssH - 0.5) {
+      ctx.fillStyle = fill;
+      if (rect.dy > 0) ctx.fillRect(0, 0, cssW, rect.dy);
+      const bottomY = rect.dy + rect.dh;
+      if (bottomY < cssH) ctx.fillRect(0, bottomY, cssW, cssH - bottomY);
+      if (rect.dx > 0) ctx.fillRect(0, rect.dy, rect.dx, rect.dh);
+      const rightX = rect.dx + rect.dw;
+      if (rightX < cssW) ctx.fillRect(rightX, rect.dy, cssW - rightX, rect.dh);
+    }
+    const isExactScale = Math.abs(rect.dw - imgW) < 0.5 && Math.abs(rect.dh - imgH) < 0.5;
+    ctx.imageSmoothingEnabled = !isExactScale;
+    ctx.imageSmoothingQuality = "low";
     ctx.drawImage(bmp, sx, sy, imgW, imgH, rect.dx, rect.dy, rect.dw, rect.dh);
   }, [scaleMode, zoom, touch, mobileCanvas, region]);
 
@@ -189,10 +206,15 @@ export function RemoteCanvas({
     const container = containerRef.current;
     const canvas = canvasRef.current;
     const onViewportResize = () => {
+      boundsRef.current = null;
       drawCurrentBitmap();
+    };
+    const invalidateBounds = () => {
+      boundsRef.current = null;
     };
     window.addEventListener("resize", onViewportResize);
     window.addEventListener("orientationchange", onViewportResize);
+    window.addEventListener("scroll", invalidateBounds, true);
 
     let observer: ResizeObserver | undefined;
     if (typeof ResizeObserver !== "undefined") {
@@ -207,6 +229,7 @@ export function RemoteCanvas({
     return () => {
       window.removeEventListener("resize", onViewportResize);
       window.removeEventListener("orientationchange", onViewportResize);
+      window.removeEventListener("scroll", invalidateBounds, true);
       observer?.disconnect();
     };
   }, [drawCurrentBitmap]);
@@ -327,6 +350,7 @@ export function RemoteCanvas({
       }
     };
     const onFsChange = () => {
+      boundsRef.current = null;
       setIsFullscreen(document.fullscreenElement === containerRef.current);
     };
     window.addEventListener("blur", handleBlurOrHidden);
@@ -374,7 +398,14 @@ export function RemoteCanvas({
     if (!canvas) {
       return null;
     }
-    const bounds = canvas.getBoundingClientRect();
+    let bounds = boundsRef.current;
+    if (!bounds || bounds.width <= 0 || bounds.height <= 0) {
+      const measured = canvas.getBoundingClientRect();
+      if (measured.width > 0 && measured.height > 0) {
+        boundsRef.current = measured;
+      }
+      bounds = measured;
+    }
     const cx = e.clientX - bounds.left;
     const cy = e.clientY - bounds.top;
     const { dx, dy, dw, dh } = drawRectRef.current;

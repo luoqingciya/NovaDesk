@@ -4,6 +4,7 @@ pub mod engine;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod hardware;
 pub mod host_runtime;
+mod presence;
 mod stream;
 mod system_login;
 
@@ -223,6 +224,55 @@ fn set_close_to_tray(
     enabled: bool,
 ) -> Result<ClientSnapshot, String> {
     state.set_close_to_tray_sync(enabled)
+}
+
+#[tauri::command]
+fn set_start_minimized(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<ClientSnapshot, String> {
+    state.set_start_minimized_sync(enabled)
+}
+
+#[tauri::command]
+fn trust_peer(
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+    trusted: bool,
+) -> Result<ClientSnapshot, String> {
+    state.trust_peer_sync(&peer_id, trusted)
+}
+
+#[tauri::command]
+async fn presence_service_status() -> Result<&'static str, String> {
+    tauri::async_runtime::spawn_blocking(presence::status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn wayland_portal_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<engine::WaylandPortalStatus, String> {
+    let app = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || app.wayland_portal_status_sync())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preauthorize_wayland(
+    state: State<'_, Arc<AppState>>,
+    scope: SessionScope,
+) -> Result<engine::WaylandPortalStatus, String> {
+    state.preauthorize_wayland_async(scope).await
+}
+
+#[tauri::command]
+fn clear_wayland_tokens(
+    state: State<'_, Arc<AppState>>,
+) -> Result<engine::WaylandPortalStatus, String> {
+    state.clear_wayland_tokens_sync()
 }
 
 #[tauri::command]
@@ -499,7 +549,11 @@ fn login_startup(app: AppHandle, enabled: Option<bool>) -> Result<bool, String> 
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_autostart::Builder::new().build());
+    let builder = builder.plugin(
+        tauri_plugin_autostart::Builder::new()
+            .args(["--minimized"])
+            .build(),
+    );
     builder
         .setup(|app| {
             let config_dir = app.path().app_config_dir().ok();
@@ -509,7 +563,17 @@ pub fn run() {
                 .map(|s| s.locale)
                 .unwrap_or_else(|_| "zh-CN".to_string());
             #[cfg(desktop)]
-            setup_system_tray(app, &initial_locale)?;
+            {
+                setup_system_tray(app, &initial_locale)?;
+                let launch_minimized = std::env::args()
+                    .any(|arg| arg == "--minimized" || arg == "--background")
+                    || (engine.start_minimized_enabled() && engine.close_to_tray_enabled());
+                if launch_minimized {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.hide();
+                    }
+                }
+            }
             #[cfg(not(desktop))]
             let _ = initial_locale;
 
@@ -567,6 +631,12 @@ pub fn run() {
             connect_system_login,
             login_startup,
             set_close_to_tray,
+            set_start_minimized,
+            trust_peer,
+            presence_service_status,
+            wayland_portal_status,
+            preauthorize_wayland,
+            clear_wayland_tokens,
             set_locale,
             refresh_one_time_password,
             update_host_auth_config,
