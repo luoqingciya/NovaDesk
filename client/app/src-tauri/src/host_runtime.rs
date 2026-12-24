@@ -3,7 +3,7 @@ use novadesk_domain::{DisplayTopology, RemoteInputEvent, SessionScope};
 use novadesk_host::HostInputInjector;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use novadesk_media::{
-    codec::{FrameSource, JpegVideoPacket},
+    codec::{EncodedJpeg, FrameSource, JpegEncodeScratch, JpegVideoPacket},
     RawFrame,
 };
 #[cfg(target_os = "linux")]
@@ -22,6 +22,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 #[cfg(not(target_os = "android"))]
 use std::time::{Duration, Instant};
+
+pub(crate) struct EncodedPacket {
+    pub bytes: Vec<u8>,
+    pub is_h264_delta: bool,
+}
 
 pub enum LiveHostRuntime {
     #[cfg(target_os = "windows")]
@@ -49,76 +54,167 @@ pub enum LiveHostRuntime {
 struct FrameCache {
     last: Option<(Arc<RawFrame>, crate::stream::Profile, Instant)>,
     encoder: crate::hardware::HardwareEncoder,
+    jpeg_scratch: JpegEncodeScratch,
+    last_was_h264: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 impl FrameCache {
+    fn needs_refresh(&self, profile: crate::stream::Profile) -> bool {
+        let Some((_, old, sent)) = &self.last else {
+            return true;
+        };
+        *old != profile || sent.elapsed() >= Duration::from_secs(1)
+    }
+
+    #[cfg(test)]
     fn encode(
         &mut self,
         frame: RawFrame,
         profile: crate::stream::Profile,
         start: Instant,
     ) -> Result<Option<Vec<u8>>, String> {
+        self.encode_ext(frame, profile, start, false, false)
+            .map(|opt| opt.map(|p| p.bytes))
+    }
+
+    fn encode_ext(
+        &mut self,
+        frame: RawFrame,
+        profile: crate::stream::Profile,
+        start: Instant,
+        host_cropped: bool,
+        force_keyframe: bool,
+    ) -> Result<Option<EncodedPacket>, String> {
         let capture = start.elapsed().as_micros() as u32;
         let encode = Instant::now();
         let started = crate::stream::now().saturating_sub(u64::from(capture) / 1000);
-        if let Some((prev, old, sent)) = &self.last {
-            if *old == profile
-                && sent.elapsed() < Duration::from_secs(1)
-                && prev.width == frame.width
-                && prev.height == frame.height
-                && prev.data == frame.data
-            {
-                return Ok(None);
+        let profile_changed = self.last.as_ref().is_none_or(|(_, old, _)| *old != profile);
+        let refresh_due = self
+            .last
+            .as_ref()
+            .is_none_or(|(_, _, sent)| sent.elapsed() >= Duration::from_secs(1));
+
+        if !force_keyframe && !profile_changed && !refresh_due {
+            if let Some((prev, _, _)) = &self.last {
+                if prev.width == frame.width
+                    && prev.height == frame.height
+                    && prev.data == frame.data
+                {
+                    return Ok(None);
+                }
             }
         }
         let frame = Arc::new(frame);
-        let mut actual = profile;
         let hw = if profile.h264 {
-            self.encoder.encode(&frame, profile.width, profile.quality)
+            self.encoder.encode_ext(
+                &frame,
+                profile.width,
+                profile.quality,
+                profile.pframe,
+                force_keyframe || profile_changed || !self.last_was_h264,
+            )
         } else {
-            self.encoder = Default::default();
+            self.encoder.reset();
             None
         };
-        actual.h264 = hw.is_some();
-        let bytes = match hw {
-            Some(data) => data,
-            None => JpegVideoPacket::encode_bgra(&frame, profile.width, profile.quality)
-                .map_err(|e| e.to_string())?,
-        };
-        let packet = if profile.extended {
-            let body = if actual.h264 {
-                &bytes[..]
+
+        if let Some(h264) = hw {
+            self.last_was_h264 = true;
+            self.jpeg_scratch.reset();
+            let codec = if h264.keyframe {
+                crate::stream::CODEC_H264_KEY
             } else {
-                JpegVideoPacket::decode_header(&bytes)
-                    .map_err(|e| e.to_string())?
-                    .jpeg_data
+                crate::stream::CODEC_H264_DELTA
             };
-            crate::stream::packet(
-                actual,
+            let bytes = if profile.extended {
+                crate::stream::packet_ext(
+                    profile,
+                    codec,
+                    host_cropped,
+                    (frame.width, frame.height),
+                    started,
+                    capture,
+                    encode.elapsed().as_micros() as u32,
+                    &h264.bytes,
+                )
+            } else {
+                h264.bytes
+            };
+            self.last = Some((frame, profile, Instant::now()));
+            return Ok(Some(EncodedPacket {
+                bytes,
+                is_h264_delta: !h264.keyframe,
+            }));
+        }
+
+        let switched_from_h264 = self.last_was_h264;
+        self.last_was_h264 = false;
+
+        if profile.extended {
+            let force_full = force_keyframe || profile_changed || refresh_due || switched_from_h264;
+            let encoded = self
+                .jpeg_scratch
+                .encode_incremental(
+                    &frame,
+                    profile.width,
+                    profile.quality,
+                    profile.tile_diff,
+                    force_full,
+                )
+                .map_err(|e| e.to_string())?;
+            let (codec, body) = match encoded {
+                EncodedJpeg::Static => return Ok(None),
+                EncodedJpeg::FullJpeg { jpeg_bytes, .. } => (crate::stream::CODEC_JPEG, jpeg_bytes),
+                EncodedJpeg::TileDiff { payload, .. } => (crate::stream::CODEC_JPEG_TILES, payload),
+            };
+            let bytes = crate::stream::packet_ext(
+                profile,
+                codec,
+                host_cropped,
                 (frame.width, frame.height),
                 started,
                 capture,
                 encode.elapsed().as_micros() as u32,
-                body,
-            )
-        } else {
-            bytes
-        };
+                &body,
+            );
+            self.last = Some((frame, profile, Instant::now()));
+            return Ok(Some(EncodedPacket {
+                bytes,
+                is_h264_delta: false,
+            }));
+        }
+
+        let bytes = JpegVideoPacket::encode_bgra(&frame, profile.width, profile.quality)
+            .map_err(|e| e.to_string())?;
         self.last = Some((frame, profile, Instant::now()));
-        Ok(Some(packet))
+        Ok(Some(EncodedPacket {
+            bytes,
+            is_h264_delta: false,
+        }))
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn monitor_crop(topology: &DisplayTopology, monitor_id: u32) -> Option<(i32, i32, u32, u32)> {
+    if monitor_id <= 1 {
+        return None;
+    }
+    let m = topology.monitors.iter().find(|m| m.id == monitor_id)?;
+    (m.width > 0 && m.height > 0).then_some((m.x, m.y, m.width, m.height))
 }
 
 enum LiveCaptureBackend {
     #[cfg(target_os = "windows")]
     Windows {
         capture: WindowsScreenCapture,
+        topology: DisplayTopology,
         cache: FrameCache,
     },
     #[cfg(target_os = "linux")]
     LinuxX11 {
         capture: Box<X11LiveCapture>,
+        topology: DisplayTopology,
         cache: FrameCache,
     },
     #[cfg(target_os = "linux")]
@@ -285,6 +381,7 @@ impl LiveHostRuntime {
                 LiveHostCapture {
                     inner: LiveCaptureBackend::Windows {
                         capture,
+                        topology: topology.clone(),
                         cache: FrameCache::default(),
                     },
                     stop_flag,
@@ -302,6 +399,7 @@ impl LiveHostRuntime {
                 LiveHostCapture {
                     inner: LiveCaptureBackend::LinuxX11 {
                         capture,
+                        topology: topology.clone(),
                         cache: FrameCache::default(),
                     },
                     stop_flag,
@@ -369,25 +467,71 @@ impl LiveHostCapture {
         self.stop_flag.load(Ordering::SeqCst)
     }
 
-    /// Captures and encodes a frame into an `NDVJ` JPEG packet, returning `Ok(None)` when
-    /// an identical static frame was skipped within the 1s keyframe-refresh interval.
+    /// Refreshes display topology on X11/Windows and returns `Some(new_topo)` if layout changed.
+    pub(crate) fn refresh_topology(&mut self) -> Option<DisplayTopology> {
+        match &mut self.inner {
+            #[cfg(target_os = "windows")]
+            LiveCaptureBackend::Windows { topology, .. } => {
+                let next = win_topology();
+                if next != *topology {
+                    *topology = next.clone();
+                    return Some(next);
+                }
+                None
+            }
+            #[cfg(target_os = "linux")]
+            LiveCaptureBackend::LinuxX11 {
+                capture, topology, ..
+            } => {
+                let next = capture.topology();
+                if next != *topology {
+                    *topology = next.clone();
+                    return Some(next);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Captures and encodes a frame, supporting event-driven static skipping (`XDamage`/DXGI),
+    /// host-side single-monitor cropping, H.264 P-frames, and `NDVT` tile-diff JPEG patches.
     pub(crate) fn capture_packet(
         &mut self,
         profile: crate::stream::Profile,
         interval: std::time::Duration,
-    ) -> Result<Option<Vec<u8>>, String> {
+        force_keyframe: bool,
+    ) -> Result<Option<EncodedPacket>, String> {
         #[cfg(not(target_os = "android"))]
         let started = Instant::now();
         #[cfg(not(target_os = "linux"))]
         let _ = interval;
         match &mut self.inner {
             #[cfg(target_os = "windows")]
-            LiveCaptureBackend::Windows { capture, cache } => {
-                cache.encode(capture.capture_frame()?, profile, started)
+            LiveCaptureBackend::Windows {
+                capture,
+                topology,
+                cache,
+            } => {
+                let crop = monitor_crop(topology, profile.monitor_id);
+                let force = force_keyframe || cache.needs_refresh(profile);
+                let Some(frame) = capture.capture_region(crop, force)? else {
+                    return Ok(None);
+                };
+                cache.encode_ext(frame, profile, started, crop.is_some(), force_keyframe)
             }
             #[cfg(target_os = "linux")]
-            LiveCaptureBackend::LinuxX11 { capture, cache } => {
-                cache.encode(capture.capture_frame()?, profile, started)
+            LiveCaptureBackend::LinuxX11 {
+                capture,
+                topology,
+                cache,
+            } => {
+                let crop = monitor_crop(topology, profile.monitor_id);
+                let force = force_keyframe || cache.needs_refresh(profile);
+                let Some(frame) = capture.capture_region(crop, force)? else {
+                    return Ok(None);
+                };
+                cache.encode_ext(frame, profile, started, crop.is_some(), force_keyframe)
             }
             #[cfg(target_os = "linux")]
             LiveCaptureBackend::LinuxWayland { session, cache } => {
@@ -395,11 +539,17 @@ impl LiveHostCapture {
                     return Ok(None);
                 };
                 let age = crate::stream::now().saturating_sub(frame.pts_ms).min(1000);
-                cache.encode(frame, profile, Instant::now() - Duration::from_millis(age))
+                cache.encode_ext(
+                    frame,
+                    profile,
+                    Instant::now() - Duration::from_millis(age),
+                    false,
+                    force_keyframe,
+                )
             }
             #[cfg(target_os = "android")]
             LiveCaptureBackend::Unsupported => {
-                let _ = profile;
+                let _ = (profile, force_keyframe);
                 Err("host capture unsupported on Android".into())
             }
         }
@@ -421,6 +571,18 @@ impl LiveHostCapture {
 }
 
 impl LiveHostInjector {
+    pub fn update_topology(&mut self, new_topology: DisplayTopology) {
+        match &mut self.inner {
+            #[cfg(target_os = "windows")]
+            LiveInjectorBackend::Windows { topology, .. } => *topology = new_topology,
+            #[cfg(target_os = "linux")]
+            LiveInjectorBackend::LinuxX11 { topology, .. } => *topology = new_topology,
+            _ => {
+                let _ = new_topology;
+            }
+        }
+    }
+
     pub async fn inject_input(&mut self, event: &RemoteInputEvent) -> Result<(), String> {
         match &mut self.inner {
             #[cfg(target_os = "windows")]

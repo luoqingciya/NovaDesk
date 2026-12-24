@@ -3,12 +3,14 @@ package relayws
 import (
 	"bytes"
 	"crypto/ed25519"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/luoqingciya/NovaDesk/server/internal/adapters/httpserver"
 	"github.com/luoqingciya/NovaDesk/server/internal/domain"
 	"github.com/luoqingciya/NovaDesk/server/internal/protocol"
 	protocolv1 "github.com/luoqingciya/NovaDesk/server/internal/protocol/v1"
@@ -214,4 +216,40 @@ func TestRelayHubReapsSilentDeadPeer(t *testing.T) {
 	}
 	active, waiting := hub.Stats()
 	t.Fatalf("expected dead relay session to be reaped, got active=%d waiting=%d", active, waiting)
+}
+
+func TestRelayHubRateLimiterAndByteLimiterCancel(t *testing.T) {
+	pub, _ := testRelayKeypair()
+	limiter := httpserver.NewIPLimiter(1, 100)
+	hub := NewHub(pub, time.Second, 1024, nil).WithProtection(limiter, nil)
+
+	// Consume the single IP slot so next ServeHTTP hits HTTP 429
+	dummyReq := httptest.NewRequest(http.MethodGet, "/ws/relay/v1", nil)
+	dummyReq.RemoteAddr = "198.51.100.7:12345"
+	ip, ok := limiter.Acquire(dummyReq)
+	if !ok {
+		t.Fatal("expected initial acquire to succeed")
+	}
+	defer limiter.Release(ip)
+
+	rec := httptest.NewRecorder()
+	hub.ServeHTTP(rec, dummyReq)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests, got %d", rec.Code)
+	}
+	if _, rejected := hub.Metrics(); rejected == 0 {
+		t.Fatalf("expected rejected connections > 0")
+	}
+
+	// Verify byteLimiter.wait returns immediately when done is closed
+	bl := newByteLimiter(10) // 10 B/s -> would otherwise sleep many seconds
+	done := make(chan struct{})
+	close(done)
+	started := time.Now()
+	if bl.wait(done, 1000) {
+		t.Fatal("expected wait to abort when done is closed")
+	}
+	if time.Since(started) > 100*time.Millisecond {
+		t.Fatalf("byteLimiter.wait did not cancel promptly: %v", time.Since(started))
+	}
 }

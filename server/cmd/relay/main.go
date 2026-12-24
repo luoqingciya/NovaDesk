@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/luoqingciya/NovaDesk/server/internal/adapters/config"
 	"github.com/luoqingciya/NovaDesk/server/internal/adapters/httpserver"
@@ -31,7 +34,13 @@ func main() {
 		logger.Warn("relay voucher verify key not configured; /ws/relay/v1 will reject until configured", "error", err)
 	}
 	voucherKeyFingerprint := config.KeyFingerprint(verifyKey)
-	hub := relayws.NewHub(verifyKey, cfg.PairWaitTimeout, cfg.RelayMaxBytesPerSec, logger)
+	limiter := httpserver.NewIPLimiter(cfg.MaxConnsPerIP, cfg.RateLimitPerSec)
+	hub := relayws.NewHub(verifyKey, cfg.PairWaitTimeout, cfg.RelayMaxBytesPerSec, logger).
+		WithProtection(limiter, cfg.AllowedOrigins)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	hub.StartSweeper(ctx, 30*time.Second)
 
 	tlsEnabled := cfg.TLSCertFile != "" && cfg.TLSKeyFile != ""
 	srv := httpserver.New(
@@ -48,10 +57,20 @@ func main() {
 				"tls_enabled":             tlsEnabled,
 			}
 		},
-	).WithTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
+	).WithMetricsProvider(func(_ context.Context) string {
+		active, waiting := hub.Stats()
+		forwarded, rejected := hub.Metrics()
+		return fmt.Sprintf(
+			"# HELP novadesk_active_relays Active paired relay sessions.\n# TYPE novadesk_active_relays gauge\nnovadesk_active_relays %d\n"+
+				"# HELP novadesk_waiting_peers Relay peers waiting for pairing.\n# TYPE novadesk_waiting_peers gauge\nnovadesk_waiting_peers %d\n"+
+				"# HELP novadesk_relay_bytes_forwarded_total Total encrypted bytes forwarded by relay.\n# TYPE novadesk_relay_bytes_forwarded_total counter\nnovadesk_relay_bytes_forwarded_total %d\n"+
+				"# HELP novadesk_ws_connections_rejected_total Total rejected WebSocket connections.\n# TYPE novadesk_ws_connections_rejected_total counter\nnovadesk_ws_connections_rejected_total{service=\"relay\"} %d",
+			active, waiting, forwarded, rejected,
+		)
+	}).WithTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
 	srv.Handle("/ws/relay/v1", hub)
 
-	if err := httpserver.RunWithSignalsServer(srv, cfg.ShutdownTimeout); err != nil {
+	if err := srv.Run(ctx, cfg.ShutdownTimeout); err != nil {
 		logger.Error("relay server exited with error", "error", err)
 		os.Exit(1)
 	}

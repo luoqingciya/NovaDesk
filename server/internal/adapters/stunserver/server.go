@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"sync/atomic"
 )
 
 const (
@@ -22,8 +23,16 @@ const (
 // Server implements a lightweight RFC 5389 STUN Binding responder over dual-stack UDP
 // so self-hosted and offline NovaDesk deployments can discover reflexive endpoints for NAT hole punching.
 type Server struct {
-	addr   string
-	logger *slog.Logger
+	addr          string
+	logger        *slog.Logger
+	requestsTotal atomic.Uint64
+}
+
+func (s *Server) RequestsTotal() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.requestsTotal.Load()
 }
 
 func New(addr string, logger *slog.Logger) *Server {
@@ -67,6 +76,7 @@ func (s *Server) ServePacketConn(ctx context.Context, pc net.PacketConn) error {
 		if !ok {
 			continue
 		}
+		s.requestsTotal.Add(1)
 		if _, writeErr := pc.WriteTo(resp, remoteAddr); writeErr != nil && ctx.Err() == nil {
 			s.logger.Debug("stun write error", "error", writeErr)
 		}

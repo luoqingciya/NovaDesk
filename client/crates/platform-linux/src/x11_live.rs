@@ -9,9 +9,10 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::time::{SystemTime, UNIX_EPOCH};
 use x11rb::connection::Connection;
+use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::shm::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
-use x11rb::protocol::xtest;
+use x11rb::protocol::{xtest, Event};
 use x11rb::rust_connection::RustConnection;
 
 const IPC_PRIVATE: i32 = 0;
@@ -99,8 +100,8 @@ impl Drop for ShmCapture {
     }
 }
 
-/// Captures frames from the X11 root window via MIT-SHM `ShmGetImage`, falling
-/// back transparently to `GetImage` (`ZPixmap`) when SHM is unavailable.
+/// Captures frames from the X11 root window via MIT-SHM `ShmGetImage` + `XDamage`
+/// event-driven dirty detection, falling back transparently to `GetImage` (`ZPixmap`).
 pub struct X11LiveCapture {
     conn: RustConnection,
     root: u32,
@@ -108,6 +109,9 @@ pub struct X11LiveCapture {
     height: u16,
     shm_supported: bool,
     shm: Option<ShmCapture>,
+    damage: Option<u32>,
+    damage_dirty: bool,
+    last_crop: Option<(i16, i16, u16, u16)>,
     active: bool,
 }
 
@@ -128,6 +132,18 @@ impl X11LiveCapture {
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some();
+        let damage = conn
+            .damage_query_version(1, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|_| {
+                let id = conn.generate_id().ok()?;
+                conn.damage_create(id, root, damage::ReportLevel::NON_EMPTY)
+                    .ok()?
+                    .check()
+                    .ok()?;
+                Some(id)
+            });
         Ok(Self {
             conn,
             root,
@@ -135,11 +151,14 @@ impl X11LiveCapture {
             height,
             shm_supported,
             shm: None,
+            damage,
+            damage_dirty: true,
+            last_crop: None,
             active: true,
         })
     }
 
-    fn try_capture_shm(&mut self, width: u16, height: u16) -> Option<Vec<u8>> {
+    fn try_capture_shm_rect(&mut self, x: i16, y: i16, width: u16, height: u16) -> Option<Vec<u8>> {
         if !self.shm_supported {
             return None;
         }
@@ -162,8 +181,8 @@ impl X11LiveCapture {
             .conn
             .shm_get_image(
                 self.root,
-                0,
-                0,
+                x,
+                y,
                 width,
                 height,
                 !0,
@@ -186,6 +205,92 @@ impl X11LiveCapture {
         Some(data)
     }
 
+    /// Captures the full root window or an optional cropped monitor rectangle `(x, y, w, h)`.
+    /// When `XDamage` is available and `!force`, returns `Ok(None)` without invoking `ShmGetImage`
+    /// whenever no pixels changed since the previous capture.
+    pub fn capture_region(
+        &mut self,
+        crop: Option<(i32, i32, u32, u32)>,
+        force: bool,
+    ) -> Result<Option<RawFrame>, String> {
+        if !self.active {
+            return Err("X11 capture stopped".to_string());
+        }
+        while let Ok(Some(ev)) = self.conn.poll_for_event() {
+            if matches!(ev, Event::DamageNotify(_)) {
+                self.damage_dirty = true;
+            }
+        }
+
+        let need_geom =
+            force || self.damage_dirty || self.last_crop.is_none() || self.damage.is_none();
+        if need_geom {
+            let geom = self
+                .conn
+                .get_geometry(self.root)
+                .map_err(|e| format!("X11 get_geometry failed: {e}"))?
+                .reply()
+                .map_err(|e| format!("X11 get_geometry reply failed: {e}"))?;
+            if geom.width != self.width || geom.height != self.height {
+                self.width = geom.width;
+                self.height = geom.height;
+                self.damage_dirty = true;
+            }
+        }
+
+        let rect = clamp_x11_rect(self.width, self.height, crop);
+        if self.damage.is_some() && !force && !self.damage_dirty && self.last_crop == Some(rect) {
+            return Ok(None);
+        }
+
+        if let Some(dmg) = self.damage {
+            let _ = self.conn.damage_subtract(dmg, 0u32, 0u32);
+            self.damage_dirty = false;
+        }
+
+        let (rx, ry, rw, rh) = rect;
+        let data = if let Some(shm_data) = self.try_capture_shm_rect(rx, ry, rw, rh) {
+            shm_data
+        } else {
+            let reply = self
+                .conn
+                .get_image(ImageFormat::Z_PIXMAP, self.root, rx, ry, rw, rh, !0)
+                .map_err(|e| format!("X11 get_image failed: {e}"))?
+                .reply()
+                .map_err(|e| format!("X11 get_image reply failed: {e}"))?;
+
+            let mut data = reply.data;
+            let expected = usize::from(rw) * usize::from(rh) * 4;
+            if data.len() < expected {
+                return Err(format!(
+                    "unexpected X11 image depth {} ({} bytes < {})",
+                    reply.depth,
+                    data.len(),
+                    expected
+                ));
+            }
+            data.truncate(expected);
+            let (pixels, _) = data.as_chunks_mut::<4>();
+            for px in pixels {
+                px[3] = 255;
+            }
+            data
+        };
+
+        self.last_crop = Some(rect);
+        let pts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        Ok(Some(RawFrame {
+            width: u32::from(rw),
+            height: u32::from(rh),
+            pts_ms,
+            data,
+        }))
+    }
+
     pub fn topology(&self) -> DisplayTopology {
         use x11rb::protocol::randr::ConnectionExt as _;
         let outputs = self
@@ -205,8 +310,28 @@ impl X11LiveCapture {
     }
 }
 
+fn clamp_x11_rect(
+    root_w: u16,
+    root_h: u16,
+    crop: Option<(i32, i32, u32, u32)>,
+) -> (i16, i16, u16, u16) {
+    if let Some((cx, cy, cw, ch)) = crop {
+        let x0 = cx.clamp(0, i32::from(root_w).saturating_sub(1));
+        let y0 = cy.clamp(0, i32::from(root_h).saturating_sub(1));
+        let max_w = (i32::from(root_w) - x0).max(1) as u32;
+        let max_h = (i32::from(root_h) - y0).max(1) as u32;
+        let rw = cw.clamp(1, max_w).min(u32::from(u16::MAX)) as u16;
+        let rh = ch.clamp(1, max_h).min(u32::from(u16::MAX)) as u16;
+        return (x0 as i16, y0 as i16, rw, rh);
+    }
+    (0, 0, root_w.max(1), root_h.max(1))
+}
+
 impl Drop for X11LiveCapture {
     fn drop(&mut self) {
+        if let Some(dmg) = self.damage.take() {
+            let _ = self.conn.damage_destroy(dmg);
+        }
         if let Some(mut seg) = self.shm.take() {
             seg.detach(&self.conn);
         }
@@ -215,66 +340,8 @@ impl Drop for X11LiveCapture {
 
 impl FrameSource for X11LiveCapture {
     fn capture_frame(&mut self) -> Result<RawFrame, String> {
-        if !self.active {
-            return Err("X11 capture stopped".to_string());
-        }
-        let geom = self
-            .conn
-            .get_geometry(self.root)
-            .map_err(|e| format!("X11 get_geometry failed: {e}"))?
-            .reply()
-            .map_err(|e| format!("X11 get_geometry reply failed: {e}"))?;
-        self.width = geom.width;
-        self.height = geom.height;
-
-        let data = if let Some(shm_data) = self.try_capture_shm(self.width, self.height) {
-            shm_data
-        } else {
-            let reply = self
-                .conn
-                .get_image(
-                    ImageFormat::Z_PIXMAP,
-                    self.root,
-                    0,
-                    0,
-                    self.width,
-                    self.height,
-                    !0,
-                )
-                .map_err(|e| format!("X11 get_image failed: {e}"))?
-                .reply()
-                .map_err(|e| format!("X11 get_image reply failed: {e}"))?;
-
-            let mut data = reply.data;
-            let expected = usize::from(self.width) * usize::from(self.height) * 4;
-            if data.len() < expected {
-                return Err(format!(
-                    "unexpected X11 image depth {} ({} bytes < {})",
-                    reply.depth,
-                    data.len(),
-                    expected
-                ));
-            }
-            data.truncate(expected);
-            // X11 ZPixmap at 24/32bpp is BGRX/BGRA little-endian; force alpha to 255.
-            let (pixels, _) = data.as_chunks_mut::<4>();
-            for px in pixels {
-                px[3] = 255;
-            }
-            data
-        };
-
-        let pts_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-
-        Ok(RawFrame {
-            width: u32::from(self.width),
-            height: u32::from(self.height),
-            pts_ms,
-            data,
-        })
+        self.capture_region(None, true)?
+            .ok_or_else(|| "X11 capture returned no frame".to_string())
     }
 
     fn stop(&mut self) {

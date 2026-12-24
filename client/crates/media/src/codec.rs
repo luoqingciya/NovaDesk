@@ -11,6 +11,8 @@ const HEADER_LEN: usize = 21; // 4 magic + 1 ver + 4 width + 4 height + 8 pts_ms
 const JPEG_PACKET_MAGIC: &[u8; 4] = b"NDVJ";
 const JPEG_PACKET_VERSION: u8 = 2;
 const JPEG_HEADER_LEN: usize = 29; // 4 magic + 1 ver + 4 src_w + 4 src_h + 4 enc_w + 4 enc_h + 8 pts_ms
+pub const TILE_DIFF_MAGIC: &[u8; 4] = b"NDVT";
+const TILE_SIZE: usize = 64;
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_JPEG_PACKET_BYTES: usize = 8 * 1024 * 1024;
 
@@ -298,6 +300,352 @@ pub fn frame_quick_hash(data: &[u8]) -> u64 {
     hash ^ (data.len() as u64)
 }
 
+/// Output of `JpegEncodeScratch::encode_incremental`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodedJpeg {
+    /// Identical scaled pixels compared to the previously transmitted frame.
+    Static,
+    /// Full JPEG image bytes (SOI..EOI) for the entire frame.
+    FullJpeg {
+        enc_width: u32,
+        enc_height: u32,
+        jpeg_bytes: Vec<u8>,
+    },
+    /// Incremental `NDVT` tile-diff payload containing only changed rectangular patches.
+    TileDiff {
+        enc_width: u32,
+        enc_height: u32,
+        payload: Vec<u8>,
+    },
+}
+
+/// Decoded patch inside an `NDVT` tile-diff packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedTilePatch<'a> {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub jpeg_data: &'a [u8],
+}
+
+/// Decoded `NDVT` tile-diff packet header + patch slices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedTileDiff<'a> {
+    pub enc_width: u16,
+    pub enc_height: u16,
+    pub patches: Vec<DecodedTilePatch<'a>>,
+}
+
+/// Decodes an `NDVT` incremental tile-diff payload for validation or testing.
+pub fn decode_tile_diff(payload: &[u8]) -> Result<DecodedTileDiff<'_>, CodecError> {
+    if payload.len() < 10 || &payload[..4] != TILE_DIFF_MAGIC {
+        return Err(CodecError::InvalidHeader);
+    }
+    let enc_width = u16::from_le_bytes([payload[4], payload[5]]);
+    let enc_height = u16::from_le_bytes([payload[6], payload[7]]);
+    let count = usize::from(u16::from_le_bytes([payload[8], payload[9]]));
+    if enc_width == 0 || enc_height == 0 || count == 0 || count > 256 {
+        return Err(CodecError::InvalidHeader);
+    }
+    let mut pos = 10usize;
+    let mut patches = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos + 12 > payload.len() {
+            return Err(CodecError::InvalidHeader);
+        }
+        let x = u16::from_le_bytes([payload[pos], payload[pos + 1]]);
+        let y = u16::from_le_bytes([payload[pos + 2], payload[pos + 3]]);
+        let width = u16::from_le_bytes([payload[pos + 4], payload[pos + 5]]);
+        let height = u16::from_le_bytes([payload[pos + 6], payload[pos + 7]]);
+        let jpeg_len = u32::from_le_bytes(payload[pos + 8..pos + 12].try_into().unwrap()) as usize;
+        pos += 12;
+        if width == 0
+            || height == 0
+            || u32::from(x) + u32::from(width) > u32::from(enc_width)
+            || u32::from(y) + u32::from(height) > u32::from(enc_height)
+            || jpeg_len < 4
+            || pos + jpeg_len > payload.len()
+        {
+            return Err(CodecError::InvalidHeader);
+        }
+        patches.push(DecodedTilePatch {
+            x,
+            y,
+            width,
+            height,
+            jpeg_data: &payload[pos..pos + jpeg_len],
+        });
+        pos += jpeg_len;
+    }
+    if pos != payload.len() {
+        return Err(CodecError::InvalidHeader);
+    }
+    Ok(DecodedTileDiff {
+        enc_width,
+        enc_height,
+        patches,
+    })
+}
+
+/// Fast fixed-point bilinear BGRA downscaler that produces noticeably sharper text
+/// than nearest-neighbor while reusing the caller's destination buffer.
+fn downscale_bgra_bilinear_into(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut Vec<u8>,
+    dst_w: usize,
+    dst_h: usize,
+) {
+    dst.resize(dst_w * dst_h * 4, 0);
+    let mut x_map: Vec<(usize, usize, u32)> = Vec::with_capacity(dst_w);
+    let max_x = src_w.saturating_sub(1);
+    let max_y = src_h.saturating_sub(1);
+    for x in 0..dst_w {
+        let fx = if dst_w > 1 {
+            (x as u64 * (max_x as u64) * 256) / ((dst_w - 1) as u64)
+        } else {
+            0
+        };
+        let x0 = (fx >> 8) as usize;
+        let x1 = (x0 + 1).min(max_x);
+        let wx = (fx & 0xFF) as u32;
+        x_map.push((x0 * 4, x1 * 4, wx));
+    }
+
+    for y in 0..dst_h {
+        let fy = if dst_h > 1 {
+            (y as u64 * (max_y as u64) * 256) / ((dst_h - 1) as u64)
+        } else {
+            0
+        };
+        let y0 = (fy >> 8) as usize;
+        let y1 = (y0 + 1).min(max_y);
+        let wy = (fy & 0xFF) as u32;
+        let inv_wy = 256 - wy;
+        let row0 = &src[y0 * src_w * 4..(y0 + 1) * src_w * 4];
+        let row1 = &src[y1 * src_w * 4..(y1 + 1) * src_w * 4];
+        let dst_row = &mut dst[y * dst_w * 4..(y + 1) * dst_w * 4];
+
+        for (x, &(o0, o1, wx)) in x_map.iter().enumerate() {
+            let inv_wx = 256 - wx;
+            let w00 = inv_wx * inv_wy;
+            let w10 = wx * inv_wy;
+            let w01 = inv_wx * wy;
+            let w11 = wx * wy;
+            let d = x * 4;
+            dst_row[d] = ((u32::from(row0[o0]) * w00
+                + u32::from(row0[o1]) * w10
+                + u32::from(row1[o0]) * w01
+                + u32::from(row1[o1]) * w11
+                + 32768)
+                >> 16) as u8;
+            dst_row[d + 1] = ((u32::from(row0[o0 + 1]) * w00
+                + u32::from(row0[o1 + 1]) * w10
+                + u32::from(row1[o0 + 1]) * w01
+                + u32::from(row1[o1 + 1]) * w11
+                + 32768)
+                >> 16) as u8;
+            dst_row[d + 2] = ((u32::from(row0[o0 + 2]) * w00
+                + u32::from(row0[o1 + 2]) * w10
+                + u32::from(row1[o0 + 2]) * w01
+                + u32::from(row1[o1 + 2]) * w11
+                + 32768)
+                >> 16) as u8;
+            dst_row[d + 3] = 255;
+        }
+    }
+}
+
+/// Reusable scratch buffers + previous-frame cache for smooth bilinear downscaling
+/// and `NDVT` tile-diff incremental JPEG encoding without per-frame heap churn.
+#[derive(Default)]
+pub struct JpegEncodeScratch {
+    scaled: Vec<u8>,
+    prev_scaled: Vec<u8>,
+    prev_dims: (u32, u32),
+    prev_quality: u8,
+    tile_buf: Vec<u8>,
+    jpeg_buf: Vec<u8>,
+}
+
+impl JpegEncodeScratch {
+    pub fn reset(&mut self) {
+        self.prev_dims = (0, 0);
+        self.prev_scaled.clear();
+    }
+
+    pub fn encode_incremental(
+        &mut self,
+        frame: &RawFrame,
+        max_width: u32,
+        quality: u8,
+        allow_tile_diff: bool,
+        force_full: bool,
+    ) -> Result<EncodedJpeg, CodecError> {
+        let expected_len = (frame.width as usize)
+            .checked_mul(frame.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or(CodecError::FrameTooLarge)?;
+        if frame.width == 0
+            || frame.height == 0
+            || expected_len > MAX_FRAME_BYTES
+            || frame.data.len() != expected_len
+        {
+            return Err(CodecError::FrameTooLarge);
+        }
+
+        let (enc_w, enc_h) = if max_width > 0 && frame.width > max_width {
+            let scaled_h = ((u64::from(frame.height) * u64::from(max_width))
+                / u64::from(frame.width))
+            .max(1) as u32;
+            (max_width, scaled_h)
+        } else {
+            (frame.width, frame.height)
+        };
+        let enc_u16_w = u16::try_from(enc_w).map_err(|_| CodecError::FrameTooLarge)?;
+        let enc_u16_h = u16::try_from(enc_h).map_err(|_| CodecError::FrameTooLarge)?;
+        let quality = quality.clamp(30, 95);
+
+        let cur_pixels: &[u8] = if enc_w == frame.width && enc_h == frame.height {
+            frame.data.as_slice()
+        } else {
+            downscale_bgra_bilinear_into(
+                &frame.data,
+                frame.width as usize,
+                frame.height as usize,
+                &mut self.scaled,
+                enc_w as usize,
+                enc_h as usize,
+            );
+            self.scaled.as_slice()
+        };
+
+        let ew = enc_w as usize;
+        let eh = enc_h as usize;
+        let stride = ew * 4;
+        let same_shape =
+            self.prev_dims == (enc_w, enc_h) && self.prev_scaled.len() == cur_pixels.len();
+
+        if allow_tile_diff && !force_full && same_shape && self.prev_quality == quality {
+            let tiles_x = ew.div_ceil(TILE_SIZE);
+            let tiles_y = eh.div_ceil(TILE_SIZE);
+            let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
+            let mut dirty_pixels = 0usize;
+
+            for ty in 0..tiles_y {
+                let y0 = ty * TILE_SIZE;
+                let th = (eh - y0).min(TILE_SIZE);
+                let mut run_start: Option<usize> = None;
+
+                for tx in 0..tiles_x {
+                    let x0 = tx * TILE_SIZE;
+                    let tw = (ew - x0).min(TILE_SIZE);
+                    let mut dirty = false;
+                    for row in y0..y0 + th {
+                        let off = row * stride + x0 * 4;
+                        let end = off + tw * 4;
+                        if cur_pixels[off..end] != self.prev_scaled[off..end] {
+                            dirty = true;
+                            break;
+                        }
+                    }
+                    if dirty {
+                        if run_start.is_none() {
+                            run_start = Some(x0);
+                        }
+                    } else if let Some(rx) = run_start.take() {
+                        let rw = x0 - rx;
+                        dirty_pixels += rw * th;
+                        runs.push((rx, y0, rw, th));
+                    }
+                }
+                if let Some(rx) = run_start.take() {
+                    let rw = ew - rx;
+                    dirty_pixels += rw * th;
+                    runs.push((rx, y0, rw, th));
+                }
+            }
+
+            if dirty_pixels == 0 {
+                return Ok(EncodedJpeg::Static);
+            }
+
+            let total_pixels = ew * eh;
+            if dirty_pixels * 100 <= total_pixels * 45 && runs.len() <= 64 {
+                let mut payload = Vec::with_capacity(10 + runs.len() * 1024);
+                payload.extend_from_slice(TILE_DIFF_MAGIC);
+                payload.extend_from_slice(&enc_u16_w.to_le_bytes());
+                payload.extend_from_slice(&enc_u16_h.to_le_bytes());
+                payload.extend_from_slice(&(runs.len() as u16).to_le_bytes());
+
+                for &(rx, ry, rw, rh) in &runs {
+                    self.tile_buf.clear();
+                    self.tile_buf.reserve(rw * rh * 4);
+                    for row in ry..ry + rh {
+                        let off = row * stride + rx * 4;
+                        let end = off + rw * 4;
+                        self.tile_buf.extend_from_slice(&cur_pixels[off..end]);
+                        self.prev_scaled[off..end].copy_from_slice(&cur_pixels[off..end]);
+                    }
+                    self.jpeg_buf.clear();
+                    let encoder = jpeg_encoder::Encoder::new(&mut self.jpeg_buf, quality);
+                    encoder
+                        .encode(
+                            &self.tile_buf,
+                            rw as u16,
+                            rh as u16,
+                            jpeg_encoder::ColorType::Bgra,
+                        )
+                        .map_err(|e| CodecError::Compression(e.to_string()))?;
+                    payload.extend_from_slice(&(rx as u16).to_le_bytes());
+                    payload.extend_from_slice(&(ry as u16).to_le_bytes());
+                    payload.extend_from_slice(&(rw as u16).to_le_bytes());
+                    payload.extend_from_slice(&(rh as u16).to_le_bytes());
+                    payload.extend_from_slice(&(self.jpeg_buf.len() as u32).to_le_bytes());
+                    payload.extend_from_slice(&self.jpeg_buf);
+                }
+                if payload.len() <= MAX_JPEG_PACKET_BYTES {
+                    return Ok(EncodedJpeg::TileDiff {
+                        enc_width: enc_w,
+                        enc_height: enc_h,
+                        payload,
+                    });
+                }
+            }
+        } else if !force_full
+            && same_shape
+            && self.prev_quality == quality
+            && self.prev_scaled == cur_pixels
+        {
+            return Ok(EncodedJpeg::Static);
+        }
+
+        self.jpeg_buf.clear();
+        let encoder = jpeg_encoder::Encoder::new(&mut self.jpeg_buf, quality);
+        encoder
+            .encode(
+                cur_pixels,
+                enc_u16_w,
+                enc_u16_h,
+                jpeg_encoder::ColorType::Bgra,
+            )
+            .map_err(|e| CodecError::Compression(e.to_string()))?;
+
+        self.prev_scaled.clear();
+        self.prev_scaled.extend_from_slice(cur_pixels);
+        self.prev_dims = (enc_w, enc_h);
+        self.prev_quality = quality;
+
+        Ok(EncodedJpeg::FullJpeg {
+            enc_width: enc_w,
+            enc_height: enc_h,
+            jpeg_bytes: self.jpeg_buf.clone(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +730,87 @@ mod tests {
         let n = decoded.jpeg_data.len();
         assert_eq!(&decoded.jpeg_data[n - 2..], &[0xFF, 0xD9]);
         assert_ne!(frame_quick_hash(&frame.data), 0);
+    }
+
+    #[test]
+    fn incremental_tile_diff_skips_static_and_cuts_partial_update_bandwidth() {
+        let mut scratch = JpegEncodeScratch::default();
+        let mut frame = generate_test_pattern_bgra(1280, 720, 1);
+
+        // First frame must be a full JPEG
+        let first = scratch
+            .encode_incremental(&frame, 1280, 72, true, false)
+            .unwrap();
+        let full_len = match first {
+            EncodedJpeg::FullJpeg {
+                enc_width,
+                enc_height,
+                jpeg_bytes,
+            } => {
+                assert_eq!((enc_width, enc_height), (1280, 720));
+                jpeg_bytes.len()
+            }
+            other => panic!("expected FullJpeg on first frame, got {other:?}"),
+        };
+
+        // Identical second frame returns Static (0 bytes)
+        assert_eq!(
+            scratch
+                .encode_incremental(&frame, 1280, 72, true, false)
+                .unwrap(),
+            EncodedJpeg::Static
+        );
+
+        // Modify a small 40x24 caret/text region inside one 64x64 tile
+        for y in 100..124usize {
+            for x in 200..240usize {
+                let off = (y * 1280 + x) * 4;
+                frame.data[off] ^= 0xFF;
+                frame.data[off + 1] ^= 0x7F;
+                frame.data[off + 2] ^= 0x3F;
+            }
+        }
+        let diff = scratch
+            .encode_incremental(&frame, 1280, 72, true, false)
+            .unwrap();
+        match diff {
+            EncodedJpeg::TileDiff {
+                enc_width,
+                enc_height,
+                payload,
+            } => {
+                assert_eq!((enc_width, enc_height), (1280, 720));
+                assert!(
+                    payload.len() * 5 < full_len,
+                    "expected >80% reduction: tile_diff={} vs full={}",
+                    payload.len(),
+                    full_len
+                );
+                let parsed = decode_tile_diff(&payload).unwrap();
+                assert_eq!((parsed.enc_width, parsed.enc_height), (1280, 720));
+                assert_eq!(parsed.patches.len(), 1);
+                let p = &parsed.patches[0];
+                assert_eq!(&p.jpeg_data[..2], &[0xFF, 0xD8]);
+                assert_eq!(&p.jpeg_data[p.jpeg_data.len() - 2..], &[0xFF, 0xD9]);
+            }
+            other => panic!("expected TileDiff on small region update, got {other:?}"),
+        }
+
+        // Next identical frame is Static again (prev_scaled was updated in-place)
+        assert_eq!(
+            scratch
+                .encode_incremental(&frame, 1280, 72, true, false)
+                .unwrap(),
+            EncodedJpeg::Static
+        );
+
+        // Large screen change (>45%) falls back to FullJpeg cleanly
+        let next_full = generate_test_pattern_bgra(1280, 720, 99);
+        assert!(matches!(
+            scratch
+                .encode_incremental(&next_full, 1280, 72, true, false)
+                .unwrap(),
+            EncodedJpeg::FullJpeg { .. }
+        ));
     }
 }

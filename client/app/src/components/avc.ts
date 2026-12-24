@@ -1,5 +1,5 @@
-// The host sends independently decodable Annex B access units, so a busy
-// viewer can skip directly to the latest one without a keyframe request.
+// Decodes Annex B H.264 streams supporting both all-IDR legacy streams and
+// inter-frame P-frame streams with PLI keyframe recovery on gaps or errors.
 const config: VideoDecoderConfig = {
   codec: "avc1.42E020",
   optimizeForLatency: true,
@@ -26,8 +26,26 @@ export class AvcDecoder {
   private timer?: number;
   private stamp = 0;
   private failed = false;
+  private awaitingKey = true;
+  private lastPliAt = 0;
 
-  constructor(private fallback: () => void) {}
+  constructor(
+    private fallback: () => void,
+    private onRequestKeyframe?: () => void,
+  ) {}
+
+  private requestPli() {
+    const now = performance.now();
+    if (now - this.lastPliAt >= 150) {
+      this.lastPliAt = now;
+      this.onRequestKeyframe?.();
+    }
+  }
+
+  resetForKeyframe() {
+    this.awaitingKey = true;
+    this.requestPli();
+  }
 
   private finish(frame: VideoFrame | null) {
     clearTimeout(this.timer);
@@ -45,26 +63,41 @@ export class AvcDecoder {
 
   close() {
     this.failed = true;
+    this.awaitingKey = true;
     this.finish(null);
     if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
     this.decoder = undefined;
   }
 
-  async decode(data: Uint8Array<ArrayBuffer>): Promise<VideoFrame | null> {
+  async decode(data: Uint8Array<ArrayBuffer>, isKey = true): Promise<VideoFrame | null> {
     const selected = await this.supported;
     if (this.failed || !selected) return null;
+    if (!isKey && this.awaitingKey) {
+      this.requestPli();
+      return null;
+    }
     return new Promise(resolve => {
       this.pending = resolve;
       try {
         if (!this.decoder) {
           this.decoder = new VideoDecoder({
-            output: frame => this.finish(frame),
+            output: frame => {
+              if (isKey) this.awaitingKey = false;
+              this.finish(frame);
+            },
             error: () => this.fail(),
           });
           this.decoder.configure(selected);
         }
         this.timer = window.setTimeout(() => this.fail(), 800);
-        this.decoder.decode(new EncodedVideoChunk({ type: "key", timestamp: ++this.stamp * 16667, data }));
+        this.decoder.decode(new EncodedVideoChunk({
+          type: isKey ? "key" : "delta",
+          timestamp: ++this.stamp * 16667,
+          data,
+        }));
+        if (isKey) {
+          this.awaitingKey = false;
+        }
       } catch {
         this.fail();
       }

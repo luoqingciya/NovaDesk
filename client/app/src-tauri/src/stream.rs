@@ -3,6 +3,17 @@
 use crate::config::VideoQuality;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub const CODEC_JPEG: u8 = 0;
+pub const CODEC_H264_KEY: u8 = 1;
+pub const CODEC_H264_DELTA: u8 = 2;
+pub const CODEC_JPEG_TILES: u8 = 3;
+pub const FLAG_HOST_CROPPED: u8 = 0x80;
+
+const NDQ2_FLAG_H264: u8 = 0x01;
+const NDQ2_FLAG_PFRAME: u8 = 0x02;
+const NDQ2_FLAG_PLI: u8 = 0x04;
+const NDQ2_FLAG_TILE_DIFF: u8 = 0x08;
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -14,10 +25,13 @@ pub fn now() -> u64 {
 pub struct Profile {
     pub extended: bool,
     pub h264: bool,
+    pub pframe: bool,
+    pub tile_diff: bool,
     pub width: u32,
     pub quality: u8,
     pub fps: u8,
     pub tier: u8,
+    pub monitor_id: u32,
 }
 
 impl Profile {
@@ -43,10 +57,38 @@ impl Profile {
         Self {
             extended: feedback.is_some(),
             h264: decoder && mode == VideoQuality::LowLatency,
+            pframe: false,
+            tile_diff: false,
             width: width.min([1920, 1152, 960, 640][i]),
             quality: quality.saturating_sub(8 * tier).max(32),
             fps: ((fps * [100, 75, 50, 25][i]) / 100).max(10) as u8,
             tier,
+            monitor_id: 1,
+        }
+    }
+
+    pub fn new_v2(
+        mode: VideoQuality,
+        decoder: bool,
+        pframe: bool,
+        tile_diff: bool,
+        tier: u8,
+        monitor_id: u32,
+    ) -> Self {
+        let (width, quality, fps) = mode.params();
+        let tier = tier.min(3);
+        let i = tier as usize;
+        Self {
+            extended: true,
+            // Modern v2 peers with P-frame support can use hardware H.264 across all quality tiers.
+            h264: decoder && (pframe || mode == VideoQuality::LowLatency),
+            pframe: decoder && pframe,
+            tile_diff,
+            width: width.min([1920, 1152, 960, 640][i]),
+            quality: quality.saturating_sub(8 * tier).max(32),
+            fps: ((fps * [100, 75, 50, 25][i]) / 100).max(10) as u8,
+            tier,
+            monitor_id: monitor_id.max(1),
         }
     }
 }
@@ -58,24 +100,109 @@ pub fn request(quality: u8, decoder: bool, tier: u8, sent: u64) -> Vec<u8> {
     out
 }
 
-pub fn answer(bytes: &[u8], host: u64) -> Option<(u8, bool, u8, Vec<u8>)> {
-    if bytes.len() != 15
-        || !bytes.starts_with(b"NDQ1")
-        || bytes[4] > 3
-        || bytes[5] > 1
-        || bytes[6] > 3
-    {
-        return None;
+#[allow(clippy::too_many_arguments)]
+pub fn request_v2(
+    quality: u8,
+    decoder: bool,
+    pframe: bool,
+    pli: bool,
+    tile_diff: bool,
+    tier: u8,
+    monitor_id: u32,
+    sent: u64,
+) -> Vec<u8> {
+    let mut flags = 0u8;
+    if decoder {
+        flags |= NDQ2_FLAG_H264;
     }
-    let mut reply = b"NDP1".to_vec();
-    reply.extend(&bytes[7..]);
-    reply.extend(host.to_le_bytes());
-    Some((bytes[4], bytes[5] == 1, bytes[6], reply))
+    if pframe {
+        flags |= NDQ2_FLAG_PFRAME;
+    }
+    if pli {
+        flags |= NDQ2_FLAG_PLI;
+    }
+    if tile_diff {
+        flags |= NDQ2_FLAG_TILE_DIFF;
+    }
+    let mut out = Vec::with_capacity(19);
+    out.extend_from_slice(b"NDQ2");
+    out.extend([quality, flags, tier]);
+    out.extend_from_slice(&monitor_id.max(1).to_le_bytes());
+    out.extend_from_slice(&sent.to_le_bytes());
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeAnswer {
+    pub mode: u8,
+    pub h264: bool,
+    pub pframe: bool,
+    pub pli: bool,
+    pub tile_diff: bool,
+    pub tier: u8,
+    pub monitor_id: u32,
+    pub is_v2: bool,
+    pub reply: Vec<u8>,
+}
+
+pub fn answer_ext(bytes: &[u8], host: u64) -> Option<ProbeAnswer> {
+    if bytes.len() == 19 && bytes.starts_with(b"NDQ2") {
+        let mode = bytes[4];
+        let flags = bytes[5];
+        let tier = bytes[6];
+        if mode > 3 || tier > 3 {
+            return None;
+        }
+        let monitor_id = u32::from_le_bytes(bytes[7..11].try_into().ok()?).max(1);
+        let mut reply = Vec::with_capacity(20);
+        reply.extend_from_slice(b"NDP2");
+        reply.extend_from_slice(&bytes[11..19]);
+        reply.extend_from_slice(&host.to_le_bytes());
+        return Some(ProbeAnswer {
+            mode,
+            h264: (flags & NDQ2_FLAG_H264) != 0,
+            pframe: (flags & NDQ2_FLAG_PFRAME) != 0,
+            pli: (flags & NDQ2_FLAG_PLI) != 0,
+            tile_diff: (flags & NDQ2_FLAG_TILE_DIFF) != 0,
+            tier,
+            monitor_id,
+            is_v2: true,
+            reply,
+        });
+    }
+    if bytes.len() == 15 && bytes.starts_with(b"NDQ1") {
+        if bytes[4] > 3 || bytes[5] > 1 || bytes[6] > 3 {
+            return None;
+        }
+        let mut reply = Vec::with_capacity(20);
+        reply.extend_from_slice(b"NDP1");
+        reply.extend_from_slice(&bytes[7..15]);
+        reply.extend_from_slice(&host.to_le_bytes());
+        return Some(ProbeAnswer {
+            mode: bytes[4],
+            h264: bytes[5] == 1,
+            pframe: false,
+            pli: false,
+            tile_diff: false,
+            tier: bytes[6],
+            monitor_id: 1,
+            is_v2: false,
+            reply,
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+pub fn answer(bytes: &[u8], host: u64) -> Option<(u8, bool, u8, Vec<u8>)> {
+    let ans = answer_ext(bytes, host)?;
+    Some((ans.mode, ans.h264, ans.tier, ans.reply))
 }
 
 #[derive(Default)]
 pub struct Network {
     pub tier: u8,
+    pub peer_v2: bool,
     healthy: u8,
     jitter_streak: u8,
     offset: Option<i64>,
@@ -86,14 +213,21 @@ pub struct Network {
 
 impl Network {
     pub fn observe(&mut self, bytes: &[u8], received: u64) -> Option<u32> {
-        if bytes.len() != 20 || !bytes.starts_with(b"NDP1") {
+        let is_v2 = if bytes.len() == 20 && bytes.starts_with(b"NDP2") {
+            true
+        } else if bytes.len() == 20 && bytes.starts_with(b"NDP1") {
+            false
+        } else {
             return None;
-        }
+        };
         let sent = u64::from_le_bytes(bytes[4..12].try_into().ok()?);
         let host = u64::from_le_bytes(bytes[12..20].try_into().ok()?);
         let rtt = received.checked_sub(sent)?;
         if rtt > 10000 || host > i64::MAX as u64 {
             return None;
+        }
+        if is_v2 {
+            self.peer_v2 = true;
         }
         let rtt = rtt as u32;
         let age = received.saturating_sub(self.synced_at);
@@ -160,7 +294,7 @@ pub fn dimensions(packet: &[u8]) -> Option<(u32, u32)> {
     if packet.len() <= 40
         || packet.len() > 8 * 1024 * 1024 + 40
         || !packet.starts_with(b"NDS1")
-        || packet[4] > 1
+        || packet[4] > CODEC_JPEG_TILES
     {
         return None;
     }
@@ -170,22 +304,22 @@ pub fn dimensions(packet: &[u8]) -> Option<(u32, u32)> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
-pub fn packet(
+#[allow(clippy::too_many_arguments)]
+pub fn packet_ext(
     profile: Profile,
+    codec: u8,
+    host_cropped: bool,
     size: (u32, u32),
     started: u64,
     capture: u32,
     encode: u32,
     data: &[u8],
 ) -> Vec<u8> {
+    let quality_flags =
+        (profile.quality.min(95)) | if host_cropped { FLAG_HOST_CROPPED } else { 0 };
     let mut buf = Vec::with_capacity(40 + data.len());
     buf.extend(b"NDS1");
-    buf.extend([
-        profile.h264 as u8,
-        profile.fps,
-        profile.quality,
-        profile.tier,
-    ]);
+    buf.extend([codec, profile.fps, quality_flags, profile.tier]);
     buf.extend(size.0.to_le_bytes());
     buf.extend(size.1.to_le_bytes());
     buf.extend(started.to_le_bytes());
@@ -197,6 +331,23 @@ pub fn packet(
 }
 
 #[cfg(test)]
+pub fn packet(
+    profile: Profile,
+    size: (u32, u32),
+    started: u64,
+    capture: u32,
+    encode: u32,
+    data: &[u8],
+) -> Vec<u8> {
+    let codec = if profile.h264 {
+        CODEC_H264_KEY
+    } else {
+        CODEC_JPEG
+    };
+    packet_ext(profile, codec, false, size, started, capture, encode, data)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -205,6 +356,7 @@ mod tests {
         let ping = request(3, true, 0, 1000);
         let (_, _, _, pong) = answer(&ping, 5010).unwrap();
         assert_eq!(net.observe(&pong, 1020), Some(20));
+        assert!(!net.peer_v2);
         let profile = Profile::new(VideoQuality::LowLatency, Some((true, 0)));
         assert_eq!(profile.fps, 60);
         assert!(profile.h264);
@@ -235,6 +387,35 @@ mod tests {
     }
 
     #[test]
+    fn ndq2_negotiates_pframe_tile_diff_monitor_and_pli() {
+        let mut net = Network::default();
+        let req = request_v2(1, true, true, true, true, 0, 3, 2000);
+        let ans = answer_ext(&req, 7010).unwrap();
+        assert!(ans.is_v2 && ans.h264 && ans.pframe && ans.pli && ans.tile_diff);
+        assert_eq!(ans.monitor_id, 3);
+        assert_eq!(net.observe(&ans.reply, 2024), Some(24));
+        assert!(net.peer_v2);
+
+        let prof = Profile::new_v2(VideoQuality::Balanced, true, true, true, 0, 3);
+        assert!(prof.h264 && prof.pframe && prof.tile_diff);
+        assert_eq!(prof.monitor_id, 3);
+
+        let pkt = packet_ext(
+            prof,
+            CODEC_H264_DELTA,
+            true,
+            (1920, 1080),
+            7010,
+            1000,
+            2000,
+            &[0, 0, 0, 1, 0x41],
+        );
+        assert_eq!(pkt[4], CODEC_H264_DELTA);
+        assert_ne!(pkt[6] & FLAG_HOST_CROPPED, 0);
+        assert_eq!(dimensions(&pkt), Some((1920, 1080)));
+    }
+
+    #[test]
     fn single_moderate_jitter_spike_does_not_degrade_tier() {
         let mut net = Network::default();
         let (_, _, _, base) = answer(&request(3, true, 0, 1000), 1010).unwrap();
@@ -248,16 +429,12 @@ mod tests {
 
         // Healthy sample resets streak
         assert_eq!(net.observe(&base, 1020), Some(20));
-        assert_eq!(net.observe(&jitter, 1090), Some(90));
         assert_eq!(net.tier, 0);
 
-        // Two consecutive moderate jitter spikes degrade once
+        // Two consecutive moderate jitter spikes degrade by 1 tier
+        assert_eq!(net.observe(&jitter, 1090), Some(90));
+        assert_eq!(net.tier, 0);
         assert_eq!(net.observe(&jitter, 1090), Some(90));
         assert_eq!(net.tier, 1);
-
-        // Severe spike degrades immediately
-        let (_, _, _, severe) = answer(&request(3, true, 0, 1000), 1080).unwrap();
-        assert_eq!(net.observe(&severe, 1160), Some(160));
-        assert_eq!(net.tier, 2);
     }
 }

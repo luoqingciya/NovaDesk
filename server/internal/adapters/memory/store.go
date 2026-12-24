@@ -10,6 +10,7 @@ import (
 
 const maxDedupEntriesPerDevice = 512
 const maxRecentEnded = 1024
+const defaultMaxRetiredIDs = 262144
 
 type dedupEntry struct {
 	id        string
@@ -17,25 +18,36 @@ type dedupEntry struct {
 }
 
 type Store struct {
-	mu          sync.RWMutex
-	leases      map[string]domain.DeviceLease
-	sessions    map[string]domain.SessionRecord // pending and active only
-	recentEnded map[string]domain.SessionRecord
-	endedOrder  []string
-	nextEnded   int
-	retiredIDs  map[string]struct{}
-	vouchers    map[string]domain.RelayVoucher
-	seenMsgs    map[string][]dedupEntry
+	mu            sync.RWMutex
+	leases        map[string]domain.DeviceLease
+	sessions      map[string]domain.SessionRecord // pending and active only
+	recentEnded   map[string]domain.SessionRecord
+	endedOrder    []string
+	nextEnded     int
+	retiredIDs    map[string]struct{}
+	retiredOrder  []string
+	nextRetired   int
+	maxRetiredIDs int
+	vouchers      map[string]domain.RelayVoucher
+	seenMsgs      map[string][]dedupEntry
 }
 
 func NewStore() *Store {
+	return NewStoreWithMaxRetired(defaultMaxRetiredIDs)
+}
+
+func NewStoreWithMaxRetired(maxRetired int) *Store {
+	if maxRetired <= 0 {
+		maxRetired = defaultMaxRetiredIDs
+	}
 	return &Store{
-		leases:      make(map[string]domain.DeviceLease),
-		sessions:    make(map[string]domain.SessionRecord),
-		recentEnded: make(map[string]domain.SessionRecord),
-		retiredIDs:  make(map[string]struct{}),
-		vouchers:    make(map[string]domain.RelayVoucher),
-		seenMsgs:    make(map[string][]dedupEntry),
+		leases:        make(map[string]domain.DeviceLease),
+		sessions:      make(map[string]domain.SessionRecord),
+		recentEnded:   make(map[string]domain.SessionRecord),
+		retiredIDs:    make(map[string]struct{}),
+		maxRetiredIDs: maxRetired,
+		vouchers:      make(map[string]domain.RelayVoucher),
+		seenMsgs:      make(map[string][]dedupEntry),
 	}
 }
 
@@ -87,8 +99,8 @@ func (s *Store) CountActiveLeases(_ context.Context, now time.Time) (int, error)
 }
 
 // finishLocked removes terminal records from the live sweep immediately.
-// Keep recent details for late responses. Older IDs remain reserved for
-// the lifetime of this store, just as before compaction.
+// Keep recent details for late responses and retain retired IDs in a bounded
+// FIFO ring so long-running signal servers never grow memory unboundedly.
 func (s *Store) finishLocked(rec domain.SessionRecord) {
 	delete(s.sessions, rec.SessionID)
 	rec.Status = domain.StatusEnded
@@ -97,11 +109,67 @@ func (s *Store) finishLocked(rec domain.SessionRecord) {
 	} else {
 		oldest := s.endedOrder[s.nextEnded]
 		delete(s.recentEnded, oldest)
-		s.retiredIDs[oldest] = struct{}{}
+		s.retireIDLocked(oldest)
 		s.endedOrder[s.nextEnded] = rec.SessionID
 		s.nextEnded = (s.nextEnded + 1) % maxRecentEnded
 	}
 	s.recentEnded[rec.SessionID] = rec
+}
+
+func (s *Store) retireIDLocked(id string) {
+	if _, exists := s.retiredIDs[id]; exists {
+		return
+	}
+	if len(s.retiredOrder) < s.maxRetiredIDs {
+		s.retiredOrder = append(s.retiredOrder, id)
+	} else {
+		evicted := s.retiredOrder[s.nextRetired]
+		delete(s.retiredIDs, evicted)
+		s.retiredOrder[s.nextRetired] = id
+		s.nextRetired = (s.nextRetired + 1) % s.maxRetiredIDs
+	}
+	s.retiredIDs[id] = struct{}{}
+}
+
+// RetiredSessionCount returns the number of retired session IDs currently tracked.
+func (s *Store) RetiredSessionCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.retiredIDs)
+}
+
+// CleanupExpired prunes expired/redeemed vouchers, expired message dedup entries,
+// and expired device leases to bound long-running memory usage.
+func (s *Store) CleanupExpired(_ context.Context, now time.Time) (removedVouchers, removedDedup int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for token, v := range s.vouchers {
+		if v.Redeemed || !now.Before(v.ExpiresAt) {
+			delete(s.vouchers, token)
+			removedVouchers++
+		}
+	}
+	for devID, entries := range s.seenMsgs {
+		kept := entries[:0]
+		for _, entry := range entries {
+			if now.Before(entry.expiresAt) {
+				kept = append(kept, entry)
+			} else {
+				removedDedup++
+			}
+		}
+		if len(kept) == 0 {
+			delete(s.seenMsgs, devID)
+		} else {
+			s.seenMsgs[devID] = kept
+		}
+	}
+	for id, lease := range s.leases {
+		if !lease.IsActive(now) {
+			delete(s.leases, id)
+		}
+	}
+	return removedVouchers, removedDedup
 }
 
 func (s *Store) CreateSession(_ context.Context, session domain.SessionRecord) error {

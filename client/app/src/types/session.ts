@@ -131,6 +131,7 @@ export interface ClientSnapshot {
   activity_log: string[];
   close_to_tray: boolean;
   start_minimized?: boolean;
+  clipboard_sync?: boolean;
   locale: string;
   host_auth: HostAuthState;
   last_reject_reason: string | null;
@@ -168,7 +169,9 @@ export interface VideoFrameMessage {
   ptsMs: number;
   encodedBytes: Uint8Array;
   stream?: {
-    codec: "JPEG" | "H.264";
+    codec: "JPEG" | "H.264" | "JPEG-TILES";
+    keyframe?: boolean;
+    hostCropped?: boolean;
     targetFps: number;
     tier: number;
     captureMs: number;

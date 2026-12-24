@@ -1,7 +1,7 @@
 import { displayRegion, sourceRect, type Geometry } from "./displayRegion";
 import { act, fireEvent, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { createTestBridge } from "../api/clientBridge";
+import { createTestBridge, decodeVideoFrameBuffer } from "../api/clientBridge";
 import { RemoteCanvas } from "./RemoteCanvas";
 
 afterEach(() => {
@@ -68,4 +68,26 @@ it("crops a scaled desktop with negative origin and targets the same output", as
   vi.stubGlobal("PointerEvent", MouseEvent);
   fireEvent.pointerDown(canvas, { button: 0, clientX: 0, clientY: 0 });
   expect(h.sentInputs[0]).toMatchObject({ kind: "pointer_move", monitor_id: 3 });
+});
+
+it("decodes NDS1 P-frame, tile-diff, and host-cropped header flags", () => {
+  const buf = new Uint8Array(48);
+  const view = new DataView(buf.buffer);
+  view.setUint32(0, 0x4e445331); // "NDS1"
+  buf[4] = 2; // H.264 delta
+  buf[5] = 60;
+  buf[6] = 68 | 0x80; // quality 68 + hostCropped
+  buf[7] = 1;
+  view.setUint32(8, 1920, true);
+  view.setUint32(12, 1080, true);
+  const delta = decodeVideoFrameBuffer(buf);
+  expect(delta?.stream?.codec).toBe("H.264");
+  expect(delta?.stream?.keyframe).toBe(false);
+  expect(delta?.stream?.hostCropped).toBe(true);
+
+  buf[4] = 3; // JPEG-TILES
+  buf[6] = 70; // not hostCropped
+  const tiles = decodeVideoFrameBuffer(buf);
+  expect(tiles?.stream?.codec).toBe("JPEG-TILES");
+  expect(tiles?.stream?.hostCropped).toBe(false);
 });

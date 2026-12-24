@@ -19,11 +19,15 @@ const SEND_WINDOW_CHUNKS: usize = 160;
 const REORDER_WINDOW_CHUNKS: usize = 320;
 const MIN_CWND_CHUNKS: usize = 16;
 const MAX_RTX_PER_TICK: usize = 16;
+const PACING_BURST_CHUNKS: usize = 8;
+const CAP_EXPRESS: u8 = 0x01;
 
 const PKT_DATA: u8 = 1;
 const PKT_ACK: u8 = 2;
 const PKT_PING: u8 = 3;
 const PKT_CLOSE: u8 = 4;
+const PKT_EXPRESS: u8 = 5;
+const PKT_EXPRESS_ACK: u8 = 6;
 
 fn session_punch_tag(session_id: &str) -> [u8; 8] {
     let mut hasher = Sha256::new();
@@ -160,7 +164,7 @@ fn encode_chunk_packet(
     let mut pkt = Vec::with_capacity(DATA_HEADER_LEN + payload.len());
     pkt.extend_from_slice(DATA_MAGIC);
     pkt.push(pkt_type);
-    pkt.push(0);
+    pkt.push(CAP_EXPRESS);
     pkt.extend_from_slice(&seq.to_be_bytes());
     pkt.extend_from_slice(&ack.to_be_bytes());
     pkt.extend_from_slice(&sack_bits.to_be_bytes());
@@ -168,10 +172,11 @@ fn encode_chunk_packet(
     pkt
 }
 
-/// Reliable ordered frame transport over a hole-punched `UdpSocket`.
-/// Implements selective-ACK ARQ so E2E AEAD frames arrive intact and in exact sequence order.
+/// Reliable ordered frame transport over a hole-punched `UdpSocket`, with a
+/// negotiated non-HOL express lane for latency-sensitive small frames (Input/Control).
 pub struct UdpFrameChannel {
     tx_app: mpsc::Sender<Vec<u8>>,
+    tx_prio: mpsc::Sender<Vec<u8>>,
     rx_app: mpsc::Receiver<Vec<u8>>,
     prefetched: Option<Vec<u8>>,
     pump_task: Arc<JoinHandle<()>>,
@@ -179,6 +184,7 @@ pub struct UdpFrameChannel {
 
 pub struct UdpFrameWriter {
     tx_app: mpsc::Sender<Vec<u8>>,
+    tx_prio: mpsc::Sender<Vec<u8>>,
     pump_task: Arc<JoinHandle<()>>,
 }
 
@@ -196,19 +202,22 @@ impl UdpFrameChannel {
         role: SessionRole,
     ) -> Self {
         let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(4);
-        let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>(32);
+        let (tx_prio, rx_prio) = mpsc::channel::<Vec<u8>>(32);
+        let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>(64);
         let tag = session_punch_tag(session_id);
-        let pump_task = Arc::new(tokio::spawn(run_udp_arq_pump(
+        let pump_task = Arc::new(tokio::spawn(run_udp_arq_pump_with_priority(
             socket,
             peer_addr,
             tag,
             role,
             rx_in,
+            rx_prio,
             tx_out,
             Duration::from_secs(15),
         )));
         Self {
             tx_app: tx_in,
+            tx_prio,
             rx_app: rx_out,
             prefetched: None,
             pump_task,
@@ -238,6 +247,19 @@ impl UdpFrameChannel {
             .map_err(|_| TransportError::Closed)
     }
 
+    pub async fn send_priority_binary(&mut self, data: Vec<u8>) -> Result<(), TransportError> {
+        if data.is_empty() || data.len() > MAX_UDP_FRAME_LEN {
+            return Err(TransportError::DirectFailed(format!(
+                "invalid udp frame length: {}",
+                data.len()
+            )));
+        }
+        self.tx_prio
+            .send(data)
+            .await
+            .map_err(|_| TransportError::Closed)
+    }
+
     pub async fn recv_binary(&mut self) -> Result<Vec<u8>, TransportError> {
         if let Some(frame) = self.prefetched.take() {
             return Ok(frame);
@@ -247,6 +269,7 @@ impl UdpFrameChannel {
 
     pub async fn close(self) -> Result<(), TransportError> {
         drop(self.tx_app);
+        drop(self.tx_prio);
         // Allow pump a tiny grace period to emit PKT_CLOSE cleanly
         tokio::time::sleep(Duration::from_millis(20)).await;
         self.pump_task.abort();
@@ -257,6 +280,7 @@ impl UdpFrameChannel {
         (
             UdpFrameWriter {
                 tx_app: self.tx_app,
+                tx_prio: self.tx_prio,
                 pump_task: Arc::clone(&self.pump_task),
             },
             UdpFrameReader {
@@ -282,8 +306,22 @@ impl UdpFrameWriter {
             .map_err(|_| TransportError::Closed)
     }
 
+    pub async fn send_priority_binary(&mut self, data: Vec<u8>) -> Result<(), TransportError> {
+        if data.is_empty() || data.len() > MAX_UDP_FRAME_LEN {
+            return Err(TransportError::DirectFailed(format!(
+                "invalid udp frame length: {}",
+                data.len()
+            )));
+        }
+        self.tx_prio
+            .send(data)
+            .await
+            .map_err(|_| TransportError::Closed)
+    }
+
     pub async fn close(self) -> Result<(), TransportError> {
         drop(self.tx_app);
+        drop(self.tx_prio);
         tokio::time::sleep(Duration::from_millis(20)).await;
         self.pump_task.abort();
         Ok(())
@@ -299,12 +337,38 @@ impl UdpFrameReader {
     }
 }
 
+#[cfg(test)]
 async fn run_udp_arq_pump(
     socket: Arc<UdpSocket>,
     peer_addr: SocketAddr,
     punch_tag: [u8; 8],
     role: SessionRole,
+    rx_in: mpsc::Receiver<Vec<u8>>,
+    tx_out: mpsc::Sender<Vec<u8>>,
+    inactivity_timeout: Duration,
+) {
+    let (_tx_prio, rx_prio) = mpsc::channel::<Vec<u8>>(1);
+    run_udp_arq_pump_with_priority(
+        socket,
+        peer_addr,
+        punch_tag,
+        role,
+        rx_in,
+        rx_prio,
+        tx_out,
+        inactivity_timeout,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_udp_arq_pump_with_priority(
+    socket: Arc<UdpSocket>,
+    peer_addr: SocketAddr,
+    punch_tag: [u8; 8],
+    role: SessionRole,
     mut rx_in: mpsc::Receiver<Vec<u8>>,
+    mut rx_prio: mpsc::Receiver<Vec<u8>>,
     tx_out: mpsc::Sender<Vec<u8>>,
     inactivity_timeout: Duration,
 ) {
@@ -312,15 +376,24 @@ async fn run_udp_arq_pump(
     let mut tx_inflight: BTreeMap<u32, InFlightChunk> = BTreeMap::new();
     let mut next_tx_seq: u32 = 1;
 
+    // Non-HOL express lane state (for single-datagram Input/Control frames)
+    let mut peer_supports_express = false;
+    let mut express_inflight: BTreeMap<u32, InFlightChunk> = BTreeMap::new();
+    let mut next_express_seq: u32 = 1;
+    let mut express_rx_max: u32 = 0;
+    let mut express_rx_window: u128 = 0;
+
     let mut rx_acked: u32 = 0;
     let mut rx_ooo: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     let mut rx_stream_buf: Vec<u8> = Vec::new();
     let mut rx_unacked_count: u32 = 0;
 
     let mut app_tx_closed = false;
+    let mut prio_tx_closed = false;
     let mut last_peer_activity = Instant::now();
     let mut last_ping_sent = Instant::now();
     let mut last_ack_sent = Instant::now();
+    let mut next_pace_at = Instant::now();
     let mut srtt_ms: Option<f64> = None;
     let mut rttvar_ms: f64 = 15.0;
     let mut cwnd: usize = 64;
@@ -335,32 +408,50 @@ async fn run_udp_arq_pump(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        // Flush queued chunks up to dynamic congestion window
-        while tx_inflight.len() < cwnd {
-            let Some(payload) = tx_queue.pop_front() else {
-                break;
-            };
-            let seq = next_tx_seq;
-            next_tx_seq = next_tx_seq.wrapping_add(1).max(1);
-            let sack = build_sack_bits(rx_acked, &rx_ooo);
-            let pkt = encode_chunk_packet(PKT_DATA, seq, rx_acked, sack, &payload);
-            let now = Instant::now();
-            let _ = socket.send_to(&pkt, peer_addr).await;
-            tx_inflight.insert(
-                seq,
-                InFlightChunk {
-                    bytes: pkt,
-                    first_sent: now,
-                    last_sent: now,
-                    retransmitted: false,
-                    rtx_count: 0,
-                },
-            );
-            last_ack_sent = now;
-            rx_unacked_count = 0;
+        // Flush queued chunks up to dynamic congestion window, paced in smooth bursts
+        // to avoid overflowing residential router buffers on large video frames.
+        let now_flush = Instant::now();
+        if !tx_queue.is_empty() && tx_inflight.len() < cwnd && now_flush >= next_pace_at {
+            let mut burst_sent = 0usize;
+            while tx_inflight.len() < cwnd && burst_sent < PACING_BURST_CHUNKS {
+                let Some(payload) = tx_queue.pop_front() else {
+                    break;
+                };
+                let seq = next_tx_seq;
+                next_tx_seq = next_tx_seq.wrapping_add(1).max(1);
+                let sack = build_sack_bits(rx_acked, &rx_ooo);
+                let pkt = encode_chunk_packet(PKT_DATA, seq, rx_acked, sack, &payload);
+                let now = Instant::now();
+                let _ = socket.send_to(&pkt, peer_addr).await;
+                tx_inflight.insert(
+                    seq,
+                    InFlightChunk {
+                        bytes: pkt,
+                        first_sent: now,
+                        last_sent: now,
+                        retransmitted: false,
+                        rtx_count: 0,
+                    },
+                );
+                last_ack_sent = now;
+                rx_unacked_count = 0;
+                burst_sent += 1;
+            }
+            if !tx_queue.is_empty() {
+                let bursts_per_rtt = (cwnd as f64 / PACING_BURST_CHUNKS as f64).max(2.0);
+                let pace_us = srtt_ms
+                    .map(|srtt| ((srtt * 1000.0) / bursts_per_rtt).clamp(400.0, 2500.0) as u64)
+                    .unwrap_or(600);
+                next_pace_at = Instant::now() + Duration::from_micros(pace_us);
+            }
         }
 
-        if app_tx_closed && tx_queue.is_empty() && tx_inflight.is_empty() {
+        if app_tx_closed
+            && prio_tx_closed
+            && tx_queue.is_empty()
+            && tx_inflight.is_empty()
+            && express_inflight.is_empty()
+        {
             let close_pkt = encode_chunk_packet(
                 PKT_CLOSE,
                 0,
@@ -379,16 +470,77 @@ async fn run_udp_arq_pump(
         let fast_rtx = srtt_ms
             .map(|srtt| Duration::from_millis((srtt * 0.5).clamp(8.0, 30.0) as u64))
             .unwrap_or(Duration::from_millis(15));
+        let need_pace_wake =
+            !tx_queue.is_empty() && tx_inflight.len() < cwnd && Instant::now() < next_pace_at;
 
         tokio::select! {
+            biased;
+            maybe_prio = rx_prio.recv(), if !prio_tx_closed => {
+                match maybe_prio {
+                    Some(frame) => {
+                        if peer_supports_express && frame.len() <= MAX_CHUNK_PAYLOAD {
+                            let seq = next_express_seq;
+                            next_express_seq = next_express_seq.wrapping_add(1).max(1);
+                            let pkt = encode_chunk_packet(
+                                PKT_EXPRESS,
+                                seq,
+                                rx_acked,
+                                build_sack_bits(rx_acked, &rx_ooo),
+                                &frame,
+                            );
+                            let now = Instant::now();
+                            let _ = socket.send_to(&pkt, peer_addr).await;
+                            express_inflight.insert(
+                                seq,
+                                InFlightChunk {
+                                    bytes: pkt,
+                                    first_sent: now,
+                                    last_sent: now,
+                                    retransmitted: false,
+                                    rtx_count: 0,
+                                },
+                            );
+                        } else {
+                            let frame_len = u32::try_from(frame.len()).unwrap_or(0);
+                            let mut encoded = Vec::with_capacity(4 + frame.len());
+                            encoded.extend_from_slice(&frame_len.to_be_bytes());
+                            encoded.extend_from_slice(&frame);
+                            for piece in encoded.chunks(MAX_CHUNK_PAYLOAD) {
+                                tx_queue.push_back(piece.to_vec());
+                            }
+                        }
+                    }
+                    None => {
+                        prio_tx_closed = true;
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_pace_at)), if need_pace_wake => {}
             _ = tick.tick() => {
                 let now = Instant::now();
                 // A working return path can deliver pings forever even when
                 // every outgoing data packet is lost. Bound the oldest gap.
                 let stalled = tx_inflight.first_key_value().is_some_and(|(_, chunk)|
-                    now.duration_since(chunk.first_sent) >= inactivity_timeout);
+                    now.duration_since(chunk.first_sent) >= inactivity_timeout)
+                    || express_inflight.first_key_value().is_some_and(|(_, chunk)|
+                        now.duration_since(chunk.first_sent) >= inactivity_timeout);
                 if stalled || now.duration_since(last_peer_activity) >= inactivity_timeout {
                     break;
+                }
+                // Express priority frames retransmit aggressively (15ms base) independent of video cwnd
+                let express_rto = srtt_ms
+                    .map(|srtt| Duration::from_millis((srtt + 2.0 * rttvar_ms).clamp(15.0, 120.0) as u64))
+                    .unwrap_or(Duration::from_millis(25));
+                for chunk in express_inflight.values_mut() {
+                    let chunk_rto = express_rto
+                        .saturating_mul(1u32 << chunk.rtx_count.min(3))
+                        .min(Duration::from_millis(400));
+                    if now.duration_since(chunk.last_sent) >= chunk_rto {
+                        let _ = socket.send_to(&chunk.bytes, peer_addr).await;
+                        chunk.last_sent = now;
+                        chunk.retransmitted = true;
+                        chunk.rtx_count = chunk.rtx_count.saturating_add(1);
+                    }
                 }
                 let mut rtx_sent = 0usize;
                 for chunk in tx_inflight.values_mut() {
@@ -465,9 +617,32 @@ async fn run_udp_arq_pump(
                 let now = Instant::now();
                 last_peer_activity = now;
                 let pkt_type = recv_buf[4];
+                if (recv_buf[5] & CAP_EXPRESS) != 0 {
+                    peer_supports_express = true;
+                }
                 let seq = u32::from_be_bytes(recv_buf[6..10].try_into().unwrap());
                 let peer_ack = u32::from_be_bytes(recv_buf[10..14].try_into().unwrap());
                 let peer_sack = u64::from_be_bytes(recv_buf[14..22].try_into().unwrap());
+
+                if pkt_type == PKT_EXPRESS_ACK {
+                    if let Some(chunk) = express_inflight.remove(&seq) {
+                        if !chunk.retransmitted {
+                            let sample_ms = now.duration_since(chunk.first_sent).as_secs_f64() * 1000.0;
+                            match srtt_ms {
+                                None => {
+                                    srtt_ms = Some(sample_ms);
+                                    rttvar_ms = (sample_ms * 0.5).max(5.0);
+                                }
+                                Some(srtt) => {
+                                    let diff = (srtt - sample_ms).abs();
+                                    rttvar_ms = 0.75 * rttvar_ms + 0.25 * diff;
+                                    srtt_ms = Some(0.875 * srtt + 0.125 * sample_ms);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
 
                 let ack_outcome = apply_ack(
                     &mut tx_inflight,
@@ -505,6 +680,22 @@ async fn run_udp_arq_pump(
                         break;
                     }
                     PKT_ACK | PKT_PING => {}
+                    PKT_EXPRESS => {
+                        let ack_pkt = encode_chunk_packet(
+                            PKT_EXPRESS_ACK,
+                            seq,
+                            rx_acked,
+                            build_sack_bits(rx_acked, &rx_ooo),
+                            &[],
+                        );
+                        let _ = socket.send_to(&ack_pkt, peer_addr).await;
+                        if seq > 0 && mark_express_seen(seq, &mut express_rx_max, &mut express_rx_window) {
+                            let payload = recv_buf[DATA_HEADER_LEN..n].to_vec();
+                            if !payload.is_empty() && tx_out.send(payload).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
                     PKT_DATA => {
                         let payload = &recv_buf[DATA_HEADER_LEN..n];
                         let gap_detected = seq > rx_acked + 1;
@@ -534,6 +725,27 @@ async fn run_udp_arq_pump(
                     _ => {}
                 }
             }
+        }
+    }
+}
+
+fn mark_express_seen(seq: u32, max_seq: &mut u32, window: &mut u128) -> bool {
+    if seq > *max_seq {
+        let shift = seq - *max_seq;
+        if shift >= 128 {
+            *window = 1u128;
+        } else {
+            *window = (*window << shift) | 1u128;
+        }
+        *max_seq = seq;
+        true
+    } else {
+        let diff = *max_seq - seq;
+        if diff >= 128 || (*window & (1u128 << diff)) != 0 {
+            false
+        } else {
+            *window |= 1u128 << diff;
+            true
         }
     }
 }

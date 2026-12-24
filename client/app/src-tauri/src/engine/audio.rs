@@ -6,10 +6,85 @@ use tokio::sync::Semaphore;
 
 pub(super) const MAGIC: &[u8] = b"NDA1";
 pub(super) const LISTEN: &[u8] = b"NDA1?";
+const ADPCM_CAP: &[u8] = b"NDA1C";
 const OFF: &[u8] = b"NDA1-";
 const LIVE: &[u8] = b"NDA1+";
 const ERROR: &[u8] = b"NDA1!";
 const PCM: &[u8] = b"NDA1P";
+const ADPCM: &[u8] = b"NDA1A";
+const IPC_ADPCM_MAGIC: &[u8; 4] = b"ADPC";
+
+const IMA_INDEX_TABLE: [i8; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
+/// Encodes a 20ms mono s16le PCM block into a self-contained 4:1 IMA-ADPCM block:
+/// `[i16 initial_sample (LE), u8 initial_index, packed 4-bit nibbles...]`.
+pub(crate) fn encode_ima_adpcm(pcm_le: &[u8]) -> Vec<u8> {
+    let samples = pcm_le.len() / 2;
+    if samples == 0 {
+        return Vec::new();
+    }
+    let first = i16::from_le_bytes([pcm_le[0], pcm_le[1]]);
+    let remaining = samples - 1;
+    let nibble_bytes = remaining.div_ceil(2);
+    let mut out = Vec::with_capacity(3 + nibble_bytes);
+    out.extend_from_slice(&first.to_le_bytes());
+    let mut index: i32 = 0;
+    let mut predictor: i32 = i32::from(first);
+    out.push(index as u8);
+
+    let mut cur_byte = 0u8;
+    for i in 1..samples {
+        let sample = i32::from(i16::from_le_bytes([pcm_le[i * 2], pcm_le[i * 2 + 1]]));
+        let step = IMA_STEP_TABLE[index as usize];
+        let mut diff = sample - predictor;
+        let mut nibble = 0u8;
+        if diff < 0 {
+            nibble = 8;
+            diff = -diff;
+        }
+        let mut delta = step >> 3;
+        if diff >= step {
+            nibble |= 4;
+            diff -= step;
+            delta += step;
+        }
+        if diff >= (step >> 1) {
+            nibble |= 2;
+            diff -= step >> 1;
+            delta += step >> 1;
+        }
+        if diff >= (step >> 2) {
+            nibble |= 1;
+            delta += step >> 2;
+        }
+        if (nibble & 8) != 0 {
+            predictor -= delta;
+        } else {
+            predictor += delta;
+        }
+        predictor = predictor.clamp(-32768, 32767);
+        index = (index + i32::from(IMA_INDEX_TABLE[nibble as usize])).clamp(0, 88);
+
+        if (i - 1) % 2 == 0 {
+            cur_byte = nibble & 0x0F;
+        } else {
+            cur_byte |= (nibble & 0x0F) << 4;
+            out.push(cur_byte);
+            cur_byte = 0;
+        }
+    }
+    if remaining % 2 == 1 {
+        out.push(cur_byte);
+    }
+    out
+}
 
 #[derive(Default)]
 pub(super) struct Audio {
@@ -18,6 +93,7 @@ pub(super) struct Audio {
     capture: Option<Capture>,
     request: Option<Arc<()>>,
     status: Option<&'static str>,
+    use_adpcm: bool,
 }
 
 struct Capture {
@@ -51,16 +127,27 @@ struct Output {
     tx: mpsc::UnboundedSender<OutgoingControl>,
     slots: Arc<Semaphore>,
     token: Weak<()>,
+    use_adpcm: bool,
 }
 impl Output {
     fn push(&self, rate: u32, pcm: &[u8]) {
         let Ok(slot) = self.slots.clone().try_acquire_owned() else {
             return;
         };
-        let mut bytes = Vec::with_capacity(9 + pcm.len());
-        bytes.extend_from_slice(PCM);
-        bytes.extend_from_slice(&rate.to_le_bytes());
-        bytes.extend_from_slice(pcm);
+        let bytes = if self.use_adpcm {
+            let adpcm = encode_ima_adpcm(pcm);
+            let mut buf = Vec::with_capacity(9 + adpcm.len());
+            buf.extend_from_slice(ADPCM);
+            buf.extend_from_slice(&rate.to_le_bytes());
+            buf.extend_from_slice(&adpcm);
+            buf
+        } else {
+            let mut buf = Vec::with_capacity(9 + pcm.len());
+            buf.extend_from_slice(PCM);
+            buf.extend_from_slice(&rate.to_le_bytes());
+            buf.extend_from_slice(pcm);
+            buf
+        };
         let _ = self.tx.send(OutgoingControl::Audio(Block {
             bytes,
             token: self.token.clone(),
@@ -76,6 +163,16 @@ fn valid_pcm(frame: &[u8]) -> bool {
     }
     let rate = u32::from_le_bytes(frame[5..9].try_into().unwrap());
     (8000..=96000).contains(&rate) && frame.len() == 9 + 2 * (rate as usize / 50)
+}
+
+fn valid_adpcm(frame: &[u8]) -> bool {
+    if !frame.starts_with(ADPCM) || frame.len() < 13 {
+        return false;
+    }
+    let rate = u32::from_le_bytes(frame[5..9].try_into().unwrap());
+    let samples = rate as usize / 50;
+    let expected_adpcm = 3 + samples.saturating_sub(1).div_ceil(2);
+    (8000..=96000).contains(&rate) && frame.len() == 9 + expected_adpcm
 }
 
 impl Audio {
@@ -98,6 +195,7 @@ impl Audio {
         self.capture = None;
         self.channel = None;
         self.status = None;
+        self.use_adpcm = false;
     }
     fn receive(&mut self, role: SessionRole, bytes: &[u8]) -> bool {
         let old = self.state();
@@ -106,6 +204,8 @@ impl Audio {
                 if bytes == LISTEN && self.state() != "requested" {
                     self.stop();
                     self.status = Some("requested");
+                } else if bytes == ADPCM_CAP && self.state() == "requested" {
+                    self.use_adpcm = true;
                 }
                 if bytes == OFF {
                     self.stop();
@@ -120,6 +220,14 @@ impl Audio {
                         }
                     } else if bytes == LIVE {
                         self.status = Some("live");
+                    } else if self.state() == "live" && valid_adpcm(bytes) {
+                        let mut ipc = Vec::with_capacity(4 + bytes.len() - 5);
+                        ipc.extend_from_slice(IPC_ADPCM_MAGIC);
+                        ipc.extend_from_slice(&bytes[5..]);
+                        if ch.send(InvokeResponseBody::Raw(ipc)).is_err() {
+                            self.stop();
+                            self.notify(OFF);
+                        }
                     } else if self.state() == "live"
                         && valid_pcm(bytes)
                         && ch
@@ -223,6 +331,7 @@ impl AppState {
             audio.status = Some("requested");
             self.expire_request(audio);
             audio.notify(LISTEN);
+            audio.notify(ADPCM_CAP);
         } else {
             if audio.capture.is_some() || audio.state() != "requested" {
                 return Err("no pending audio request".into());
@@ -233,6 +342,7 @@ impl AppState {
                 tx: audio.sender.clone().unwrap(),
                 slots: Arc::new(Semaphore::new(4)),
                 token: weak.clone(),
+                use_adpcm: audio.use_adpcm,
             };
             let app = Arc::downgrade(self);
             let task = tauri::async_runtime::spawn(async move {
@@ -394,6 +504,7 @@ mod tests {
             tx,
             slots: Arc::new(Semaphore::new(2)),
             token: Arc::downgrade(&token),
+            use_adpcm: false,
         };
         for _ in 0..3 {
             out.push(48000, &[0; 1920]);
@@ -410,5 +521,38 @@ mod tests {
             panic!()
         };
         assert!(last.packet().is_none());
+    }
+
+    #[test]
+    fn ima_adpcm_negotiates_and_compresses_4x() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut audio = Audio::connected(tx.clone());
+        assert!(audio.receive(SessionRole::Host, LISTEN));
+        assert!(!audio.use_adpcm);
+        audio.receive(SessionRole::Host, ADPCM_CAP);
+        assert!(audio.use_adpcm);
+
+        let token = Arc::new(());
+        let out = Output {
+            tx,
+            slots: Arc::new(Semaphore::new(2)),
+            token: Arc::downgrade(&token),
+            use_adpcm: true,
+        };
+        let mut pcm = Vec::with_capacity(1920);
+        for i in 0..960 {
+            let s = ((i as f32 * 0.1).sin() * 12000.0) as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        out.push(48000, &pcm);
+        let OutgoingControl::Audio(blk) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(valid_adpcm(&blk.bytes));
+        assert!(
+            blk.bytes.len() < 520,
+            "expected ~4x compression, got {}",
+            blk.bytes.len()
+        );
     }
 }

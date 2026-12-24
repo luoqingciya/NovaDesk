@@ -1,3 +1,5 @@
+#[cfg(target_os = "windows")]
+mod dxgi;
 #[cfg(windows)]
 pub mod session;
 use novadesk_domain::{
@@ -201,15 +203,19 @@ impl Drop for GdiSurface {
     }
 }
 
-/// Captures frames on Windows via GDI BitBlt into a reusable DIBSection when an
-/// interactive desktop exists, optionally falling back to a test pattern in
-/// headless Session 0 CI.
+/// Captures frames on Windows via DXGI Desktop Duplication when an output matches,
+/// falling back transparently to GDI BitBlt into a reusable DIBSection when DXGI
+/// is unavailable (e.g. multi-monitor spanning, Session 0, or UAC desktop).
 pub struct WindowsScreenCapture {
     fallback: TestPatternFrameSource,
     allow_fallback: bool,
     active: bool,
     #[cfg(target_os = "windows")]
     surface: Option<GdiSurface>,
+    #[cfg(target_os = "windows")]
+    dxgi: Option<dxgi::DxgiOutputCapture>,
+    #[cfg(target_os = "windows")]
+    dxgi_retry_after: Option<std::time::Instant>,
 }
 
 impl WindowsScreenCapture {
@@ -220,6 +226,10 @@ impl WindowsScreenCapture {
             active: true,
             #[cfg(target_os = "windows")]
             surface: None,
+            #[cfg(target_os = "windows")]
+            dxgi: None,
+            #[cfg(target_os = "windows")]
+            dxgi_retry_after: None,
         }
     }
 
@@ -230,30 +240,77 @@ impl WindowsScreenCapture {
             active: true,
             #[cfg(target_os = "windows")]
             surface: None,
+            #[cfg(target_os = "windows")]
+            dxgi: None,
+            #[cfg(target_os = "windows")]
+            dxgi_retry_after: None,
         }
     }
 
     pub fn is_active(&self) -> bool {
         self.active
     }
-}
 
-impl FrameSource for WindowsScreenCapture {
-    fn capture_frame(&mut self) -> Result<RawFrame, String> {
+    /// Captures the full virtual desktop or an optional monitor rectangle `(x, y, w, h)`.
+    /// Returns `Ok(None)` when event-driven DXGI reports zero screen changes and `!force`.
+    pub fn capture_region(
+        &mut self,
+        crop: Option<(i32, i32, u32, u32)>,
+        force: bool,
+    ) -> Result<Option<RawFrame>, String> {
         if !self.active {
             return Err("windows capture stopped".to_string());
         }
         #[cfg(target_os = "windows")]
         {
-            if let Some(frame) = try_capture_gdi(&mut self.surface) {
-                return Ok(frame);
+            let target_rect = resolve_windows_capture_rect(crop);
+            if let Some(rect) = target_rect {
+                let can_try_dxgi = self
+                    .dxgi_retry_after
+                    .is_none_or(|at| std::time::Instant::now() >= at);
+                if can_try_dxgi {
+                    if self.dxgi.as_ref().is_some_and(|d| d.target_rect() != rect) {
+                        self.dxgi = None;
+                    }
+                    if self.dxgi.is_none() {
+                        self.dxgi = dxgi::DxgiOutputCapture::new(rect);
+                        if self.dxgi.is_none() {
+                            self.dxgi_retry_after =
+                                Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                        }
+                    }
+                    if let Some(dupl) = self.dxgi.as_mut() {
+                        match dupl.capture(force) {
+                            dxgi::DxgiOutcome::Frame(frame) => return Ok(Some(frame)),
+                            dxgi::DxgiOutcome::Unchanged => return Ok(None),
+                            dxgi::DxgiOutcome::Fallback => {
+                                self.dxgi = None;
+                                self.dxgi_retry_after = Some(
+                                    std::time::Instant::now() + std::time::Duration::from_secs(3),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(frame) = try_capture_gdi_rect(&mut self.surface, crop) {
+                return Ok(Some(frame));
             }
         }
+        #[cfg(not(target_os = "windows"))]
+        let _ = (crop, force);
         if self.allow_fallback {
-            self.fallback.capture_frame()
+            self.fallback.capture_frame().map(Some)
         } else {
-            Err("Windows GDI screen capture unavailable (no interactive desktop)".to_string())
+            Err("Windows screen capture unavailable (no interactive desktop)".to_string())
         }
+    }
+}
+
+impl FrameSource for WindowsScreenCapture {
+    fn capture_frame(&mut self) -> Result<RawFrame, String> {
+        self.capture_region(None, true)?
+            .ok_or_else(|| "Windows screen capture returned no frame".to_string())
     }
 
     fn stop(&mut self) {
@@ -262,6 +319,7 @@ impl FrameSource for WindowsScreenCapture {
         #[cfg(target_os = "windows")]
         {
             self.surface = None;
+            self.dxgi = None;
         }
     }
 }
@@ -404,15 +462,14 @@ fn send_windows_input(event: &RemoteInputEvent, topology: &DisplayTopology) -> R
 }
 
 #[cfg(target_os = "windows")]
-fn try_capture_gdi(surface_slot: &mut Option<GdiSurface>) -> Option<RawFrame> {
+fn resolve_windows_capture_rect(
+    crop: Option<(i32, i32, u32, u32)>,
+) -> Option<(i32, i32, u32, u32)> {
     ensure_dpi_aware();
-    use std::time::{SystemTime, UNIX_EPOCH};
-    use windows_sys::Win32::Graphics::Gdi::{BitBlt, GetDC, ReleaseDC, SRCCOPY};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
         SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
-
     unsafe {
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
@@ -434,6 +491,30 @@ fn try_capture_gdi(surface_slot: &mut Option<GdiSurface>) -> Option<RawFrame> {
         if width <= 0 || height <= 0 {
             return None;
         }
+        if let Some((cx, cy, cw, ch)) = crop {
+            if cw > 0 && ch > 0 {
+                return Some((cx, cy, cw, ch));
+            }
+        }
+        Some((vx, vy, width as u32, height as u32))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn try_capture_gdi_rect(
+    surface_slot: &mut Option<GdiSurface>,
+    crop: Option<(i32, i32, u32, u32)>,
+) -> Option<RawFrame> {
+    let (vx, vy, width_u32, height_u32) = resolve_windows_capture_rect(crop)?;
+    let width = i32::try_from(width_u32).ok()?;
+    let height = i32::try_from(height_u32).ok()?;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use windows_sys::Win32::Graphics::Gdi::{BitBlt, GetDC, ReleaseDC, SRCCOPY};
+
+    unsafe {
         let screen_dc = GetDC(0);
         if screen_dc == 0 {
             return None;
@@ -475,6 +556,96 @@ fn try_capture_gdi(surface_slot: &mut Option<GdiSurface>) -> Option<RawFrame> {
         }
         ReleaseDC(0, screen_dc);
         out
+    }
+}
+
+/// Reads plain UTF-8 text (up to 64 KiB) from the Windows system clipboard.
+#[cfg(target_os = "windows")]
+pub fn read_clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_UTF8_BYTES: usize = 64 * 1024;
+
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return None;
+        }
+        let result = (|| -> Option<String> {
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle == 0 {
+                return None;
+            }
+            let max_bytes = GlobalSize(handle as *mut std::ffi::c_void).min(MAX_UTF8_BYTES * 2 + 2);
+            let ptr = GlobalLock(handle as *mut std::ffi::c_void) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let max_u16 = max_bytes / 2;
+            let mut len = 0usize;
+            while len < max_u16 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            GlobalUnlock(handle as *mut std::ffi::c_void);
+            if text.is_empty() || text.len() > MAX_UTF8_BYTES {
+                None
+            } else {
+                Some(text)
+            }
+        })();
+        CloseClipboard();
+        result
+    }
+}
+
+/// Writes plain UTF-8 text (up to 64 KiB) to the Windows system clipboard.
+#[cfg(target_os = "windows")]
+pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_UTF8_BYTES: usize = 64 * 1024;
+    if text.len() > MAX_UTF8_BYTES {
+        return Err("clipboard text exceeds 64 KiB limit".to_string());
+    }
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return Err("OpenClipboard failed".to_string());
+        }
+        let res = (|| -> Result<(), String> {
+            if EmptyClipboard() == 0 {
+                return Err("EmptyClipboard failed".to_string());
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if hmem.is_null() {
+                return Err("GlobalAlloc failed".to_string());
+            }
+            let dst = GlobalLock(hmem) as *mut u16;
+            if dst.is_null() {
+                GlobalFree(hmem);
+                return Err("GlobalLock failed".to_string());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem as isize) == 0 {
+                GlobalFree(hmem);
+                return Err("SetClipboardData failed".to_string());
+            }
+            Ok(())
+        })();
+        CloseClipboard();
+        res
     }
 }
 

@@ -1,6 +1,7 @@
 package relayws
 
 import (
+	"context"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/luoqingciya/NovaDesk/server/internal/adapters/httpserver"
 	"github.com/luoqingciya/NovaDesk/server/internal/domain"
 	"github.com/luoqingciya/NovaDesk/server/internal/protocol"
 	protocolv1 "github.com/luoqingciya/NovaDesk/server/internal/protocol/v1"
@@ -76,9 +78,9 @@ func newByteLimiter(ratePerSec int64) *byteLimiter {
 	}
 }
 
-func (b *byteLimiter) wait(n int) {
+func (b *byteLimiter) wait(done <-chan struct{}, n int) bool {
 	if b.ratePerSec <= 0 || n <= 0 {
-		return
+		return true
 	}
 	need := float64(n)
 	for {
@@ -94,7 +96,7 @@ func (b *byteLimiter) wait(n int) {
 		if b.tokens >= need {
 			b.tokens -= need
 			b.mu.Unlock()
-			return
+			return true
 		}
 		waitSecs := (need - b.tokens) / float64(b.ratePerSec)
 		b.mu.Unlock()
@@ -102,7 +104,13 @@ func (b *byteLimiter) wait(n int) {
 		if sleepDur < time.Millisecond {
 			sleepDur = time.Millisecond
 		}
-		time.Sleep(sleepDur)
+		timer := time.NewTimer(sleepDur)
+		select {
+		case <-done:
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
 	}
 }
 
@@ -114,6 +122,9 @@ type Hub struct {
 	maxBytesPerSec  int64
 	logger          *slog.Logger
 	msgSeq          atomic.Uint64
+	bytesForwarded  atomic.Uint64
+	rejectedConns   atomic.Uint64
+	limiter         *httpserver.IPLimiter
 	now             func() time.Time
 
 	mu       sync.Mutex
@@ -121,6 +132,45 @@ type Hub struct {
 	sessions map[string]*sessionPair
 
 	upgrader websocket.Upgrader
+}
+
+func (h *Hub) WithProtection(limiter *httpserver.IPLimiter, allowedOrigins []string) *Hub {
+	h.limiter = limiter
+	h.upgrader.CheckOrigin = httpserver.OriginChecker(allowedOrigins)
+	return h
+}
+
+func (h *Hub) StartSweeper(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				h.pruneConsumedVouchers()
+			}
+		}
+	}()
+}
+
+func (h *Hub) pruneConsumedVouchers() {
+	nowMs := h.now().UnixMilli()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for k, exp := range h.consumed {
+		if nowMs > exp {
+			delete(h.consumed, k)
+		}
+	}
+}
+
+func (h *Hub) Metrics() (bytesForwarded, rejectedConns uint64) {
+	return h.bytesForwarded.Load(), h.rejectedConns.Load() + h.limiter.Rejected()
 }
 
 func NewHub(verifyKey ed25519.PublicKey, pairWaitTimeout time.Duration, maxBytesPerSec int64, logger *slog.Logger) *Hub {
@@ -172,8 +222,16 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "relay verify key not configured", http.StatusServiceUnavailable)
 		return
 	}
+	ip, ok := h.limiter.Acquire(r)
+	if !ok {
+		http.Error(w, "too many connections", http.StatusTooManyRequests)
+		return
+	}
+	defer h.limiter.Release(ip)
+
 	ws, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
+		h.rejectedConns.Add(1)
 		return
 	}
 	ws.SetReadLimit(maxRelayPacket)
@@ -291,10 +349,13 @@ func (h *Hub) handleConn(ws *websocket.Conn) {
 		if peer == nil {
 			return
 		}
-		limiter.wait(len(frame))
+		if !limiter.wait(done, len(frame)) {
+			return
+		}
 		if sendErr := peer.sendBinary(frame); sendErr != nil {
 			return
 		}
+		h.bytesForwarded.Add(uint64(len(frame)))
 	}
 }
 

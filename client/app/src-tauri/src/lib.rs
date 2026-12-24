@@ -1,3 +1,4 @@
+pub mod clipboard;
 pub mod config;
 mod desktop;
 pub mod engine;
@@ -135,6 +136,24 @@ fn reset_session(state: State<'_, Arc<AppState>>) -> Result<ClientSnapshot, Stri
 #[tauri::command]
 fn set_decoder_available(state: State<'_, Arc<AppState>>, available: bool) {
     state.set_decoder_available(available);
+}
+
+#[tauri::command]
+fn set_active_display(state: State<'_, Arc<AppState>>, monitor_id: u32) {
+    state.set_active_display(monitor_id);
+}
+
+#[tauri::command]
+fn request_keyframe(state: State<'_, Arc<AppState>>) {
+    state.request_keyframe();
+}
+
+#[tauri::command]
+fn set_clipboard_sync(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<ClientSnapshot, String> {
+    state.set_clipboard_sync_sync(enabled)
 }
 
 #[cfg(desktop)]
@@ -618,6 +637,9 @@ pub fn run() {
             set_audio,
             attach_video_channel,
             set_decoder_available,
+            set_active_display,
+            request_keyframe,
+            set_clipboard_sync,
             send_remote_input,
             send_soft_keyboard_text,
             release_all_inputs,

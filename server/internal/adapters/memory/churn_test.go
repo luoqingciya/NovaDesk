@@ -94,3 +94,34 @@ func TestTimeoutAndDisconnectLeaveLiveSet(t *testing.T) {
 		t.Fatal(n)
 	}
 }
+
+func TestStoreBoundsRetiredIDsAndCleansExpiredVouchers(t *testing.T) {
+	ctx := context.Background()
+	store := NewStoreWithMaxRetired(8)
+	fillEnded(t, store, maxRecentEnded+20)
+	if got := store.RetiredSessionCount(); got != 8 {
+		t.Fatalf("expected retiredIDs bounded to 8, got %d", got)
+	}
+	now := time.Now()
+	_ = store.SaveVoucher(ctx, domain.RelayVoucher{
+		Token:     "expired-tok",
+		ExpiresAt: now.Add(-time.Second),
+	})
+	_ = store.SaveVoucher(ctx, domain.RelayVoucher{
+		Token:     "redeemed-tok",
+		ExpiresAt: now.Add(time.Minute),
+		Redeemed:  true,
+	})
+	_ = store.SaveVoucher(ctx, domain.RelayVoucher{
+		Token:     "live-tok",
+		ExpiresAt: now.Add(time.Minute),
+	})
+	_, _ = store.MarkMessageSeen(ctx, "dev1", "msg1", now.Add(-time.Minute), time.Second)
+	removedVouchers, removedDedup := store.CleanupExpired(ctx, now)
+	if removedVouchers != 2 || removedDedup != 1 {
+		t.Fatalf("expected 2 vouchers and 1 dedup cleaned, got %d and %d", removedVouchers, removedDedup)
+	}
+	if pending, _ := store.CountPendingVouchers(ctx, now); pending != 1 {
+		t.Fatalf("expected 1 live voucher remaining, got %d", pending)
+	}
+}

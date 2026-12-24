@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/luoqingciya/NovaDesk/server/internal/adapters/httpserver"
 	"github.com/luoqingciya/NovaDesk/server/internal/application"
 	"github.com/luoqingciya/NovaDesk/server/internal/domain"
 	"github.com/luoqingciya/NovaDesk/server/internal/protocol"
@@ -57,17 +58,35 @@ type voucherIssuer struct {
 }
 
 type Hub struct {
-	svc     *application.SignalService
-	version string
-	logger  *slog.Logger
-	msgSeq  atomic.Uint64
-	issuer  *voucherIssuer
+	svc           *application.SignalService
+	version       string
+	logger        *slog.Logger
+	msgSeq        atomic.Uint64
+	issuer        *voucherIssuer
+	limiter       *httpserver.IPLimiter
+	cleaner       func(context.Context, time.Time)
+	rejectedConns atomic.Uint64
 
 	leaseMu sync.Mutex // serialize lease changes with corresponding connection changes
 	mu      sync.RWMutex
 	conns   map[string]*clientConn
 
 	upgrader websocket.Upgrader
+}
+
+func (h *Hub) WithProtection(limiter *httpserver.IPLimiter, allowedOrigins []string) *Hub {
+	h.limiter = limiter
+	h.upgrader.CheckOrigin = httpserver.OriginChecker(allowedOrigins)
+	return h
+}
+
+func (h *Hub) WithStoreCleanup(fn func(context.Context, time.Time)) *Hub {
+	h.cleaner = fn
+	return h
+}
+
+func (h *Hub) RejectedConnections() uint64 {
+	return h.rejectedConns.Load() + h.limiter.Rejected()
 }
 
 func (h *Hub) WithVoucherIssuer(priv ed25519.PrivateKey, relayURL string, ttl time.Duration) *Hub {
@@ -109,10 +128,16 @@ func (h *Hub) StartSweeper(ctx context.Context, interval time.Duration) {
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		cleanupTicker := time.NewTicker(30 * time.Second)
+		defer cleanupTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-cleanupTicker.C:
+				if h.cleaner != nil {
+					h.cleaner(ctx, time.Now())
+				}
 			case <-ticker.C:
 				expired, err := h.svc.ExpirePendingSessions(ctx)
 				if err != nil {
@@ -136,8 +161,16 @@ func (h *Hub) StartSweeper(ctx context.Context, interval time.Duration) {
 }
 
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ip, ok := h.limiter.Acquire(r)
+	if !ok {
+		http.Error(w, "too many connections", http.StatusTooManyRequests)
+		return
+	}
+	defer h.limiter.Release(ip)
+
 	ws, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
+		h.rejectedConns.Add(1)
 		return
 	}
 	ws.SetReadLimit(maxMessageSize)

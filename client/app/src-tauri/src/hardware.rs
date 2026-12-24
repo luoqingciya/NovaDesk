@@ -1,21 +1,28 @@
-//! Persistent hardware encoder. No shell, files, network inputs or software
-//! transcode. A failed backend falls back to the in-process JPEG encoder.
+//! Persistent hardware encoder supporting both legacy all-IDR (`-g 1`) and
+//! modern inter-frame P-frame (`-g 120 -bf 0`) H.264 streams with PLI keyframe reset
+//! and transient-error retry cooldown. No shell, files, network inputs, or software transcode.
 use novadesk_media::RawFrame;
 use std::sync::Arc;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, SyncSender},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-type Format = (u32, u32, u32, u8);
+type Format = (u32, u32, u32, u8, bool);
+
+pub struct EncodedH264 {
+    pub bytes: Vec<u8>,
+    pub keyframe: bool,
+}
 
 struct Worker {
     child: Child,
     input: SyncSender<Arc<RawFrame>>,
     output: Receiver<Vec<u8>>,
     format: Format,
+    emitted_idr: bool,
 }
 
 impl Drop for Worker {
@@ -27,7 +34,7 @@ impl Drop for Worker {
 
 impl Worker {
     fn start(format: Format, backend: &str) -> Option<Self> {
-        let (w, h, limit, qp) = format;
+        let (w, h, limit, qp, pframe) = format;
         let width = w.min(limit) & !1;
         let height = ((h as u64 * width as u64 / w as u64) as u32) & !1;
         if width < 16 || !(16..=4096).contains(&height) {
@@ -64,13 +71,17 @@ impl Worker {
             &filter,
             "-c:v",
             backend,
-            "-profile:v",
-            if backend == "h264_vaapi" {
-                "constrained_baseline"
-            } else {
-                "baseline"
-            },
         ]);
+        if backend != "h264_mf" {
+            cmd.args([
+                "-profile:v",
+                if backend == "h264_vaapi" {
+                    "constrained_baseline"
+                } else {
+                    "baseline"
+                },
+            ]);
+        }
         match backend {
             "h264_vaapi" => {
                 cmd.args(["-async_depth", "1", "-qp", &qp.to_string()]);
@@ -86,6 +97,9 @@ impl Worker {
                     "-qp",
                     &qp.to_string(),
                 ]);
+                if pframe {
+                    cmd.args(["-forced-idr", "1"]);
+                }
             }
             "h264_qsv" => {
                 cmd.args([
@@ -106,15 +120,27 @@ impl Worker {
                     "-qp_i",
                     &qp.to_string(),
                 ]);
+                if pframe {
+                    cmd.args(["-qp_p", &qp.saturating_add(2).min(51).to_string()]);
+                }
+            }
+            "h264_mf" => {
+                let mf_quality = (100u8.saturating_sub(qp.saturating_mul(2))).clamp(25, 95);
+                cmd.args([
+                    "-rate_control",
+                    "quality",
+                    "-quality",
+                    &mf_quality.to_string(),
+                ]);
             }
             _ => return None,
         }
-        // Every frame must be independently decodable: both transport and UI
-        // replace queued frames. framecrc emits the size BEFORE each access unit.
+        let gop = if pframe { "120" } else { "1" };
+        // framecrc emits the exact access unit size BEFORE each Annex B unit.
         let mut child = cmd
             .args([
                 "-g",
-                "1",
+                gop,
                 "-bf",
                 "0",
                 "-f",
@@ -161,22 +187,56 @@ impl Worker {
             input,
             output,
             format,
+            emitted_idr: false,
         })
     }
+}
+
+fn contains_nal(bytes: &[u8], kind: u8) -> bool {
+    bytes
+        .windows(4)
+        .any(|s| s[..3] == [0, 0, 1] && (s[3] & 31) == kind)
 }
 
 #[derive(Default)]
 pub struct HardwareEncoder {
     worker: Option<Worker>,
     backend: usize,
+    retry_after: Option<Instant>,
 }
 
 impl HardwareEncoder {
+    pub fn reset(&mut self) {
+        self.worker = None;
+    }
+
+    #[cfg(test)]
     pub fn encode(&mut self, frame: &Arc<RawFrame>, limit: u32, quality: u8) -> Option<Vec<u8>> {
+        self.encode_ext(frame, limit, quality, false, false)
+            .map(|out| out.bytes)
+    }
+
+    pub fn encode_ext(
+        &mut self,
+        frame: &Arc<RawFrame>,
+        limit: u32,
+        quality: u8,
+        pframe: bool,
+        force_keyframe: bool,
+    ) -> Option<EncodedH264> {
         #[cfg(target_os = "linux")]
         const BACKENDS: &[&str] = &["h264_vaapi", "h264_nvenc", "h264_qsv"];
         #[cfg(not(target_os = "linux"))]
-        const BACKENDS: &[&str] = &["h264_nvenc", "h264_qsv", "h264_amf"];
+        const BACKENDS: &[&str] = &["h264_nvenc", "h264_qsv", "h264_amf", "h264_mf"];
+
+        if let Some(until) = self.retry_after {
+            if Instant::now() < until {
+                return None;
+            }
+            self.retry_after = None;
+            self.backend = 0;
+        }
+
         if frame.width == 0
             || frame.height == 0
             || frame.data.len() > 32 * 1024 * 1024
@@ -185,25 +245,44 @@ impl HardwareEncoder {
         {
             return None;
         }
-        let format = (frame.width, frame.height, limit, 45 - quality.min(90) / 4);
+        let format = (
+            frame.width,
+            frame.height,
+            limit,
+            45 - quality.min(90) / 4,
+            pframe,
+        );
         while let Some(backend) = BACKENDS.get(self.backend) {
-            if self.worker.as_ref().is_some_and(|w| w.format != format) {
+            let need_restart = self
+                .worker
+                .as_ref()
+                .is_some_and(|w| w.format != format || (force_keyframe && pframe && w.emitted_idr));
+            if need_restart {
                 self.worker = None;
             }
             let starting = self.worker.is_none();
             if starting {
                 self.worker = Worker::start(format, backend);
             }
-            if let Some(worker) = &self.worker {
+            if let Some(worker) = self.worker.as_mut() {
                 let timeout = Duration::from_millis(if starting { 1200 } else { 180 });
                 if worker.input.try_send(Arc::clone(frame)).is_ok() {
                     if let Ok(bytes) = worker.output.recv_timeout(timeout) {
-                        if [7, 8, 5].iter().all(|kind| {
-                            bytes
-                                .windows(4)
-                                .any(|s| s[..3] == [0, 0, 1] && s[3] & 31 == *kind)
-                        }) {
-                            return Some(bytes);
+                        let is_idr = contains_nal(&bytes, 7)
+                            && contains_nal(&bytes, 8)
+                            && contains_nal(&bytes, 5);
+                        if is_idr {
+                            worker.emitted_idr = true;
+                            return Some(EncodedH264 {
+                                bytes,
+                                keyframe: true,
+                            });
+                        }
+                        if pframe && worker.emitted_idr && contains_nal(&bytes, 1) {
+                            return Some(EncodedH264 {
+                                bytes,
+                                keyframe: false,
+                            });
                         }
                     }
                 }
@@ -211,12 +290,28 @@ impl HardwareEncoder {
             self.worker = None;
             self.backend += 1;
         }
+        // Cooldown before retrying hardware backends rather than permanently disabling GPU.
+        self.retry_after = Some(Instant::now() + Duration::from_secs(30));
         None
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nal_classifier_identifies_idr_and_delta_slices() {
+        let idr = [
+            0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3,
+        ];
+        assert!(super::contains_nal(&idr, 7));
+        assert!(super::contains_nal(&idr, 8));
+        assert!(super::contains_nal(&idr, 5));
+
+        let delta = [0, 0, 0, 1, 0x41, 0x9a, 0x22];
+        assert!(super::contains_nal(&delta, 1));
+        assert!(!super::contains_nal(&delta, 5));
+    }
+
     #[test]
     #[ignore = "requires FFmpeg and a working H.264 GPU encoder"]
     fn gpu_encodes_independent_frames() {
