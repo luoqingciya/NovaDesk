@@ -114,7 +114,9 @@ export function RemoteCanvas({
     srcW: 1920,
     srcH: 1080,
   });
-  const latestBitmapRef = useRef<ImageBitmap | HTMLImageElement | VideoFrame | null>(null);
+  const latestBitmapRef = useRef<ImageBitmap | HTMLImageElement | HTMLCanvasElement | VideoFrame | null>(null);
+  const tileCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const hostCroppedRef = useRef(false);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const boundsRef = useRef<DOMRect | null>(null);
   const pendingMoveRef = useRef<{ nx: number; ny: number } | null>(null);
@@ -124,8 +126,8 @@ export function RemoteCanvas({
   const [hasFrame, setHasFrame] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
-  const releaseDrawable = (img: ImageBitmap | HTMLImageElement | VideoFrame | null) => {
-    if (img && "close" in img && typeof img.close === "function") {
+  const releaseDrawable = (img: ImageBitmap | HTMLImageElement | HTMLCanvasElement | VideoFrame | null) => {
+    if (img && img !== tileCanvasRef.current && "close" in img && typeof img.close === "function") {
       img.close();
     }
   };
@@ -140,7 +142,8 @@ export function RemoteCanvas({
     const fullW = "displayWidth" in bmp ? bmp.displayWidth : "naturalWidth" in bmp ? bmp.naturalWidth : bmp.width;
     const fullH = "displayHeight" in bmp ? bmp.displayHeight : "naturalHeight" in bmp ? bmp.naturalHeight : bmp.height;
     const dpr = window.devicePixelRatio || 1;
-    const [sx, sy, imgW, imgH] = sourceRect(fullW, fullH, region);
+    const effectiveRegion = hostCroppedRef.current ? undefined : region;
+    const [sx, sy, imgW, imgH] = sourceRect(fullW, fullH, effectiveRegion);
     const cssW = canvas.clientWidth || imgW;
     const cssH = canvas.clientHeight || imgH;
     const targetW = Math.max(1, Math.round(cssW * dpr));
@@ -241,10 +244,15 @@ export function RemoteCanvas({
     const advertise = (available: boolean) => {
       if (mounted) void bridge.setDecoderAvailable?.(available).catch(() => {});
     };
-    const avc = new AvcDecoder(() => {
-      failed = true;
-      advertise(false);
-    });
+    const avc = new AvcDecoder(
+      () => {
+        failed = true;
+        advertise(false);
+      },
+      () => {
+        if (mounted) void bridge.requestKeyframe?.().catch(() => {});
+      },
+    );
     void avc.available().then(supported => advertise(supported && !failed));
 
     const decodeBlobFallback = (blob: Blob): Promise<HTMLImageElement> =>
@@ -273,12 +281,49 @@ export function RemoteCanvas({
       return decodeBlobFallback(blob);
     };
 
+    const parseTileDiff = (view: Uint8Array) => {
+      if (view.byteLength < 10) return null;
+      const dv = new DataView(view.buffer, view.byteOffset, view.byteLength);
+      if (dv.getUint32(0) !== 0x4e445654) return null; // "NDVT"
+      const encW = dv.getUint16(4, true);
+      const encH = dv.getUint16(6, true);
+      const count = dv.getUint16(8, true);
+      if (!encW || !encH || !count || count > 256) return null;
+      const patches: { x: number; y: number; w: number; h: number; bytes: Uint8Array<ArrayBuffer> }[] = [];
+      let pos = 10;
+      for (let i = 0; i < count; i++) {
+        if (pos + 12 > view.byteLength) return null;
+        const x = dv.getUint16(pos, true);
+        const y = dv.getUint16(pos + 2, true);
+        const w = dv.getUint16(pos + 4, true);
+        const h = dv.getUint16(pos + 6, true);
+        const len = dv.getUint32(pos + 8, true);
+        pos += 12;
+        if (pos + len > view.byteLength) return null;
+        const slice = view.subarray(pos, pos + len);
+        const bytes = slice.buffer instanceof ArrayBuffer
+          ? new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength)
+          : slice.slice();
+        patches.push({ x, y, w, h, bytes });
+        pos += len;
+      }
+      return { encW, encH, patches };
+    };
+
     // Keep pending work local to this subscription. A failed decode must
     // still drain the newest arrival, even if the desktop then stays static.
     let decoding = false;
     let pending: VideoFrameMessage | null = null;
     const processFrame = async (frame: VideoFrameMessage) => {
       if (!mounted) return;
+      if (pending) {
+        const droppedCodec = pending.stream?.codec;
+        if (droppedCodec === "H.264") {
+          avc.resetForKeyframe();
+        } else if (droppedCodec === "JPEG-TILES") {
+          void bridge.requestKeyframe?.().catch(() => {});
+        }
+      }
       pending = frame;
       if (decoding) return;
       decoding = true;
@@ -292,15 +337,78 @@ export function RemoteCanvas({
             ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
             : bytes.slice();
           const started = performance.now();
-          const decoded = current.stream?.codec === "H.264"
-            ? await avc.decode(view)
-            : await decodeBlob(new Blob([view], { type: "image/jpeg" })).catch(() => null);
+          let decoded: ImageBitmap | HTMLImageElement | HTMLCanvasElement | VideoFrame | null = null;
+
+          if (current.stream?.codec === "H.264") {
+            decoded = await avc.decode(view, current.stream.keyframe !== false);
+          } else if (current.stream?.codec === "JPEG-TILES") {
+            const parsed = parseTileDiff(view);
+            const backing = tileCanvasRef.current;
+            if (!parsed || !backing || backing.width !== parsed.encW || backing.height !== parsed.encH) {
+              void bridge.requestKeyframe?.().catch(() => {});
+              continue;
+            }
+            const tctx = backing.getContext("2d", { alpha: false });
+            if (!tctx) {
+              void bridge.requestKeyframe?.().catch(() => {});
+              continue;
+            }
+            const imgs = await Promise.all(
+              parsed.patches.map(p => decodeBlob(new Blob([p.bytes], { type: "image/jpeg" })).catch(() => null)),
+            );
+            if (!mounted) {
+              for (const img of imgs) releaseDrawable(img);
+              break;
+            }
+            let ok = true;
+            for (let i = 0; i < imgs.length; i++) {
+              const img = imgs[i];
+              if (!img) {
+                ok = false;
+                continue;
+              }
+              const p = parsed.patches[i];
+              tctx.drawImage(img, p.x, p.y, p.w, p.h);
+              releaseDrawable(img);
+            }
+            if (!ok) {
+              void bridge.requestKeyframe?.().catch(() => {});
+              continue;
+            }
+            decoded = backing;
+          } else {
+            const img = await decodeBlob(new Blob([view], { type: "image/jpeg" })).catch(() => null);
+            if (img && current.stream) {
+              const w = "naturalWidth" in img ? img.naturalWidth : img.width;
+              const h = "naturalHeight" in img ? img.naturalHeight : img.height;
+              if (w > 0 && h > 0) {
+                let backing = tileCanvasRef.current;
+                if (!backing) {
+                  backing = document.createElement("canvas");
+                  tileCanvasRef.current = backing;
+                }
+                if (backing.width !== w || backing.height !== h) {
+                  backing.width = w;
+                  backing.height = h;
+                }
+                const tctx = backing.getContext("2d", { alpha: false });
+                if (tctx) {
+                  tctx.drawImage(img, 0, 0, w, h);
+                }
+              }
+            }
+            decoded = img;
+          }
+
           if (!decoded) continue;
           if (!mounted) {
             releaseDrawable(decoded);
             break;
           }
-          releaseDrawable(latestBitmapRef.current);
+          hostCroppedRef.current = Boolean(current.stream?.hostCropped);
+          if (latestBitmapRef.current !== decoded) {
+            releaseDrawable(latestBitmapRef.current);
+          }
           latestBitmapRef.current = decoded;
           const ready = performance.now();
           drawRef.current();

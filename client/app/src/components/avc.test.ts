@@ -33,3 +33,36 @@ it("leaves JPEG active in a WebView without WebCodecs", async () => {
   vi.stubGlobal("VideoDecoder", undefined);
   expect(await new AvcDecoder(vi.fn()).available()).toBe(false);
 });
+
+it("requests a keyframe when a delta frame arrives before an IDR and decodes P-frames after keyframe", async () => {
+  const chunks: { type: string }[] = [];
+  const pli = vi.fn();
+  vi.stubGlobal("VideoDecoder", class {
+    static isConfigSupported = vi.fn(async () => ({ supported: true }));
+    private cb: (f: { close: () => void }) => void;
+    constructor(init: { output: (f: { close: () => void }) => void }) {
+      this.cb = init.output;
+    }
+    configure() {}
+    decode(chunk: { type: string }) {
+      chunks.push(chunk);
+      this.cb({ close: vi.fn() });
+    }
+    close() {}
+  });
+  vi.stubGlobal("EncodedVideoChunk", class {
+    type: string;
+    constructor(init: { type: string }) {
+      this.type = init.type;
+    }
+  });
+  const avc = new AvcDecoder(vi.fn(), pli);
+  expect(await avc.available()).toBe(true);
+  // Delta before first keyframe must be dropped and trigger PLI
+  expect(await avc.decode(new Uint8Array(8), false)).toBeNull();
+  expect(pli).toHaveBeenCalledTimes(1);
+  // Keyframe unlocks P-frame decoding
+  expect(await avc.decode(new Uint8Array(8), true)).not.toBeNull();
+  expect(await avc.decode(new Uint8Array(8), false)).not.toBeNull();
+  expect(chunks.map(c => c.type)).toEqual(["key", "delta"]);
+});

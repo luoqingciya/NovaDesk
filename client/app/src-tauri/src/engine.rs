@@ -112,6 +112,7 @@ pub struct ClientSnapshot {
     pub activity_log: Vec<String>,
     pub close_to_tray: bool,
     pub start_minimized: bool,
+    pub clipboard_sync: bool,
     pub locale: String,
     pub host_auth: HostAuthState,
     pub last_reject_reason: Option<String>,
@@ -253,7 +254,7 @@ impl MutableState {
         })
     }
 
-    fn snapshot(&self, logs: &LogSink) -> ClientSnapshot {
+    fn snapshot(&self, logs: &LogSink, clipboard_sync: bool) -> ClientSnapshot {
         let keypair = self.config.keypair();
         let online = matches!(self.signal_state, SignalConnectionState::Connected);
         let otp_active = self.capabilities.can_host && self.config.one_time_password_enabled;
@@ -281,6 +282,7 @@ impl MutableState {
             activity_log: logs.list(),
             close_to_tray: self.config.close_to_tray,
             start_minimized: self.config.start_minimized,
+            clipboard_sync,
             locale: self.config.locale.clone(),
             host_auth: HostAuthState {
                 one_time_password: if otp_active {
@@ -445,6 +447,11 @@ pub struct AppState {
     ctrl_input_seq: AtomicU64,
     quality_atomic: Arc<AtomicU8>,
     decoder_available: AtomicBool,
+    active_display_id: Arc<AtomicU32>,
+    keyframe_requested: Arc<AtomicBool>,
+    clipboard_sync_enabled: Arc<AtomicBool>,
+    #[cfg(desktop)]
+    clipboard_last_hash: Arc<Mutex<Option<[u8; 32]>>>,
     fps_atomic: Arc<AtomicU32>,
     res_w_atomic: Arc<AtomicU32>,
     res_h_atomic: Arc<AtomicU32>,
@@ -513,6 +520,11 @@ impl AppState {
             ctrl_input_seq: AtomicU64::new(1),
             quality_atomic: Arc::new(AtomicU8::new(quality_u8)),
             decoder_available: AtomicBool::new(false),
+            active_display_id: Arc::new(AtomicU32::new(1)),
+            keyframe_requested: Arc::new(AtomicBool::new(false)),
+            clipboard_sync_enabled: Arc::new(AtomicBool::new(false)),
+            #[cfg(desktop)]
+            clipboard_last_hash: Arc::new(Mutex::new(None)),
             fps_atomic: Arc::new(AtomicU32::new(0)),
             res_w_atomic: Arc::new(AtomicU32::new(0)),
             res_h_atomic: Arc::new(AtomicU32::new(0)),
@@ -620,7 +632,10 @@ impl AppState {
             height: self.res_h_atomic.load(Ordering::Relaxed),
             fps: self.fps_atomic.load(Ordering::Relaxed),
         };
-        Ok(guard.snapshot(&self.logs))
+        Ok(guard.snapshot(
+            &self.logs,
+            self.clipboard_sync_enabled.load(Ordering::Relaxed),
+        ))
     }
 
     pub fn set_decoder_available(&self, available: bool) {
@@ -628,6 +643,49 @@ impl AppState {
         if prev != available {
             self.stream_profile_notify.notify_one();
         }
+    }
+
+    pub fn set_active_display(&self, monitor_id: u32) {
+        let id = monitor_id.max(1);
+        let prev = self.active_display_id.swap(id, Ordering::Relaxed);
+        if prev != id {
+            self.keyframe_requested.store(true, Ordering::Release);
+            self.stream_profile_notify.notify_one();
+        }
+    }
+
+    pub fn request_keyframe(&self) {
+        self.keyframe_requested.store(true, Ordering::Release);
+        self.stream_profile_notify.notify_one();
+    }
+
+    pub fn set_clipboard_sync_sync(&self, enabled: bool) -> Result<ClientSnapshot, String> {
+        let effective = if cfg!(desktop) { enabled } else { false };
+        self.clipboard_sync_enabled
+            .store(effective, Ordering::Release);
+        #[cfg(desktop)]
+        {
+            if effective {
+                // Seed current hash so toggling on doesn't immediately overwrite peer's clipboard.
+                if let Some(cur) = crate::clipboard::read_text() {
+                    if let Ok(mut h) = self.clipboard_last_hash.lock() {
+                        *h = Some(crate::clipboard::text_hash(&cur));
+                    }
+                }
+            }
+            if let Ok(tx_guard) = self.active_ctrl_tx.lock() {
+                if let Some(tx) = tx_guard.as_ref() {
+                    let signal = if effective {
+                        crate::clipboard::ENABLE
+                    } else {
+                        crate::clipboard::DISABLE
+                    };
+                    let _ = tx.send(OutgoingControl::Packet(E2EPacket::Video(signal.to_vec())));
+                }
+            }
+        }
+        self.emit_snapshot();
+        self.get_snapshot_sync()
     }
 
     pub fn attach_video_channel_sync(
@@ -673,7 +731,10 @@ impl AppState {
                 guard.config.device_id = next_id;
             }
             guard.config.save_to(guard.config_path.as_deref())?;
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         self.logs
             .push(format!("Server config updated -> {normalized_url}"));
@@ -700,7 +761,10 @@ impl AppState {
                 .config
                 .upsert_saved_device(valid.as_str(), Some(alias), None);
             guard.config.save_to(guard.config_path.as_deref())?;
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         self.logs.push(format!("Saved device {}", valid.as_str()));
         self.emit_snapshot();
@@ -721,7 +785,10 @@ impl AppState {
                 guard.config.remove_saved_device(&normalized);
             }
             guard.config.save_to(guard.config_path.as_deref())?;
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         self.emit_snapshot();
         Ok(snap)
@@ -731,7 +798,10 @@ impl AppState {
         let snap = {
             let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
             guard.scale_mode = mode;
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         self.logs.push(format!("Scale mode -> {mode:?}"));
         self.emit_snapshot();
@@ -746,7 +816,10 @@ impl AppState {
             let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
             guard.config.video_quality = quality;
             guard.config.save_to(guard.config_path.as_deref())?;
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         self.logs.push(format!("Video quality -> {quality:?}"));
         self.emit_snapshot();
@@ -763,7 +836,10 @@ impl AppState {
             let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
             guard.config.close_to_tray = effective;
             guard.config.save_to(guard.config_path.as_deref())?;
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         self.logs.push(format!("Close to tray -> {effective}"));
         self.emit_snapshot();
@@ -780,7 +856,10 @@ impl AppState {
             let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
             guard.config.start_minimized = effective;
             guard.config.save_to(guard.config_path.as_deref())?;
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         self.logs.push(format!("Start minimized -> {effective}"));
         self.emit_snapshot();
@@ -797,7 +876,10 @@ impl AppState {
             let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
             guard.config.locale = normalized.to_string();
             guard.config.save_to(guard.config_path.as_deref())?;
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         self.logs.push(format!("Locale -> {normalized}"));
         self.emit_snapshot();
@@ -814,7 +896,10 @@ impl AppState {
             guard.config.one_time_password_enabled = true;
             guard.one_time_password = generate_one_time_password();
             guard.config.save_to(guard.config_path.as_deref())?;
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         self.logs
             .push("Refreshed one-time access password".to_string());
@@ -887,7 +972,10 @@ impl AppState {
             } else if !one_time_password_enabled {
                 guard.one_time_password.clear();
             }
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         self.logs
             .push("Updated host access password policy".to_string());
@@ -922,7 +1010,13 @@ impl AppState {
             config.save_to(guard.config_path.as_deref())?;
             guard.config = config;
             guard.auth_revision += 1;
-            (guard.snapshot(&self.logs), entry)
+            (
+                guard.snapshot(
+                    &self.logs,
+                    self.clipboard_sync_enabled.load(Ordering::Relaxed),
+                ),
+                entry,
+            )
         };
         if let Some(msg) = log_entry {
             self.logs.push(msg);
@@ -1041,7 +1135,10 @@ impl AppState {
             guard.session = SessionState::Idle;
             guard.connection = ConnectionStatus::disconnected();
             guard.last_reject_reason = None;
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         if let Ok(mut guard) = self.last_video_payload.lock() {
             *guard = None;
@@ -1069,7 +1166,10 @@ impl AppState {
             let mut guard = self.inner.lock().map_err(|_| "state lock poisoned")?;
             guard.mobile.orientation = orientation;
             guard.mobile.zoom = clamped_zoom;
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         self.emit_snapshot();
         Ok(snap)
@@ -2040,7 +2140,10 @@ impl AppState {
                 requested_scope: scope,
             };
             guard.connection = ConnectionStatus::disconnected();
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         self.logs
             .push(format!("Calling {} ({scope:?})", peer.as_str()));
@@ -2146,7 +2249,10 @@ impl AppState {
             };
             guard.connection = ConnectionStatus::negotiating_direct();
             guard.last_reject_reason = None;
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         self.logs.push(format!(
             "Accepted {} ({granted_scope:?}); negotiating transport...",
@@ -2180,7 +2286,10 @@ impl AppState {
                 reason: EndReason::Revoked,
             };
             guard.connection = ConnectionStatus::disconnected();
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         self.logs.push("Rejected incoming call".to_string());
         self.emit_snapshot();
@@ -2231,7 +2340,10 @@ impl AppState {
                 *granted_scope = SessionScope::ViewOnly;
                 *input_enabled = false;
             }
-            guard.snapshot(&self.logs)
+            guard.snapshot(
+                &self.logs,
+                self.clipboard_sync_enabled.load(Ordering::Relaxed),
+            )
         };
         self.logs
             .push("Control revoked -> downgraded to view_only, inputs released".to_string());
@@ -2353,11 +2465,16 @@ impl AppState {
             }
         }
         // Single-slot latest-frame mailbox so writer never transmits stale buffered frames.
-        let latest_video: Arc<(Mutex<Option<Vec<u8>>>, Notify)> =
+        // When an H.264 frame is evicted in a P-frame stream, flag force_keyframe so the
+        // decoder reference chain never drifts.
+        let latest_video: Arc<(Mutex<Option<crate::host_runtime::EncodedPacket>>, Notify)> =
             Arc::new((Mutex::new(None), Notify::new()));
         let latest_video_writer = Arc::clone(&latest_video);
+        let host_force_keyframe = Arc::new(AtomicBool::new(false));
+        let host_force_kf_cap = Arc::clone(&host_force_keyframe);
+        let host_force_kf_reader = Arc::clone(&host_force_keyframe);
 
-        // Writer task: prioritizes Control packets, always pops the freshest Video frame
+        // Writer task: prioritizes Control/Probe/Audio packets via express lane, pops freshest Video
         let sid_writer = pending.session_id.clone();
         let engine_writer = Arc::clone(self);
         let writer_task = tokio::spawn(async move {
@@ -2369,7 +2486,7 @@ impl AppState {
                             #[cfg(desktop)]
                             Some(OutgoingControl::Audio(block)) => {
                                 if let Some(pkt)=block.packet() {
-                                    if tx.send_packet(&pkt).await.is_err() {
+                                    if tx.send_packet_priority(&pkt).await.is_err() {
                                         engine_writer.notify_channel_ended(&sid_writer,EndReason::Timeout,"audio_send_failed");
                                         break;
                                     }
@@ -2383,7 +2500,7 @@ impl AppState {
                                 }
                             }
                             Some(OutgoingControl::Packet(pkt)) => {
-                                if tx.send_packet(&pkt).await.is_err() {
+                                if tx.send_packet_priority(&pkt).await.is_err() {
                                     engine_writer.notify_channel_ended(&sid_writer, EndReason::Timeout, "host_send_failed");
                                     break;
                                 }
@@ -2395,9 +2512,9 @@ impl AppState {
                         }
                     }
                     _ = latest_video_writer.1.notified() => {
-                        let ndvj_opt = latest_video_writer.0.lock().ok().and_then(|mut g| g.take());
-                        if let Some(ndvj_bytes) = ndvj_opt {
-                            if tx.send_packet(&E2EPacket::Video(ndvj_bytes)).await.is_err() {
+                        let pkt_opt = latest_video_writer.0.lock().ok().and_then(|mut g| g.take());
+                        if let Some(encoded) = pkt_opt {
+                            if tx.send_packet(&E2EPacket::Video(encoded.bytes)).await.is_err() {
                                 engine_writer.notify_channel_ended(&sid_writer, EndReason::Timeout, "host_video_send_failed");
                                 break;
                             }
@@ -2416,24 +2533,46 @@ impl AppState {
         let engine_cap = Arc::clone(self);
         let latest_video_cap = Arc::clone(&latest_video);
         let capture_wake_thread = Arc::clone(&capture_wake);
+        let topo_tx = ctrl_tx.clone();
+        let topo_injector = Arc::clone(&injector_arc);
         std::thread::spawn(move || {
             let mut frames_in_sec = 0u32;
             let mut sec_started = Instant::now();
+            let mut last_topo_check = Instant::now();
             let mut last_err_logged: Option<Instant> = None;
             let mut last_emitted = (0u32, 0u32, 0u32);
             let mut seen_wake_gen = 0u64;
             while !capture.should_stop() {
+                if last_topo_check.elapsed() >= Duration::from_secs(2) {
+                    last_topo_check = Instant::now();
+                    if let Some(new_topo) = capture.refresh_topology() {
+                        let inj_ref = Arc::clone(&topo_injector);
+                        let topo_for_inj = new_topo.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let mut guard = inj_ref.lock().await;
+                            if let Some(inj) = guard.as_mut() {
+                                inj.update_topology(topo_for_inj);
+                            }
+                        });
+                        let _ = topo_tx.send(OutgoingControl::Packet(E2EPacket::Control(
+                            ControlPacket::DisplayTopology(new_topo),
+                        )));
+                        host_force_kf_cap.store(true, Ordering::Release);
+                    }
+                }
+
                 let profile = profile_rx.borrow().unwrap_or_else(|| {
                     stream::Profile::new(decode_quality(quality_cap.load(Ordering::Relaxed)), None)
                 });
                 let mut frame_interval = profile.interval(0);
                 let tick_start = Instant::now();
+                let force_kf = host_force_kf_cap.swap(false, Ordering::AcqRel);
 
-                match capture.capture_packet(profile, frame_interval) {
-                    Ok(Some(pkt)) => {
-                        frame_interval = profile.interval(pkt.len());
-                        if let Some((w, h)) = stream::dimensions(&pkt).or_else(|| {
-                            JpegVideoPacket::decode_header(&pkt)
+                match capture.capture_packet(profile, frame_interval, force_kf) {
+                    Ok(Some(encoded)) => {
+                        frame_interval = profile.interval(encoded.bytes.len());
+                        if let Some((w, h)) = stream::dimensions(&encoded.bytes).or_else(|| {
+                            JpegVideoPacket::decode_header(&encoded.bytes)
                                 .ok()
                                 .map(|f| (f.src_width, f.src_height))
                         }) {
@@ -2441,12 +2580,23 @@ impl AppState {
                             res_h_cap.store(h, Ordering::Relaxed);
                         }
                         if let Ok(mut slot) = latest_video_cap.0.lock() {
-                            *slot = Some(pkt);
+                            if let Some(evicted) = slot.replace(encoded) {
+                                if profile.pframe
+                                    && (evicted.is_h264_delta
+                                        || evicted.bytes.get(4) == Some(&stream::CODEC_H264_KEY))
+                                {
+                                    host_force_kf_cap.store(true, Ordering::Release);
+                                }
+                            }
                         }
                         latest_video_cap.1.notify_one();
                         frames_in_sec += 1;
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if force_kf {
+                            host_force_kf_cap.store(true, Ordering::Release);
+                        }
+                    }
                     Err(err) => {
                         if capture.should_stop() {
                             break;
@@ -2572,15 +2722,21 @@ impl AppState {
         // Input & Control Receiver task
         let input_enabled_in = Arc::clone(&host_ctrl.input_enabled);
         let last_seq_in = Arc::clone(&host_ctrl.last_input_seq);
+        let wake_reader = Arc::clone(&capture_wake);
         #[cfg(desktop)]
         let approval_injector = Arc::clone(&injector_arc);
         #[cfg(desktop)]
         let approval_tracker = host_ctrl.tracker.clone();
         let sid_reader = pending.session_id.clone();
         let engine_reader = Arc::clone(self);
+        #[cfg(desktop)]
+        let host_clip_task =
+            self.spawn_clipboard_sync_task(ctrl_tx.clone(), Arc::clone(&host_ctrl.input_enabled));
         let reader_task = tokio::spawn(async move {
             let mut rx = rx;
             let mut last_request = None::<Instant>;
+            let mut last_pli = None::<Instant>;
+            let mut last_monitor_id = 1u32;
             let mut seen_modern_probe = false;
             loop {
                 let pkt_res = if seen_modern_probe {
@@ -2589,6 +2745,12 @@ impl AppState {
                     rx.recv_packet().await
                 };
                 match pkt_res {
+                    #[cfg(desktop)]
+                    Ok(E2EPacket::Video(frame)) if frame.starts_with(crate::clipboard::MAGIC) => {
+                        if input_enabled_in.load(Ordering::SeqCst) {
+                            engine_reader.handle_clipboard_frame(&frame);
+                        }
+                    }
                     #[cfg(desktop)]
                     Ok(E2EPacket::Video(frame)) if frame.starts_with(audio::MAGIC) => {
                         if frame == audio::LISTEN {
@@ -2609,21 +2771,49 @@ impl AppState {
                         engine_reader.receive_share(&sid_reader, &frame);
                     }
                     Ok(E2EPacket::Video(bytes)) => {
-                        if last_request.is_some_and(|at| at.elapsed() < Duration::from_millis(250))
+                        let Some(ans) = stream::answer_ext(&bytes, stream::now()) else {
+                            continue;
+                        };
+                        let pli_allowed = ans.pli
+                            && last_pli.is_none_or(|at| at.elapsed() >= Duration::from_millis(80));
+                        let monitor_changed = ans.monitor_id != last_monitor_id;
+                        if !pli_allowed
+                            && !monitor_changed
+                            && last_request
+                                .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
                         {
                             continue;
                         }
-                        if let Some((mode, h264, tier, reply)) =
-                            stream::answer(&bytes, stream::now())
-                        {
-                            seen_modern_probe = true;
-                            last_request = Some(Instant::now());
-                            profile_tx.send_replace(Some(stream::Profile::new(
-                                decode_quality(mode),
-                                Some((h264, tier)),
-                            )));
-                            let _ = reply_tx.send(OutgoingControl::Packet(E2EPacket::Video(reply)));
+                        seen_modern_probe = true;
+                        last_request = Some(Instant::now());
+                        let next_profile = if ans.is_v2 {
+                            stream::Profile::new_v2(
+                                decode_quality(ans.mode),
+                                ans.h264,
+                                ans.pframe,
+                                ans.tile_diff,
+                                ans.tier,
+                                ans.monitor_id,
+                            )
+                        } else {
+                            stream::Profile::new(
+                                decode_quality(ans.mode),
+                                Some((ans.h264, ans.tier)),
+                            )
+                        };
+                        if pli_allowed || monitor_changed {
+                            if pli_allowed {
+                                last_pli = Some(Instant::now());
+                            }
+                            last_monitor_id = ans.monitor_id;
+                            host_force_kf_reader.store(true, Ordering::Release);
+                            if let Ok(mut g) = wake_reader.0.lock() {
+                                *g = g.wrapping_add(1);
+                                wake_reader.1.notify_one();
+                            }
                         }
+                        profile_tx.send_replace(Some(next_profile));
+                        let _ = reply_tx.send(OutgoingControl::Packet(E2EPacket::Video(ans.reply)));
                     }
                     Ok(E2EPacket::Input(pkt)) => {
                         #[cfg(desktop)]
@@ -2679,10 +2869,14 @@ impl AppState {
             }
         });
 
+        let mut tasks = vec![writer_task, input_worker_task, reader_task];
+        #[cfg(desktop)]
+        tasks.push(host_clip_task);
+
         Ok(ActiveSessionHandles {
             session_id: pending.session_id,
             ctrl_tx,
-            tasks: vec![writer_task, input_worker_task, reader_task],
+            tasks,
             host_ctrl: Some(host_ctrl),
         })
     }
@@ -2743,12 +2937,16 @@ impl AppState {
                     &peer_pubkey,
                     self.resume_file.clone(),
                 );
+                link.negotiate_pipeline();
                 *slot = Some(link);
             }
         }
         self.ctrl_input_seq.store(1, Ordering::Relaxed);
         self.ctrl_input_enabled
             .store(granted_scope == SessionScope::Control, Ordering::Release);
+        self.active_display_id.store(1, Ordering::Relaxed);
+        self.keyframe_requested.store(false, Ordering::Relaxed);
+        self.clipboard_sync_enabled.store(false, Ordering::Release);
         self.set_decoder_available(false);
 
         {
@@ -2787,11 +2985,39 @@ impl AppState {
         let engine_writer = Arc::clone(self);
         let tier = Arc::new(AtomicU8::new(0));
         let writer_tier = Arc::clone(&tier);
+        let peer_v2 = Arc::new(AtomicU8::new(0)); // 0=unknown, 1=v1 legacy, 2=v2 modern
+        let writer_peer_v2 = Arc::clone(&peer_v2);
         let profile_notify = Arc::clone(&self.stream_profile_notify);
         let writer_task = tokio::spawn(async move {
             let mut probe = tokio::time::interval(Duration::from_millis(500));
             probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut stashed_input: Option<InputPacket> = None;
+            let mut probe_seq: u32 = 0;
+            let build_probe = |seq: u32| -> E2EPacket {
+                let q = engine_writer.quality_atomic.load(Ordering::Relaxed);
+                let dec = engine_writer.decoder_available.load(Ordering::Relaxed);
+                let t = writer_tier.load(Ordering::Relaxed);
+                let mode = writer_peer_v2.load(Ordering::Relaxed);
+                let use_v2 = mode == 2 || (mode == 0 && seq.is_multiple_of(2));
+                if use_v2 {
+                    let pli = engine_writer
+                        .keyframe_requested
+                        .swap(false, Ordering::AcqRel);
+                    let mon = engine_writer.active_display_id.load(Ordering::Relaxed);
+                    E2EPacket::Video(stream::request_v2(
+                        q,
+                        dec,
+                        true,
+                        pli,
+                        true,
+                        t,
+                        mon,
+                        stream::now(),
+                    ))
+                } else {
+                    E2EPacket::Video(stream::request(q, dec, t, stream::now()))
+                }
+            };
             loop {
                 if let Some(mut inp) = stashed_input.take() {
                     if matches!(inp.event, RemoteInputEvent::PointerMove { .. }) {
@@ -2804,7 +3030,11 @@ impl AppState {
                             }
                         }
                     }
-                    if tx.send_packet(&E2EPacket::Input(inp)).await.is_err() {
+                    if tx
+                        .send_packet_priority(&E2EPacket::Input(inp))
+                        .await
+                        .is_err()
+                    {
                         engine_writer.notify_channel_ended(
                             &sid_writer,
                             EndReason::Timeout,
@@ -2828,7 +3058,7 @@ impl AppState {
                                 }
                             }
                         }
-                        if tx.send_packet(&E2EPacket::Input(inp)).await.is_err() {
+                        if tx.send_packet_priority(&E2EPacket::Input(inp)).await.is_err() {
                             engine_writer.notify_channel_ended(
                                 &sid_writer,
                                 EndReason::Timeout,
@@ -2838,13 +3068,9 @@ impl AppState {
                         }
                     }
                     _ = profile_notify.notified() => {
-                        let req = E2EPacket::Video(stream::request(
-                            engine_writer.quality_atomic.load(Ordering::Relaxed),
-                            engine_writer.decoder_available.load(Ordering::Relaxed),
-                            writer_tier.load(Ordering::Relaxed),
-                            stream::now(),
-                        ));
-                        if tx.send_packet(&req).await.is_err() {
+                        let req = build_probe(probe_seq);
+                        probe_seq = probe_seq.wrapping_add(1);
+                        if tx.send_packet_priority(&req).await.is_err() {
                             engine_writer.notify_channel_ended(
                                 &sid_writer,
                                 EndReason::Timeout,
@@ -2869,7 +3095,7 @@ impl AppState {
                                 }
                             }
                             Some(OutgoingControl::Packet(pkt)) => {
-                                if tx.send_packet(&pkt).await.is_err() {
+                                if tx.send_packet_priority(&pkt).await.is_err() {
                                     engine_writer.notify_channel_ended(
                                         &sid_writer,
                                         EndReason::Timeout,
@@ -2885,13 +3111,9 @@ impl AppState {
                         }
                     }
                     _ = probe.tick() => {
-                        let req = E2EPacket::Video(stream::request(
-                            engine_writer.quality_atomic.load(Ordering::Relaxed),
-                            engine_writer.decoder_available.load(Ordering::Relaxed),
-                            writer_tier.load(Ordering::Relaxed),
-                            stream::now(),
-                        ));
-                        if tx.send_packet(&req).await.is_err() {
+                        let req = build_probe(probe_seq);
+                        probe_seq = probe_seq.wrapping_add(1);
+                        if tx.send_packet_priority(&req).await.is_err() {
                             engine_writer.notify_channel_ended(
                                 &sid_writer,
                                 EndReason::Timeout,
@@ -2904,6 +3126,8 @@ impl AppState {
             }
         });
 
+        #[cfg(desktop)]
+        let ctrl_clip_task = self.spawn_clipboard_sync_task_controller(ctrl_tx.clone());
         let video_ch_arc = Arc::clone(&self.video_channel);
         let last_video_arc = Arc::clone(&self.last_video_payload);
         let fps_atomic = Arc::clone(&self.fps_atomic);
@@ -2911,6 +3135,7 @@ impl AppState {
         let res_h_atomic = Arc::clone(&self.res_h_atomic);
         let sid_reader = pending.session_id.clone();
         let engine_reader = Arc::clone(self);
+        let reader_peer_v2 = Arc::clone(&peer_v2);
         let reader_task = tokio::spawn(async move {
             let mut network = stream::Network::default();
             let mut frames_in_sec = 0u32;
@@ -2920,6 +3145,12 @@ impl AppState {
             let mut latest_rtt: Option<u32> = None;
             loop {
                 match rx.recv_packet_timeout(Duration::from_secs(15)).await {
+                    #[cfg(desktop)]
+                    Ok(E2EPacket::Video(frame)) if frame.starts_with(crate::clipboard::MAGIC) => {
+                        if engine_reader.ctrl_input_enabled.load(Ordering::Acquire) {
+                            engine_reader.handle_clipboard_frame(&frame);
+                        }
+                    }
                     #[cfg(desktop)]
                     Ok(E2EPacket::Video(frame)) if frame.starts_with(audio::MAGIC) => {
                         engine_reader.audio_frame(&sid_reader, &frame);
@@ -2932,6 +3163,8 @@ impl AppState {
                         let received = stream::now();
                         if let Some(rtt) = network.observe(&pkt, received) {
                             latest_rtt = Some(rtt);
+                            reader_peer_v2
+                                .store(if network.peer_v2 { 2 } else { 1 }, Ordering::Relaxed);
                             tier.store(network.tier, Ordering::Relaxed);
                             if let Ok(mut guard) = engine_reader.inner.lock() {
                                 guard.connection.rtt_ms = Some(rtt);
@@ -3060,11 +3293,127 @@ impl AppState {
             }
         });
 
+        let mut tasks = vec![writer_task, reader_task];
+        #[cfg(desktop)]
+        tasks.push(ctrl_clip_task);
+
         Ok(ActiveSessionHandles {
             session_id: pending.session_id,
             ctrl_tx,
-            tasks: vec![writer_task, reader_task],
+            tasks,
             host_ctrl: None,
+        })
+    }
+
+    #[cfg(desktop)]
+    fn handle_clipboard_frame(&self, frame: &[u8]) {
+        if frame == crate::clipboard::ENABLE {
+            self.clipboard_sync_enabled.store(true, Ordering::Release);
+            if let Some(cur) = crate::clipboard::read_text() {
+                if let Ok(mut h) = self.clipboard_last_hash.lock() {
+                    *h = Some(crate::clipboard::text_hash(&cur));
+                }
+            }
+            self.emit_snapshot();
+            return;
+        }
+        if frame == crate::clipboard::DISABLE {
+            self.clipboard_sync_enabled.store(false, Ordering::Release);
+            self.emit_snapshot();
+            return;
+        }
+        if !self.clipboard_sync_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(text) = crate::clipboard::decode_packet(frame) else {
+            return;
+        };
+        let hash = crate::clipboard::text_hash(text);
+        if let Ok(mut h) = self.clipboard_last_hash.lock() {
+            if *h == Some(hash) {
+                return;
+            }
+            *h = Some(hash);
+        }
+        let owned = text.to_string();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = crate::clipboard::write_text(&owned);
+        });
+    }
+
+    #[cfg(desktop)]
+    fn spawn_clipboard_sync_task(
+        self: &Arc<Self>,
+        tx: mpsc::UnboundedSender<OutgoingControl>,
+        input_enabled: Arc<AtomicBool>,
+    ) -> JoinHandle<()> {
+        let sync_flag = Arc::clone(&self.clipboard_sync_enabled);
+        let last_hash = Arc::clone(&self.clipboard_last_hash);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(750));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if !sync_flag.load(Ordering::Acquire) || !input_enabled.load(Ordering::Acquire) {
+                    continue;
+                }
+                let Ok(Some(text)) = tokio::task::spawn_blocking(crate::clipboard::read_text).await
+                else {
+                    continue;
+                };
+                let hash = crate::clipboard::text_hash(&text);
+                let changed = last_hash.lock().is_ok_and(|mut h| {
+                    if *h == Some(hash) {
+                        false
+                    } else {
+                        *h = Some(hash);
+                        true
+                    }
+                });
+                if changed {
+                    if let Some(pkt) = crate::clipboard::encode_packet(&text) {
+                        let _ = tx.send(OutgoingControl::Packet(E2EPacket::Video(pkt)));
+                    }
+                }
+            }
+        })
+    }
+
+    #[cfg(desktop)]
+    fn spawn_clipboard_sync_task_controller(
+        self: &Arc<Self>,
+        tx: mpsc::UnboundedSender<OutgoingControl>,
+    ) -> JoinHandle<()> {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(750));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if !engine.clipboard_sync_enabled.load(Ordering::Acquire)
+                    || !engine.ctrl_input_enabled.load(Ordering::Acquire)
+                {
+                    continue;
+                }
+                let Ok(Some(text)) = tokio::task::spawn_blocking(crate::clipboard::read_text).await
+                else {
+                    continue;
+                };
+                let hash = crate::clipboard::text_hash(&text);
+                let changed = engine.clipboard_last_hash.lock().is_ok_and(|mut h| {
+                    if *h == Some(hash) {
+                        false
+                    } else {
+                        *h = Some(hash);
+                        true
+                    }
+                });
+                if changed {
+                    if let Some(pkt) = crate::clipboard::encode_packet(&text) {
+                        let _ = tx.send(OutgoingControl::Packet(E2EPacket::Video(pkt)));
+                    }
+                }
+            }
         })
     }
 
@@ -3078,8 +3427,16 @@ impl AppState {
 
     async fn teardown_active(&self, handles: ActiveSessionHandles) {
         self.ctrl_input_enabled.store(false, Ordering::Release);
+        self.active_display_id.store(1, Ordering::Relaxed);
+        self.keyframe_requested.store(false, Ordering::Relaxed);
+        self.clipboard_sync_enabled.store(false, Ordering::Release);
         #[cfg(desktop)]
-        self.audio_pending_atomic.store(false, Ordering::Release);
+        {
+            self.audio_pending_atomic.store(false, Ordering::Release);
+            if let Ok(mut h) = self.clipboard_last_hash.lock() {
+                *h = None;
+            }
+        }
         if let Ok(mut guard) = self.inner.lock() {
             guard.displays.clear();
             #[cfg(desktop)]

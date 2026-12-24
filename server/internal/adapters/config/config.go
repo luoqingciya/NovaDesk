@@ -31,6 +31,9 @@ type Config struct {
 	VoucherVerifyKeyFile  string
 	PairWaitTimeout       time.Duration
 	RelayMaxBytesPerSec   int64
+	MaxConnsPerIP         int
+	RateLimitPerSec       float64
+	AllowedOrigins        []string
 	Version               string
 }
 
@@ -52,7 +55,10 @@ func LoadFromEnv(defaultAddr string) Config {
 		VoucherVerifyKeyFile:  os.Getenv("NOVADESK_VOUCHER_VERIFY_KEY_FILE"),
 		PairWaitTimeout:       durationEnvOrDefault("NOVADESK_PAIR_WAIT_TIMEOUT", 15*time.Second),
 		RelayMaxBytesPerSec:   int64EnvOrDefault("NOVADESK_RELAY_MAX_BYTES_PER_SEC", 20*1024*1024),
-		Version:               envOrDefault("NOVADESK_VERSION", "0.1.0-Beta.1"),
+		MaxConnsPerIP:         intEnvOrDefault("NOVADESK_MAX_CONNS_PER_IP", 64),
+		RateLimitPerSec:       float64EnvOrDefault("NOVADESK_RATE_LIMIT_PER_SEC", 30),
+		AllowedOrigins:        csvEnv("NOVADESK_ALLOWED_ORIGINS"),
+		Version:               envOrDefault("NOVADESK_VERSION", "0.1.0-Beta.2"),
 	}
 }
 
@@ -172,4 +178,37 @@ func int64EnvOrDefault(key string, fallback int64) int64 {
 		}
 	}
 	return fallback
+}
+
+func intEnvOrDefault(key string, fallback int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 0 {
+			return parsed
+		}
+	}
+	return fallback
+}
+
+func float64EnvOrDefault(key string, fallback float64) float64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if parsed, err := strconv.ParseFloat(v, 64); err == nil && parsed >= 0 {
+			return parsed
+		}
+	}
+	return fallback
+}
+
+func csvEnv(key string) []string {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	var out []string
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }

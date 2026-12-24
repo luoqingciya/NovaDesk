@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/luoqingciya/NovaDesk/server/internal/adapters/config"
 	"github.com/luoqingciya/NovaDesk/server/internal/adapters/httpserver"
@@ -52,7 +53,12 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	store := memory.NewStore()
 	svc := application.NewSignalService(store, store, cfg.LeaseTTL)
-	hub := wsserver.NewHub(svc, cfg.Version, logger)
+	limiter := httpserver.NewIPLimiter(cfg.MaxConnsPerIP, cfg.RateLimitPerSec)
+	hub := wsserver.NewHub(svc, cfg.Version, logger).
+		WithProtection(limiter, cfg.AllowedOrigins).
+		WithStoreCleanup(func(cleanCtx context.Context, now time.Time) {
+			store.CleanupExpired(cleanCtx, now)
+		})
 
 	var voucherKeyFingerprint string
 	if cfg.RelayPublicURL != "" {
@@ -71,8 +77,9 @@ func main() {
 
 	hub.StartSweeper(ctx, cfg.CallSweepInterval)
 
+	var stunSrv *stunserver.Server
 	if cfg.StunListenAddr != "" {
-		stunSrv := stunserver.New(cfg.StunListenAddr, logger)
+		stunSrv = stunserver.New(cfg.StunListenAddr, logger)
 		go func() {
 			if stunErr := stunSrv.Run(ctx); stunErr != nil {
 				logger.Error("stun responder exited with error", "error", stunErr)
@@ -99,7 +106,17 @@ func main() {
 				"tls_enabled":             tlsEnabled,
 			}
 		},
-	).WithTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
+	).WithMetricsProvider(func(reqCtx context.Context) string {
+		leases, sessions, _ := svc.Stats(reqCtx)
+		return fmt.Sprintf(
+			"# HELP novadesk_active_leases Active registered device leases.\n# TYPE novadesk_active_leases gauge\nnovadesk_active_leases %d\n"+
+				"# HELP novadesk_active_sessions Active signaling sessions.\n# TYPE novadesk_active_sessions gauge\nnovadesk_active_sessions %d\n"+
+				"# HELP novadesk_retired_session_ids Retired session IDs currently retained.\n# TYPE novadesk_retired_session_ids gauge\nnovadesk_retired_session_ids %d\n"+
+				"# HELP novadesk_stun_requests_total Total STUN binding responses served.\n# TYPE novadesk_stun_requests_total counter\nnovadesk_stun_requests_total %d\n"+
+				"# HELP novadesk_ws_connections_rejected_total Total rejected WebSocket connections.\n# TYPE novadesk_ws_connections_rejected_total counter\nnovadesk_ws_connections_rejected_total{service=\"signal\"} %d",
+			leases, sessions, store.RetiredSessionCount(), stunSrv.RequestsTotal(), hub.RejectedConnections(),
+		)
+	}).WithTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
 	srv.Handle("/ws/v1", hub)
 
 	if err := srv.Run(ctx, cfg.ShutdownTimeout); err != nil {

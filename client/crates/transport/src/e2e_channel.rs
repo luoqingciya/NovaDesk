@@ -156,7 +156,8 @@ pub struct SessionCipherState {
     tx_cipher: ChaCha20Poly1305,
     rx_cipher: ChaCha20Poly1305,
     tx_seq: u64,
-    rx_seq: u64,
+    rx_max_seq: u64,
+    rx_window: u128,
     short_auth_code: String,
 }
 
@@ -202,7 +203,8 @@ impl SessionCipherState {
             tx_cipher,
             rx_cipher,
             tx_seq: 1,
-            rx_seq: 1,
+            rx_max_seq: 0,
+            rx_window: 0,
             short_auth_code,
         }
     }
@@ -247,10 +249,12 @@ impl SessionCipherState {
             session_id: self.session_id.clone(),
             role: self.role,
             rx_cipher: self.rx_cipher.clone(),
-            rx_seq: self.rx_seq,
+            rx_max_seq: self.rx_max_seq,
+            rx_window: self.rx_window,
         };
         let out = rx.decrypt_frame(frame)?;
-        self.rx_seq = rx.rx_seq;
+        self.rx_max_seq = rx.rx_max_seq;
+        self.rx_window = rx.rx_window;
         Ok(out)
     }
 
@@ -267,7 +271,8 @@ impl SessionCipherState {
                 session_id: self.session_id,
                 role: self.role,
                 rx_cipher: self.rx_cipher,
-                rx_seq: self.rx_seq,
+                rx_max_seq: self.rx_max_seq,
+                rx_window: self.rx_window,
             },
         )
     }
@@ -324,7 +329,8 @@ pub struct SessionRxCipher {
     session_id: String,
     role: SessionRole,
     rx_cipher: ChaCha20Poly1305,
-    rx_seq: u64,
+    rx_max_seq: u64,
+    rx_window: u128,
 }
 
 impl SessionRxCipher {
@@ -335,11 +341,24 @@ impl SessionRxCipher {
             ));
         }
         let seq = u64::from_be_bytes(frame[4..12].try_into().unwrap());
-        if seq != self.rx_seq {
-            return Err(TransportError::AeadError(format!(
-                "unexpected sequence {seq}, expected {}",
-                self.rx_seq
-            )));
+        if seq == 0 {
+            return Err(TransportError::AeadError(
+                "invalid sequence number 0".to_string(),
+            ));
+        }
+        if seq <= self.rx_max_seq {
+            let diff = self.rx_max_seq - seq;
+            if diff >= 128 {
+                return Err(TransportError::AeadError(format!(
+                    "stale sequence {seq} outside 128-packet replay window (max {})",
+                    self.rx_max_seq
+                )));
+            }
+            if (self.rx_window & (1u128 << diff)) != 0 {
+                return Err(TransportError::AeadError(format!(
+                    "replayed sequence {seq}"
+                )));
+            }
         }
         let peer_dir: u8 = match self.role {
             SessionRole::Controller => 2,
@@ -347,6 +366,7 @@ impl SessionRxCipher {
         };
         let nonce_bytes = seq_nonce(seq);
         let aad = build_aad(&self.session_id, peer_dir, seq);
+        // Authenticate BEFORE mutating the replay window so forged high-seq packets cannot DoS.
         let plaintext = self
             .rx_cipher
             .decrypt(
@@ -357,7 +377,19 @@ impl SessionRxCipher {
                 },
             )
             .map_err(|e| TransportError::AeadError(e.to_string()))?;
-        self.rx_seq += 1;
+
+        if seq > self.rx_max_seq {
+            let shift = seq - self.rx_max_seq;
+            if shift >= 128 {
+                self.rx_window = 1u128;
+            } else {
+                self.rx_window = (self.rx_window << shift) | 1u128;
+            }
+            self.rx_max_seq = seq;
+        } else {
+            let diff = self.rx_max_seq - seq;
+            self.rx_window |= 1u128 << diff;
+        }
         Ok(plaintext)
     }
 }
@@ -596,6 +628,22 @@ impl EncryptedSessionChannel {
         self.send_encrypted(&payload).await
     }
 
+    pub async fn send_encrypted_priority(
+        &mut self,
+        plaintext: &[u8],
+    ) -> Result<(), TransportError> {
+        let frame = self.cipher.encrypt_frame(plaintext)?;
+        match &mut self.stream {
+            ChannelStream::DirectUdp(udp) => udp.send_priority_binary(frame).await,
+            other => other.send_binary(frame).await,
+        }
+    }
+
+    pub async fn send_packet_priority(&mut self, packet: &E2EPacket) -> Result<(), TransportError> {
+        let payload = packet.encode_payload()?;
+        self.send_encrypted_priority(&payload).await
+    }
+
     pub async fn recv_packet(&mut self, timeout: Duration) -> Result<E2EPacket, TransportError> {
         let raw = self.recv_decrypted(timeout).await?;
         E2EPacket::decode_payload(&raw)
@@ -698,6 +746,34 @@ impl EncryptedSessionSender {
     pub async fn send_packet(&mut self, packet: &E2EPacket) -> Result<(), TransportError> {
         let payload = packet.encode_payload()?;
         self.send_encrypted(&payload).await
+    }
+
+    /// Sends a latency-sensitive frame over the UDP non-HOL express lane when supported,
+    /// falling back transparently to the regular ordered transport on TCP/WebSocket or legacy peers.
+    pub async fn send_encrypted_priority(
+        &mut self,
+        plaintext: &[u8],
+    ) -> Result<(), TransportError> {
+        let frame = self.cipher.encrypt_frame(plaintext)?;
+        match &mut self.writer {
+            ChannelWriter::WebSocket(sink) => {
+                tokio::time::timeout(DATA_WRITE_TIMEOUT, sink.send(Message::Binary(frame.into())))
+                    .await
+                    .map_err(|_| TransportError::Timeout)?
+                    .map_err(|e| TransportError::WebSocket(e.to_string()))
+            }
+            ChannelWriter::DirectTcp(tcp) => {
+                tokio::time::timeout(DATA_WRITE_TIMEOUT, write_framed(tcp, &frame))
+                    .await
+                    .map_err(|_| TransportError::Timeout)?
+            }
+            ChannelWriter::DirectUdp(udp) => udp.send_priority_binary(frame).await,
+        }
+    }
+
+    pub async fn send_packet_priority(&mut self, packet: &E2EPacket) -> Result<(), TransportError> {
+        let payload = packet.encode_payload()?;
+        self.send_encrypted_priority(&payload).await
     }
 
     pub async fn close(self) -> Result<(), TransportError> {
@@ -843,4 +919,57 @@ fn build_aad(session_id: &str, direction: u8, seq: u64) -> Vec<u8> {
     aad.push(direction);
     aad.extend_from_slice(&seq.to_be_bytes());
     aad
+}
+
+#[cfg(test)]
+mod replay_window_tests {
+    use super::*;
+
+    #[test]
+    fn sliding_replay_window_allows_reordering_and_blocks_replays_and_forgeries() {
+        let shared = [7u8; 32];
+        let ctrl_eph = [1u8; 32];
+        let host_eph = [2u8; 32];
+        let mut tx = SessionCipherState::derive(
+            "sess-win",
+            SessionRole::Controller,
+            &shared,
+            &ctrl_eph,
+            &host_eph,
+        );
+        let mut rx = SessionCipherState::derive(
+            "sess-win",
+            SessionRole::Host,
+            &shared,
+            &ctrl_eph,
+            &host_eph,
+        );
+
+        let f1 = tx.encrypt_frame(b"one").unwrap();
+        let f2 = tx.encrypt_frame(b"two").unwrap();
+        let f3 = tx.encrypt_frame(b"three").unwrap();
+
+        // Out-of-order delivery within 128-packet window must succeed
+        assert_eq!(rx.decrypt_frame(&f3).unwrap(), b"three");
+        assert_eq!(rx.decrypt_frame(&f1).unwrap(), b"one");
+        assert_eq!(rx.decrypt_frame(&f2).unwrap(), b"two");
+
+        // Replay must always be rejected
+        assert!(rx.decrypt_frame(&f2).is_err());
+
+        // Forged high-sequence frame must fail and NOT advance the replay window
+        let mut forged = f3.clone();
+        forged[4..12].copy_from_slice(&500u64.to_be_bytes());
+        assert!(rx.decrypt_frame(&forged).is_err());
+
+        let f4 = tx.encrypt_frame(b"four").unwrap();
+        assert_eq!(rx.decrypt_frame(&f4).unwrap(), b"four");
+
+        // Advance well beyond 128 packets and ensure old sequences are rejected
+        for _ in 0..140 {
+            let f = tx.encrypt_frame(b"step").unwrap();
+            assert_eq!(rx.decrypt_frame(&f).unwrap(), b"step");
+        }
+        assert!(rx.decrypt_frame(&f1).is_err());
+    }
 }

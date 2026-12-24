@@ -10,9 +10,11 @@ use std::sync::{Arc, Mutex};
 pub(super) const CAPS: u8 = 6;
 pub(super) const STREAM: u8 = 7;
 pub(super) const RELEASE: u8 = 8;
+pub(super) const PIPE: u8 = 9;
 pub(super) const LIMIT: usize = 512 * 1024 * 1024;
 const MAX_BATCH: usize = 16;
 const KEEP: Duration = Duration::from_secs(600);
+const PREPARE_BUF: usize = 256 * 1024;
 
 #[derive(PartialEq, Clone)]
 struct Peer {
@@ -63,7 +65,7 @@ pub(super) fn prepare(paths: Vec<std::path::PathBuf>) -> Result<VecDeque<Selecte
     }
     let mut queue = VecDeque::new();
     let mut total = 0;
-    let mut buf = vec![0; CHUNK];
+    let mut buf = vec![0; PREPARE_BUF];
     for path in paths {
         let name = path
             .file_name()
@@ -85,7 +87,7 @@ pub(super) fn prepare(paths: Vec<std::path::PathBuf>) -> Result<VecDeque<Selecte
         let mut hash = Sha256::new();
         let mut left = size;
         while left > 0 {
-            let block = &mut buf[..left.min(CHUNK)];
+            let block = &mut buf[..left.min(PREPARE_BUF)];
             input.read_exact(block).map_err(|_| "io")?;
             hash.update(&*block);
             disk.file.write_all(block).map_err(|_| "io")?;
@@ -109,6 +111,7 @@ pub(in crate::engine) type Cache = Arc<Mutex<Option<PartialFile>>>;
 #[derive(Default)]
 pub(super) struct Bulk {
     pub(super) enabled: bool,
+    pub(super) pipelined: bool,
     pub(super) disk: Option<Disk>,
     pub(super) queue: VecDeque<Selected>,
     pub(super) history: VecDeque<Entry>,
@@ -236,6 +239,7 @@ impl Link {
             bytes: Vec::new(),
             size,
             offset: 0,
+            sent: 0,
             touched: Instant::now(),
         });
         self.phase = Phase::Offered;

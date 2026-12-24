@@ -81,6 +81,9 @@ export interface ClientBridge {
   endSession(reason?: EndReason): Promise<ClientSnapshot>;
   resetSession(): Promise<ClientSnapshot>;
   setDecoderAvailable?: (available: boolean) => Promise<void>;
+  setActiveDisplay?: (monitorId: number) => Promise<void>;
+  requestKeyframe?: () => Promise<void>;
+  setClipboardSync?: (enabled: boolean) => Promise<ClientSnapshot>;
   setAudio(sessionId: string, enabled: boolean, onBlock?: (bytes: Uint8Array) => void): Promise<void>;
   attachVideoChannel(
     onFrame: (frame: VideoFrameMessage) => void,
@@ -131,14 +134,28 @@ export function decodeVideoFrameBuffer(raw: unknown): VideoFrameMessage | null {
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   // NDS1 contains host timing, clock-corrected by the native receiver.
+  // bytes[4]: 0=JPEG, 1=H.264 keyframe, 2=H.264 delta (P-frame), 3=JPEG-TILES (NDVT).
+  // bytes[6] bit 7 (0x80): frame already cropped to active monitor by host.
   if (view.getUint32(0) === 0x4e445331) {
-    if (bytes.length <= 40 || bytes[4] > 1 || bytes[7] > 3) return null;
+    if (bytes.length <= 40 || bytes[4] > 3 || bytes[7] > 3) return null;
+    const codecTag = bytes[4];
+    const codec =
+      codecTag === 1 || codecTag === 2
+        ? "H.264"
+        : codecTag === 3
+          ? "JPEG-TILES"
+          : "JPEG";
     return {
       srcWidth: view.getUint32(8, true), srcHeight: view.getUint32(12, true),
       ptsMs: Number(view.getBigUint64(16, true)), encodedBytes: bytes.subarray(40),
       stream: {
-        codec: bytes[4] ? "H.264" : "JPEG", targetFps: bytes[5], tier: bytes[7],
-        captureMs: view.getUint32(24, true) / 1000, encodeMs: view.getUint32(28, true) / 1000,
+        codec,
+        keyframe: codecTag !== 2 && codecTag !== 3,
+        hostCropped: (bytes[6] & 0x80) !== 0,
+        targetFps: bytes[5],
+        tier: bytes[7],
+        captureMs: view.getUint32(24, true) / 1000,
+        encodeMs: view.getUint32(28, true) / 1000,
         receivedMs: Number(view.getBigUint64(32, true)),
       },
     };
@@ -605,6 +622,12 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
       state.start_minimized = state.capabilities.platform === "android" ? false : enabled;
       return emit(`Start minimized -> ${state.start_minimized}`);
     },
+    async setActiveDisplay() {},
+    async requestKeyframe() {},
+    async setClipboardSync(enabled) {
+      state.clipboard_sync = state.capabilities.platform === "android" ? false : enabled;
+      return emit(`Clipboard sync -> ${state.clipboard_sync}`);
+    },
     async setLocale(locale) {
       state.locale = locale;
       return emit(`Locale -> ${locale}`);
@@ -741,6 +764,9 @@ export function createClientBridge(): ClientBridge {
     clearWaylandTokens: () => invoke<WaylandPortalStatus>("clear_wayland_tokens"),
     trustPeer: (peerId, trusted) => invoke<ClientSnapshot>("trust_peer", { peerId, trusted }),
     setDecoderAvailable: available => invoke<void>("set_decoder_available", { available }),
+    setActiveDisplay: monitorId => invoke<void>("set_active_display", { monitorId }),
+    requestKeyframe: () => invoke<void>("request_keyframe"),
+    setClipboardSync: enabled => invoke<ClientSnapshot>("set_clipboard_sync", { enabled }),
     loginStartup: (enabled) => invoke<boolean>("login_startup", { enabled: enabled ?? null }),
     getSnapshot: () => invoke<ClientSnapshot>("get_snapshot"),
     updateServerConfig: (signalUrl, localDeviceId) =>

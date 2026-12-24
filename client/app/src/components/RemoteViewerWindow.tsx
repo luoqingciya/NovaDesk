@@ -412,6 +412,7 @@ function ConnectedViewer({
                     disabled={m.id !== 1 && !displayRegion(displays, m.id)}
                     onClick={() => {
                       void bridge.releaseAllInputs().catch(() => setWindowError(true));
+                      void bridge.setActiveDisplay?.(m.id).catch(() => {});
                       setDisplayId(m.id);
                       setReset(r => r + 1);
                     }}>{screenName(m.id)} · {m.width}×{m.height}</button>)}
@@ -443,15 +444,40 @@ function ConnectedViewer({
                 <button onClick={() => adjustZoom(0.5)} disabled={mobile.zoom >= 5}>{t.zoomInBtn}</button>
               </div>
               <h3><Keyboard size={16} />{t.quickKeysAria}</h3>
-              <div className="center-row">
-                {([["Esc", VK_CODES.ESCAPE], ["Tab", VK_CODES.TAB], ["Ctrl+C", VK_CODES.KEY_C],
-                  ["Ctrl+V", VK_CODES.KEY_V]] as const).map(([label, key]) => (
+              <div className="center-row" style={{ flexWrap: "wrap" }}>
+                {([
+                  ["Esc", [], VK_CODES.ESCAPE],
+                  ["Tab", [], VK_CODES.TAB],
+                  ["Alt+Tab", [VK_CODES.ALT], VK_CODES.TAB],
+                  ["Win", [], VK_CODES.META],
+                  ["Win+D", [VK_CODES.META], VK_CODES.KEY_D],
+                  ["Ctrl+Shift+Esc", [VK_CODES.CONTROL, VK_CODES.SHIFT], VK_CODES.ESCAPE],
+                  ["Ctrl+Alt+Del", [VK_CODES.CONTROL, VK_CODES.ALT], VK_CODES.DELETE],
+                  ["PrtSc", [], VK_CODES.SNAPSHOT],
+                  ["Ctrl+C", [VK_CODES.CONTROL], VK_CODES.KEY_C],
+                  ["Ctrl+V", [VK_CODES.CONTROL], VK_CODES.KEY_V],
+                  ["Ctrl+A", [VK_CODES.CONTROL], VK_CODES.KEY_A],
+                  ["Ctrl+Z", [VK_CODES.CONTROL], VK_CODES.KEY_Z],
+                ] as const).map(([label, mods, key]) => (
                   <button key={label} disabled={!session.input_enabled}
-                    onClick={() => void onSendComboKey(label.startsWith("Ctrl") ? [VK_CODES.CONTROL] : [], key)}>
+                    onClick={() => void onSendComboKey([...mods], key)}>
                     {label}
                   </button>
                 ))}
               </div>
+              {!phone && session.input_enabled && session.granted_scope === "control" && bridge.setClipboardSync && (
+                <div className="center-row">
+                  <button
+                    aria-pressed={Boolean(snapshot.clipboard_sync)}
+                    onClick={() => void onRunAction(() => bridge.setClipboardSync!(!snapshot.clipboard_sync))}
+                  >
+                    <Copy size={15} />
+                    {zh
+                      ? `剪贴板自动同步：${snapshot.clipboard_sync ? "开" : "关"}`
+                      : `Clipboard auto-sync: ${snapshot.clipboard_sync ? "On" : "Off"}`}
+                  </button>
+                </div>
+              )}
               {!phone && keyboardForm}
               {!phone && session.input_enabled && session.granted_scope === "control" &&
                 <SessionShare bridge={bridge} sessionId={session.session_id} zh={locale === "zh-CN"} />}

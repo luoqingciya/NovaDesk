@@ -4,7 +4,7 @@
 mod bulk;
 use super::{AppState, E2EPacket, OutgoingControl, SessionScope, SessionState};
 pub(super) use bulk::Cache;
-use bulk::{Bulk, CAPS, RELEASE, STREAM};
+use bulk::{Bulk, CAPS, PIPE, RELEASE, STREAM};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -14,6 +14,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 pub(super) const MAGIC: &[u8] = b"NDS1";
 const CHUNK: usize = 64 * 1024;
+const PIPE_WINDOW_CHUNKS: usize = 4;
 const FILE_LIMIT: usize = 8 * 1024 * 1024;
 const TEXT_LIMIT: usize = 64 * 1024;
 const HELLO: u8 = 0;
@@ -75,6 +76,7 @@ struct Job {
     bytes: Vec<u8>,
     size: usize,
     offset: usize,
+    sent: usize,
     touched: Instant,
 }
 
@@ -134,6 +136,12 @@ impl Link {
             link.send(HELLO, 0, 0, &[]);
         }
         link
+    }
+
+    pub(in crate::engine) fn negotiate_pipeline(&self) {
+        if self.controller {
+            self.send(PIPE, 0, 0, &[]);
+        }
     }
 
     fn send(&self, kind: u8, id: u64, offset: usize, body: &[u8]) {
@@ -239,6 +247,7 @@ impl Link {
             bytes,
             size,
             offset: 0,
+            sent: 0,
             touched: Instant::now(),
         });
         self.phase = Phase::Offered;
@@ -292,6 +301,19 @@ impl Link {
             }
             return;
         }
+        if kind == PIPE
+            && id == 0
+            && offset == 0
+            && body.is_empty()
+            && self.phase != Phase::Connecting
+            && !self.bulk.pipelined
+        {
+            self.bulk.pipelined = true;
+            if !self.controller {
+                self.send(PIPE, 0, 0, &[]);
+            }
+            return;
+        }
         if id == 0 || self.phase == Phase::Connecting {
             return;
         }
@@ -339,6 +361,7 @@ impl Link {
                 bytes: Vec::new(),
                 size: offset,
                 offset: 0,
+                sent: 0,
                 touched: Instant::now(),
             };
             if let Some(digest) = digest {
@@ -363,13 +386,18 @@ impl Link {
             STOP if self.phase != Phase::Received => self.finish(Phase::Stopped, false),
             NEXT if matches!(self.phase, Phase::Offered | Phase::Sending)
                 && body.is_empty()
-                && (offset == job.offset
+                && ((self.bulk.pipelined
+                    && offset <= job.sent
+                    && offset >= job.offset
+                    && (offset == job.size || offset.is_multiple_of(CHUNK)))
+                    || offset == job.offset
                     || (self.phase == Phase::Offered
                         && self.bulk.disk.is_some()
                         && offset < job.size
                         && offset.is_multiple_of(CHUNK))) =>
             {
                 if offset == job.size {
+                    job.offset = offset;
                     if self.bulk.queue.is_empty() {
                         self.finish(Phase::Sent, false);
                     } else {
@@ -380,25 +408,47 @@ impl Link {
                     }
                     return;
                 }
+                if self.phase == Phase::Offered {
+                    job.sent = offset;
+                }
+                job.offset = offset;
+                let window_chunks = if self.bulk.pipelined {
+                    PIPE_WINDOW_CHUNKS
+                } else {
+                    1
+                };
+                let target_sent = (offset + window_chunks * CHUNK).min(job.size);
                 // Never enqueue an entire file behind a stalled transport.
-                if self.chunks.available_permits() == 0 {
-                    self.finish(Phase::Failed, true);
+                if job.sent < target_sent && self.chunks.available_permits() == 0 {
+                    if !self.bulk.pipelined {
+                        self.finish(Phase::Failed, true);
+                    }
                     return;
                 }
-                let end = (offset + CHUNK).min(job.size);
-                let bytes = if let Some(disk) = self.bulk.disk.as_mut() {
-                    let Ok(block) = disk.read(offset, end - offset) else {
-                        self.finish(Phase::Failed, true);
-                        return;
+                let mut to_send: Vec<(usize, Vec<u8>)> = Vec::new();
+                while job.sent < target_sent && to_send.len() < self.chunks.available_permits() {
+                    let chunk_off = job.sent;
+                    let end = (chunk_off + CHUNK).min(job.size);
+                    let bytes = if let Some(disk) = self.bulk.disk.as_mut() {
+                        let Ok(block) = disk.read(chunk_off, end - chunk_off) else {
+                            self.finish(Phase::Failed, true);
+                            return;
+                        };
+                        block
+                    } else {
+                        job.bytes[chunk_off..end].to_vec()
                     };
-                    block
-                } else {
-                    job.bytes[offset..end].to_vec()
-                };
-                job.offset = end;
+                    job.sent = end;
+                    to_send.push((chunk_off, bytes));
+                }
+                if !self.bulk.pipelined {
+                    job.offset = job.sent;
+                }
                 job.touched = Instant::now();
                 self.phase = Phase::Sending;
-                self.send(DATA, id, offset, &bytes);
+                for (chunk_off, bytes) in to_send {
+                    self.send(DATA, id, chunk_off, &bytes);
+                }
             }
             DATA if self.phase == Phase::Receiving => {
                 if offset != job.offset || body.len() != (job.size - job.offset).min(CHUNK) {
@@ -979,6 +1029,56 @@ mod tests {
         a.receive(&pop(&mut replies));
         assert!(a.phase == Phase::Stopped && a.bulk.queue.is_empty());
         assert_eq!(a.status().history.len(), 2);
+    }
+
+    #[test]
+    fn pipelined_transfer_fills_four_chunk_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipe.bin");
+        let content: Vec<u8> = (0..(CHUNK * 6 + 13)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &content).unwrap();
+
+        let (mut a, mut a_rx, mut b, mut b_rx) = extended(Cache::default(), 9);
+        a.negotiate_pipeline();
+        b.receive(&pop(&mut a_rx));
+        a.receive(&pop(&mut b_rx));
+        assert!(a.bulk.pipelined && b.bulk.pipelined);
+
+        a.start_batch(bulk::prepare(vec![path]).unwrap()).unwrap();
+        b.receive(&pop(&mut a_rx));
+        b.accept().unwrap();
+
+        // Single initial NEXT must trigger 4 pipelined DATA chunks immediately!
+        a.receive(&pop(&mut b_rx));
+        let mut first_burst = Vec::new();
+        while let Ok(OutgoingControl::FileChunk(E2EPacket::Video(pkt), _)) = a_rx.try_recv() {
+            first_burst.push(pkt);
+        }
+        assert_eq!(first_burst.len(), PIPE_WINDOW_CHUNKS);
+
+        // Deliver the first burst and drain remaining chunks to completion
+        for pkt in first_burst {
+            b.receive(&pkt);
+        }
+        while a.phase != Phase::Sent || b.phase != Phase::Received {
+            while let Ok(msg) = b_rx.try_recv() {
+                let (OutgoingControl::Packet(E2EPacket::Video(p))
+                | OutgoingControl::FileChunk(E2EPacket::Video(p), _)) = msg
+                else {
+                    continue;
+                };
+                a.receive(&p);
+            }
+            while let Ok(msg) = a_rx.try_recv() {
+                let (OutgoingControl::Packet(E2EPacket::Video(p))
+                | OutgoingControl::FileChunk(E2EPacket::Video(p), _)) = msg
+                else {
+                    continue;
+                };
+                b.receive(&p);
+            }
+        }
+        assert_eq!(b.status().done, content.len());
     }
 
     #[test]

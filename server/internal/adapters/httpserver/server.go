@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -17,17 +18,19 @@ import (
 )
 
 type InfoProvider func(ctx context.Context) map[string]any
+type MetricsProvider func(ctx context.Context) string
 
 type Server struct {
-	role        string
-	version     string
-	startedAt   time.Time
-	ready       atomic.Bool
-	logger      *slog.Logger
-	mux         *http.ServeMux
-	httpSrv     *http.Server
-	tlsCertFile string
-	tlsKeyFile  string
+	role            string
+	version         string
+	startedAt       time.Time
+	ready           atomic.Bool
+	logger          *slog.Logger
+	mux             *http.ServeMux
+	httpSrv         *http.Server
+	tlsCertFile     string
+	tlsKeyFile      string
+	metricsProvider MetricsProvider
 }
 
 func New(role, addr, version string, logger *slog.Logger, infoProvider InfoProvider) *Server {
@@ -45,6 +48,7 @@ func New(role, addr, version string, logger *slog.Logger, infoProvider InfoProvi
 
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
+	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 	s.mux.HandleFunc("GET /info", func(w http.ResponseWriter, r *http.Request) {
 		payload := map[string]any{
 			"service":        s.role,
@@ -83,6 +87,12 @@ func (s *Server) HandleFunc(pattern string, handler http.HandlerFunc) {
 func (s *Server) WithTLS(certFile, keyFile string) *Server {
 	s.tlsCertFile = strings.TrimSpace(certFile)
 	s.tlsKeyFile = strings.TrimSpace(keyFile)
+	return s
+}
+
+// WithMetricsProvider registers additional Prometheus text metrics appended on GET /metrics.
+func (s *Server) WithMetricsProvider(provider MetricsProvider) *Server {
+	s.metricsProvider = provider
 	return s
 }
 
@@ -188,6 +198,26 @@ func (s *Server) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 		"status":  "ready",
 		"service": s.role,
 	})
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	readyVal := 0
+	if s.ready.Load() {
+		readyVal = 1
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "# HELP novadesk_up Service liveness indicator.\n# TYPE novadesk_up gauge\nnovadesk_up{service=%q} 1\n", s.role)
+	fmt.Fprintf(&b, "# HELP novadesk_ready Service readiness indicator.\n# TYPE novadesk_ready gauge\nnovadesk_ready{service=%q} %d\n", s.role, readyVal)
+	fmt.Fprintf(&b, "# HELP novadesk_uptime_seconds Process uptime in seconds.\n# TYPE novadesk_uptime_seconds gauge\nnovadesk_uptime_seconds{service=%q} %d\n", s.role, int64(time.Since(s.startedAt).Seconds()))
+	if s.metricsProvider != nil {
+		if extra := strings.TrimSpace(s.metricsProvider(r.Context())); extra != "" {
+			b.WriteString(extra)
+			b.WriteByte('\n')
+		}
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(b.String()))
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
