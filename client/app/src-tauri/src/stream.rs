@@ -208,6 +208,8 @@ pub struct Network {
     offset: Option<i64>,
     best: Option<u32>,
     worst_delivery: u64,
+    second_worst_delivery: u64,
+    delivery_samples: u32,
     synced_at: u64,
 }
 
@@ -241,7 +243,12 @@ impl Network {
             self.offset = Some(host as i64 - (sent + rtt as u64 / 2) as i64);
             self.best = Some(rtt);
         }
-        let delivery = std::mem::take(&mut self.worst_delivery);
+        let worst = std::mem::take(&mut self.worst_delivery);
+        let second_worst = std::mem::take(&mut self.second_worst_delivery);
+        let samples = std::mem::take(&mut self.delivery_samples);
+        // At higher frame rates (>=4 frames/window), ignore a single isolated keyframe/GC
+        // delivery outlier so adaptive quality doesn't oscillate and restart H.264 encoders.
+        let delivery = if samples >= 4 { second_worst } else { worst };
         if rtt >= 150 || delivery >= 100 {
             self.tier = (self.tier + 1).min(3);
             self.healthy = 0;
@@ -280,7 +287,13 @@ impl Network {
             let capture = u32::from_le_bytes(packet[24..28].try_into().ok()?);
             let encode = u32::from_le_bytes(packet[28..32].try_into().ok()?);
             let delivery = age.saturating_sub((capture as u64 + encode as u64) / 1000);
-            self.worst_delivery = self.worst_delivery.max(delivery);
+            self.delivery_samples = self.delivery_samples.saturating_add(1);
+            if delivery >= self.worst_delivery {
+                self.second_worst_delivery = self.worst_delivery;
+                self.worst_delivery = delivery;
+            } else if delivery > self.second_worst_delivery {
+                self.second_worst_delivery = delivery;
+            }
             packet[16..24].copy_from_slice(&local.to_le_bytes());
         } else {
             packet[16..24].fill(0);
@@ -435,6 +448,31 @@ mod tests {
         assert_eq!(net.observe(&jitter, 1090), Some(90));
         assert_eq!(net.tier, 0);
         assert_eq!(net.observe(&jitter, 1090), Some(90));
+        assert_eq!(net.tier, 1);
+    }
+
+    #[test]
+    fn isolated_single_frame_spike_at_high_fps_does_not_degrade_tier() {
+        let mut net = Network::default();
+        let (_, _, _, base) = answer(&request(3, true, 0, 1000), 5010).unwrap();
+        assert_eq!(net.observe(&base, 1020), Some(20));
+        assert_eq!(net.tier, 0);
+
+        let profile = Profile::new_v2(VideoQuality::LowLatency, true, true, true, 0, 1);
+        // 3 fast frames (~15ms delivery) + 1 isolated keyframe spike (130ms delivery)
+        for recv in [1045u64, 1046, 1044, 1160] {
+            let mut pkt = packet(profile, (1920, 1080), 5020, 3000, 5000, &[1, 2]);
+            assert_eq!(net.receive(&mut pkt, recv), Some((1920, 1080)));
+        }
+        assert_eq!(net.observe(&base, 1020), Some(20));
+        assert_eq!(net.tier, 0);
+
+        // Two high-delivery frames in the window represent real congestion and degrade tier
+        for recv in [1045u64, 1046, 1150, 1160] {
+            let mut pkt = packet(profile, (1920, 1080), 5020, 3000, 5000, &[1, 2]);
+            assert_eq!(net.receive(&mut pkt, recv), Some((1920, 1080)));
+        }
+        assert_eq!(net.observe(&base, 1020), Some(20));
         assert_eq!(net.tier, 1);
     }
 }

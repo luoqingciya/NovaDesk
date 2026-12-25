@@ -4,7 +4,7 @@ import { SessionShare } from "./SessionShare";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   PanelsTopLeft, ChevronDown, ZoomIn, ZoomOut, Activity, Copy, Gauge, Keyboard, Maximize, Minimize, Minus, Monitor,
-  Pin, PinOff, Signal, SlidersHorizontal, Square, X,
+  Pin, PinOff, RefreshCw, Signal, SlidersHorizontal, Square, X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ClientBridge } from "../api/clientBridge";
@@ -109,6 +109,21 @@ function ConnectedViewer({
   const resolution = sample.width ? `${sample.width} × ${sample.height}` : "";
   const rtt = connection.rtt_ms;
   const quality = rtt === null ? "unknown" : rtt > 200 ? "poor" : rtt > 100 ? "fair" : "good";
+  const selectDisplay = (nextId: number) => {
+    void bridge.releaseAllInputs().catch(() => setWindowError(true));
+    void bridge.setActiveDisplay?.(nextId).catch(() => {});
+    setDisplayId(nextId);
+    setReset(r => r + 1);
+  };
+  const cycleDisplay = () => {
+    if (displays.length <= 1) return;
+    const activeId = region?.id ?? 1;
+    const valid = displays.filter(m => m.id === 1 || !!displayRegion(displays, m.id));
+    if (valid.length <= 1) return;
+    const idx = valid.findIndex(m => m.id === activeId);
+    const next = valid[(idx + 1) % valid.length];
+    selectDisplay(next.id);
+  };
 
   useEffect(() => {
     const sync = () => {
@@ -279,13 +294,25 @@ function ConnectedViewer({
           <div className="viewer-peer" title={t.metricPeer(session.peer_id)}>
             <img src={appIcon} alt="" draggable={false} /><span>{peer}</span>
           </div>
-          <div className="viewer-display" title={resolution || t.primaryDisplay}>
-            <Monitor size={16} /><span>{displays.length > 1 ? screenName(region?.id ?? 1) : t.primaryDisplay}</span>
-          </div>
+          {displays.length > 1 ? (
+            <button
+              type="button"
+              className="viewer-display is-switchable"
+              title={`${zh ? "点击切换显示器" : "Click to switch display"}${resolution ? ` · ${resolution}` : ""}`}
+              onClick={cycleDisplay}
+            >
+              <Monitor size={16} /><span>{screenName(region?.id ?? 1)}</span>
+            </button>
+          ) : (
+            <div className="viewer-display" title={resolution || t.primaryDisplay}>
+              <Monitor size={16} /><span>{t.primaryDisplay}</span>
+            </div>
+          )}
           {!phone && <SessionAudio bridge={bridge} sid={session.session_id} status={snapshot.audio_state} zh={zh} />}
-          <button className="viewer-signal" title={rtt === null ? path : t.metricRtt(rtt)}
+          <button className="viewer-signal" title={rtt === null ? path : `${path} · ${t.metricRtt(rtt)}`}
             aria-label={t.performance} aria-pressed={stats} onClick={() => setStats(v => !v)}>
             <Signal size={17} className={quality} />
+            {rtt !== null && <span className="viewer-rtt">{rtt}ms</span>}
             <time aria-label={t.elapsed}>{sample.time}</time>
           </button>
           {!session.input_enabled && <span className="viewer-readonly">{t.requestViewOnlyBtn}</span>}
@@ -335,6 +362,11 @@ function ConnectedViewer({
               </>}
               {rtt !== null && <span>{t.metricRtt(rtt)}</span>}
               {resolution && <span>{resolution}</span>}
+              {(sample.tier >= 2 || (rtt !== null && rtt > 220)) && (
+                <span className="viewer-hud-warn">
+                  {zh ? "网络波动 · 已自动降档保流畅" : "High jitter · adaptive smoothing active"}
+                </span>
+              )}
             </div>
           )}
           {windowError && <button className="viewer-error" onClick={() => setWindowError(false)}>{t.windowFailed} ×</button>}
@@ -404,18 +436,22 @@ function ConnectedViewer({
                 <button aria-pressed={stats} onClick={() => setStats(v => !v)}>
                   <Activity size={16} />{t.performance}
                 </button>
+                {bridge.requestKeyframe && (
+                  <button
+                    type="button"
+                    title={zh ? "立即请求完整关键帧刷新画面" : "Request a fresh full keyframe"}
+                    onClick={() => void bridge.requestKeyframe?.().catch(() => {})}
+                  >
+                    <RefreshCw size={15} />{zh ? "刷新画面" : "Refresh"}
+                  </button>
+                )}
               </div>
               {displays.length > 1 && <>
                 <h3><Monitor size={16} />{zh ? "显示器" : "Displays"}</h3>
                 <div className="center-row" style={{ flexWrap: "wrap" }}>
                   {displays.map(m => <button key={m.id} aria-pressed={m.id === (region?.id ?? 1)}
                     disabled={m.id !== 1 && !displayRegion(displays, m.id)}
-                    onClick={() => {
-                      void bridge.releaseAllInputs().catch(() => setWindowError(true));
-                      void bridge.setActiveDisplay?.(m.id).catch(() => {});
-                      setDisplayId(m.id);
-                      setReset(r => r + 1);
-                    }}>{screenName(m.id)} · {m.width}×{m.height}</button>)}
+                    onClick={() => selectDisplay(m.id)}>{screenName(m.id)} · {m.width}×{m.height}</button>)}
                 </div>
               </>}
               <h3><Gauge size={16} />{t.qualityGroupAria}</h3>

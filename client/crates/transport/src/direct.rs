@@ -12,6 +12,15 @@ use tokio::task::JoinSet;
 const MAX_DIRECT_FRAME_LEN: usize = 16 * 1024 * 1024;
 const INLINE_FRAME_LIMIT: usize = 4096;
 
+fn configure_tcp_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock_ref = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(10))
+        .with_interval(Duration::from_secs(3));
+    let _ = sock_ref.set_tcp_keepalive(&keepalive);
+}
+
 pub(crate) async fn write_framed<W: AsyncWrite + Unpin>(
     stream: &mut W,
     data: &[u8],
@@ -319,7 +328,7 @@ impl DirectListener {
                 .await
                 .map_err(|e| TransportError::DirectFailed(format!("accept failed: {e}")))?,
         };
-        let _ = stream.set_nodelay(true);
+        configure_tcp_socket(&stream);
         Ok((stream, addr))
     }
 
@@ -361,7 +370,7 @@ pub async fn connect_direct_candidates(
             let stream = TcpStream::connect(addr)
                 .await
                 .map_err(|e| format!("{addr}: {e}"))?;
-            let _ = stream.set_nodelay(true);
+            configure_tcp_socket(&stream);
             Ok::<(TcpStream, SocketAddr), String>((stream, addr))
         });
     }

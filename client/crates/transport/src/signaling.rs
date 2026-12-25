@@ -10,7 +10,9 @@ use rand_core::{OsRng, RngCore};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
-use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async_with_config, tungstenite::Message, MaybeTlsStream, WebSocketStream,
+};
 
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -26,10 +28,13 @@ pub struct SignalingClient {
 impl SignalingClient {
     pub async fn connect_raw(url: &str, keypair: DeviceKeypair) -> Result<Self, TransportError> {
         crate::ensure_tls_provider();
-        let (ws, _) = tokio::time::timeout(Duration::from_secs(10), connect_async(url))
-            .await
-            .map_err(|_| TransportError::Timeout)?
-            .map_err(|e| TransportError::WebSocket(e.to_string()))?;
+        let (ws, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_async_with_config(url, None, true),
+        )
+        .await
+        .map_err(|_| TransportError::Timeout)?
+        .map_err(|e| TransportError::WebSocket(e.to_string()))?;
         Ok(Self {
             ws,
             device_id: None,

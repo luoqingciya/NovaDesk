@@ -75,6 +75,17 @@ function computeDrawRect(
   return { dx, dy, dw, dh, srcW, srcH };
 }
 
+function isModifierVk(vk: number): boolean {
+  return (
+    vk === 0x10 ||
+    vk === 0x11 ||
+    vk === 0x12 ||
+    vk === 0x5b ||
+    vk === 0x5c ||
+    (vk >= 0xa0 && vk <= 0xa5)
+  );
+}
+
 function mapPointerButton(button: number): PointerButton | null {
   switch (button) {
     case 0:
@@ -116,12 +127,16 @@ export function RemoteCanvas({
   });
   const latestBitmapRef = useRef<ImageBitmap | HTMLImageElement | HTMLCanvasElement | VideoFrame | null>(null);
   const tileCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const tileBaseSyncedRef = useRef(false);
   const hostCroppedRef = useRef(false);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const boundsRef = useRef<DOMRect | null>(null);
+  const canvasCssSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const pendingMoveRef = useRef<{ nx: number; ny: number } | null>(null);
   const lastMoveSentAtRef = useRef(0);
   const moveTimerRef = useRef<number | null>(null);
+  const wheelAccumRef = useRef<{ x: number; y: number; lastAt: number }>({ x: 0, y: 0, lastAt: 0 });
+  const hasFrameRef = useRef(false);
 
   const [hasFrame, setHasFrame] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -144,8 +159,15 @@ export function RemoteCanvas({
     const dpr = window.devicePixelRatio || 1;
     const effectiveRegion = hostCroppedRef.current ? undefined : region;
     const [sx, sy, imgW, imgH] = sourceRect(fullW, fullH, effectiveRegion);
-    const cssW = canvas.clientWidth || imgW;
-    const cssH = canvas.clientHeight || imgH;
+    let cssW = canvasCssSizeRef.current.w;
+    let cssH = canvasCssSizeRef.current.h;
+    if (cssW <= 0 || cssH <= 0) {
+      cssW = canvas.clientWidth || imgW;
+      cssH = canvas.clientHeight || imgH;
+      if (canvas.clientWidth > 0 && canvas.clientHeight > 0) {
+        canvasCssSizeRef.current = { w: canvas.clientWidth, h: canvas.clientHeight };
+      }
+    }
     const targetW = Math.max(1, Math.round(cssW * dpr));
     const targetH = Math.max(1, Math.round(cssH * dpr));
     if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -155,7 +177,9 @@ export function RemoteCanvas({
     }
     let ctx = ctxRef.current;
     if (!ctx || ctx.canvas !== canvas) {
-      ctx = canvas.getContext("2d", { alpha: false });
+      ctx =
+        canvas.getContext("2d", { alpha: false, desynchronized: true }) ??
+        canvas.getContext("2d", { alpha: false });
       ctxRef.current = ctx;
     }
     if (!ctx) {
@@ -190,7 +214,7 @@ export function RemoteCanvas({
     }
     const isExactScale = Math.abs(rect.dw - imgW) < 0.5 && Math.abs(rect.dh - imgH) < 0.5;
     ctx.imageSmoothingEnabled = !isExactScale;
-    ctx.imageSmoothingQuality = "low";
+    ctx.imageSmoothingQuality = "medium";
     ctx.drawImage(bmp, sx, sy, imgW, imgH, rect.dx, rect.dy, rect.dw, rect.dh);
   }, [scaleMode, zoom, touch, mobileCanvas, region]);
 
@@ -210,6 +234,9 @@ export function RemoteCanvas({
     const canvas = canvasRef.current;
     const onViewportResize = () => {
       boundsRef.current = null;
+      if (canvas) {
+        canvasCssSizeRef.current = { w: canvas.clientWidth, h: canvas.clientHeight };
+      }
       drawCurrentBitmap();
     };
     const invalidateBounds = () => {
@@ -310,27 +337,41 @@ export function RemoteCanvas({
       return { encW, encH, patches };
     };
 
-    // Keep pending work local to this subscription. A failed decode must
-    // still drain the newest arrival, even if the desktop then stays static.
+    // Preserve ordered delta chains for stateful codecs (H.264 P-frames and JPEG-TILES)
+    // while keeping zero-queue latest-only drops for stateless full JPEG frames.
     let decoding = false;
-    let pending: VideoFrameMessage | null = null;
+    let pendingQueue: VideoFrameMessage[] = [];
+    let lastPaintAt = 0;
     const processFrame = async (frame: VideoFrameMessage) => {
       if (!mounted) return;
-      if (pending) {
-        const droppedCodec = pending.stream?.codec;
-        if (droppedCodec === "H.264") {
+      const incomingCodec = frame.stream?.codec;
+      if (incomingCodec === "H.264") {
+        if (frame.stream?.keyframe !== false) {
+          // A fresh IDR keyframe supersedes all older queued frames cleanly without PLI.
+          pendingQueue = [frame];
+        } else if (pendingQueue.length >= 6 || avc.queueSize >= 6) {
+          pendingQueue = [];
           avc.resetForKeyframe();
-        } else if (droppedCodec === "JPEG-TILES") {
-          void bridge.requestKeyframe?.().catch(() => {});
+        } else {
+          pendingQueue.push(frame);
         }
+      } else if (incomingCodec === "JPEG-TILES") {
+        if (pendingQueue.length >= 8) {
+          pendingQueue = [];
+          void bridge.requestKeyframe?.().catch(() => {});
+        } else {
+          pendingQueue.push(frame);
+        }
+      } else {
+        // Independent full JPEG frame supersedes any older queued JPEG or tile patches.
+        pendingQueue = [frame];
       }
-      pending = frame;
+
       if (decoding) return;
       decoding = true;
       try {
-        while (mounted && pending) {
-          const current: VideoFrameMessage = pending;
-          pending = null;
+        while (mounted && pendingQueue.length > 0) {
+          const current = pendingQueue.shift()!;
           const bytes = current.encodedBytes;
           // Blob snapshots the view itself. Only shared buffers require a copy.
           const view = bytes.buffer instanceof ArrayBuffer
@@ -340,11 +381,45 @@ export function RemoteCanvas({
           let decoded: ImageBitmap | HTMLImageElement | HTMLCanvasElement | VideoFrame | null = null;
 
           if (current.stream?.codec === "H.264") {
+            tileBaseSyncedRef.current = false;
             decoded = await avc.decode(view, current.stream.keyframe !== false);
           } else if (current.stream?.codec === "JPEG-TILES") {
             const parsed = parseTileDiff(view);
-            const backing = tileCanvasRef.current;
-            if (!parsed || !backing || backing.width !== parsed.encW || backing.height !== parsed.encH) {
+            if (!parsed) {
+              void bridge.requestKeyframe?.().catch(() => {});
+              continue;
+            }
+            let backing = tileCanvasRef.current;
+            if (!tileBaseSyncedRef.current) {
+              const base = latestBitmapRef.current;
+              const baseW = base
+                ? ("displayWidth" in base ? base.displayWidth : "naturalWidth" in base ? base.naturalWidth : base.width)
+                : 0;
+              const baseH = base
+                ? ("displayHeight" in base ? base.displayHeight : "naturalHeight" in base ? base.naturalHeight : base.height)
+                : 0;
+              if (!base || baseW !== parsed.encW || baseH !== parsed.encH) {
+                void bridge.requestKeyframe?.().catch(() => {});
+                continue;
+              }
+              if (!backing) {
+                backing = document.createElement("canvas");
+                tileCanvasRef.current = backing;
+              }
+              if (backing.width !== parsed.encW || backing.height !== parsed.encH) {
+                backing.width = parsed.encW;
+                backing.height = parsed.encH;
+              }
+              const initCtx = backing.getContext("2d", { alpha: false });
+              if (!initCtx) {
+                void bridge.requestKeyframe?.().catch(() => {});
+                continue;
+              }
+              initCtx.drawImage(base, 0, 0, parsed.encW, parsed.encH);
+              tileBaseSyncedRef.current = true;
+            }
+            if (!backing || backing.width !== parsed.encW || backing.height !== parsed.encH) {
+              tileBaseSyncedRef.current = false;
               void bridge.requestKeyframe?.().catch(() => {});
               continue;
             }
@@ -372,30 +447,15 @@ export function RemoteCanvas({
               releaseDrawable(img);
             }
             if (!ok) {
+              tileBaseSyncedRef.current = false;
               void bridge.requestKeyframe?.().catch(() => {});
               continue;
             }
             decoded = backing;
           } else {
             const img = await decodeBlob(new Blob([view], { type: "image/jpeg" })).catch(() => null);
-            if (img && current.stream) {
-              const w = "naturalWidth" in img ? img.naturalWidth : img.width;
-              const h = "naturalHeight" in img ? img.naturalHeight : img.height;
-              if (w > 0 && h > 0) {
-                let backing = tileCanvasRef.current;
-                if (!backing) {
-                  backing = document.createElement("canvas");
-                  tileCanvasRef.current = backing;
-                }
-                if (backing.width !== w || backing.height !== h) {
-                  backing.width = w;
-                  backing.height = h;
-                }
-                const tctx = backing.getContext("2d", { alpha: false });
-                if (tctx) {
-                  tctx.drawImage(img, 0, 0, w, h);
-                }
-              }
+            if (img) {
+              tileBaseSyncedRef.current = false;
             }
             decoded = img;
           }
@@ -411,9 +471,24 @@ export function RemoteCanvas({
           }
           latestBitmapRef.current = decoded;
           const ready = performance.now();
-          drawRef.current();
-          onDecodedFrame?.(current, ready - started, performance.now() - ready, "displayWidth" in decoded ? decoded : undefined);
-          setHasFrame(true);
+          // If more delta frames are already queued in-memory within the same paint turn,
+          // apply them before blitting so micro-bursts paint once instead of thrashing GPU.
+          const coalesceBurst =
+            pendingQueue.length > 0 &&
+            ready - lastPaintAt < 12 &&
+            (pendingQueue[0].stream?.codec === "JPEG-TILES" ||
+              (pendingQueue[0].stream?.codec === "H.264" && pendingQueue[0].stream?.keyframe === false));
+          let renderMs = 0;
+          if (!coalesceBurst) {
+            drawRef.current();
+            lastPaintAt = performance.now();
+            renderMs = lastPaintAt - ready;
+          }
+          onDecodedFrame?.(current, ready - started, renderMs, "displayWidth" in decoded ? decoded : undefined);
+          if (!hasFrameRef.current) {
+            hasFrameRef.current = true;
+            setHasFrame(true);
+          }
         }
       } finally {
         decoding = false;
@@ -436,7 +511,8 @@ export function RemoteCanvas({
     return () => {
       mounted = false;
       avc.close();
-      pending = null;
+      pendingQueue = [];
+      tileBaseSyncedRef.current = false;
       detach?.();
       releaseDrawable(latestBitmapRef.current);
       latestBitmapRef.current = null;
@@ -556,6 +632,13 @@ export function RemoteCanvas({
     if (!inputEnabled) {
       return;
     }
+    try {
+      if (typeof e.pointerId === "number") {
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+      }
+    } catch {
+      // Ignore synthetic/unsupported pointer capture errors
+    }
     const coords = clientToNorm(e);
     pendingMoveRef.current = coords ? { nx: coords[0], ny: coords[1] } : null;
     flushMove();
@@ -568,6 +651,13 @@ export function RemoteCanvas({
 
   const handlePointerUp = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     if (onTouchZoom && e.pointerType === "touch") return;
+    try {
+      if (typeof e.pointerId === "number" && e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture?.(e.pointerId);
+      }
+    } catch {
+      // Ignore pointer capture release errors
+    }
     if (!inputEnabled) {
       return;
     }
@@ -579,13 +669,69 @@ export function RemoteCanvas({
     }
   };
 
+  const handlePointerCancel = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (onTouchZoom && e.pointerType === "touch") return;
+    try {
+      if (typeof e.pointerId === "number" && e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture?.(e.pointerId);
+      }
+    } catch {
+      // Ignore pointer capture release errors
+    }
+    pendingMoveRef.current = null;
+    if (inputEnabled) {
+      void bridge.releaseAllInputs().catch(() => {});
+    }
+  };
+
   const handleWheel = (e: ReactWheelEvent<HTMLCanvasElement>) => {
     if (!inputEnabled) {
       return;
     }
     e.preventDefault();
-    const dy = e.deltaY === 0 ? 0 : e.deltaY < 0 ? 1 : -1;
-    const dx = e.deltaX === 0 ? 0 : e.deltaX > 0 ? 1 : -1;
+    let dx = 0;
+    let dy = 0;
+    if (e.deltaMode === 0) {
+      // Discrete desktop wheel notches (~100-120px) fire 1:1 immediately, while fine
+      // trackpad pixel events (<80px) accumulate to avoid 10x overscrolling.
+      const now = performance.now();
+      const acc = wheelAccumRef.current;
+      if (now - acc.lastAt > 180) {
+        acc.x = 0;
+        acc.y = 0;
+      }
+      acc.lastAt = now;
+      const TRACKPAD_STEP_PX = 48;
+      if (Math.abs(e.deltaY) >= 80) {
+        acc.y = 0;
+        const mag = Math.max(1, Math.min(3, Math.round(Math.abs(e.deltaY) / 120)));
+        dy = e.deltaY < 0 ? mag : -mag;
+      } else if (e.deltaY !== 0) {
+        if ((e.deltaY > 0 && acc.y < 0) || (e.deltaY < 0 && acc.y > 0)) acc.y = 0;
+        acc.y += e.deltaY;
+        if (Math.abs(acc.y) >= TRACKPAD_STEP_PX) {
+          const steps = Math.trunc(acc.y / TRACKPAD_STEP_PX);
+          acc.y -= steps * TRACKPAD_STEP_PX;
+          dy = Math.max(-3, Math.min(3, -steps));
+        }
+      }
+      if (Math.abs(e.deltaX) >= 80) {
+        acc.x = 0;
+        const mag = Math.max(1, Math.min(3, Math.round(Math.abs(e.deltaX) / 120)));
+        dx = e.deltaX > 0 ? mag : -mag;
+      } else if (e.deltaX !== 0) {
+        if ((e.deltaX > 0 && acc.x < 0) || (e.deltaX < 0 && acc.x > 0)) acc.x = 0;
+        acc.x += e.deltaX;
+        if (Math.abs(acc.x) >= TRACKPAD_STEP_PX) {
+          const steps = Math.trunc(acc.x / TRACKPAD_STEP_PX);
+          acc.x -= steps * TRACKPAD_STEP_PX;
+          dx = Math.max(-3, Math.min(3, steps));
+        }
+      }
+    } else {
+      dy = e.deltaY === 0 ? 0 : e.deltaY < 0 ? 1 : -1;
+      dx = e.deltaX === 0 ? 0 : e.deltaX > 0 ? 1 : -1;
+    }
     if (dx !== 0 || dy !== 0) {
       sendInput({ kind: "pointer_scroll", dx, dy });
     }
@@ -598,7 +744,9 @@ export function RemoteCanvas({
     const vk = keyboardEventToVk(e.code, e.key);
     if (vk !== null) {
       e.preventDefault();
-      if (!e.repeat) {
+      // Forward OS key-repeat for non-modifier keys (e.g. Backspace/Arrows on Windows SendInput)
+      // while filtering redundant modifier key repeats.
+      if (!e.repeat || !isModifierVk(vk)) {
         sendInput({ kind: "key", code: vk, pressed: true });
       }
     }
@@ -656,6 +804,7 @@ export function RemoteCanvas({
           onPointerMove={handlePointerMove}
           onPointerDown={handlePointerDown}
           onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerCancel}
           onWheel={handleWheel}
           onBlur={() => { pendingMoveRef.current = null; if (inputEnabled) void bridge.releaseAllInputs().catch(() => {}); }}
           onKeyDown={handleKeyDown}

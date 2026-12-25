@@ -2464,11 +2464,14 @@ impl AppState {
                 *slot = Some(link);
             }
         }
-        // Single-slot latest-frame mailbox so writer never transmits stale buffered frames.
-        // When an H.264 frame is evicted in a P-frame stream, flag force_keyframe so the
-        // decoder reference chain never drifts.
-        let latest_video: Arc<(Mutex<Option<crate::host_runtime::EncodedPacket>>, Notify)> =
-            Arc::new((Mutex::new(None), Notify::new()));
+        // Single-slot latest-frame mailbox with Condvar backpressure so the capture thread
+        // waits for the writer to pick up the previous frame instead of evicting unsent
+        // H.264 P-frames / NDVT tile diffs and triggering 500ms encoder restarts.
+        let latest_video: Arc<(
+            Mutex<Option<crate::host_runtime::EncodedPacket>>,
+            std::sync::Condvar,
+            Notify,
+        )> = Arc::new((Mutex::new(None), std::sync::Condvar::new(), Notify::new()));
         let latest_video_writer = Arc::clone(&latest_video);
         let host_force_keyframe = Arc::new(AtomicBool::new(false));
         let host_force_kf_cap = Arc::clone(&host_force_keyframe);
@@ -2511,8 +2514,14 @@ impl AppState {
                             }
                         }
                     }
-                    _ = latest_video_writer.1.notified() => {
-                        let pkt_opt = latest_video_writer.0.lock().ok().and_then(|mut g| g.take());
+                    _ = latest_video_writer.2.notified() => {
+                        let pkt_opt = latest_video_writer.0.lock().ok().and_then(|mut g| {
+                            let pkt = g.take();
+                            if pkt.is_some() {
+                                latest_video_writer.1.notify_one();
+                            }
+                            pkt
+                        });
                         if let Some(encoded) = pkt_opt {
                             if tx.send_packet(&E2EPacket::Video(encoded.bytes)).await.is_err() {
                                 engine_writer.notify_channel_ended(&sid_writer, EndReason::Timeout, "host_video_send_failed");
@@ -2521,6 +2530,10 @@ impl AppState {
                         }
                     }
                 }
+            }
+            if let Ok(mut g) = latest_video_writer.0.lock() {
+                *g = None;
+                latest_video_writer.1.notify_all();
             }
         });
 
@@ -2536,6 +2549,8 @@ impl AppState {
         let topo_tx = ctrl_tx.clone();
         let topo_injector = Arc::clone(&injector_arc);
         std::thread::spawn(move || {
+            #[cfg(target_os = "windows")]
+            let _timer_guard = novadesk_platform_windows::HighResTimerGuard::new();
             let mut frames_in_sec = 0u32;
             let mut sec_started = Instant::now();
             let mut last_topo_check = Instant::now();
@@ -2543,6 +2558,21 @@ impl AppState {
             let mut last_emitted = (0u32, 0u32, 0u32);
             let mut seen_wake_gen = 0u64;
             while !capture.should_stop() {
+                if sec_started.elapsed() >= Duration::from_secs(1) {
+                    fps_cap.store(frames_in_sec, Ordering::Relaxed);
+                    let cur = (
+                        frames_in_sec,
+                        res_w_cap.load(Ordering::Relaxed),
+                        res_h_cap.load(Ordering::Relaxed),
+                    );
+                    frames_in_sec = 0;
+                    sec_started = Instant::now();
+                    if cur != last_emitted {
+                        last_emitted = cur;
+                        engine_cap.emit_snapshot();
+                    }
+                }
+
                 if last_topo_check.elapsed() >= Duration::from_secs(2) {
                     last_topo_check = Instant::now();
                     if let Some(new_topo) = capture.refresh_topology() {
@@ -2559,6 +2589,23 @@ impl AppState {
                         )));
                         host_force_kf_cap.store(true, Ordering::Release);
                     }
+                }
+
+                // Backpressure: wait for writer to claim the previous frame before capturing
+                // the next one so we never waste CPU/GPU or corrupt P-frame / tile-diff chains.
+                if let Ok(slot_guard) = latest_video_cap.0.lock() {
+                    let (slot_guard, _) = latest_video_cap
+                        .1
+                        .wait_timeout_while(slot_guard, Duration::from_millis(80), |slot| {
+                            slot.is_some() && !capture.should_stop()
+                        })
+                        .unwrap_or_else(|e| e.into_inner());
+                    if slot_guard.is_some() {
+                        continue;
+                    }
+                }
+                if capture.should_stop() {
+                    break;
                 }
 
                 let profile = profile_rx.borrow().unwrap_or_else(|| {
@@ -2581,15 +2628,17 @@ impl AppState {
                         }
                         if let Ok(mut slot) = latest_video_cap.0.lock() {
                             if let Some(evicted) = slot.replace(encoded) {
-                                if profile.pframe
-                                    && (evicted.is_h264_delta
-                                        || evicted.bytes.get(4) == Some(&stream::CODEC_H264_KEY))
+                                if evicted.is_tile_diff
+                                    || (profile.pframe
+                                        && (evicted.is_h264_delta
+                                            || evicted.bytes.get(4)
+                                                == Some(&stream::CODEC_H264_KEY)))
                                 {
                                     host_force_kf_cap.store(true, Ordering::Release);
                                 }
                             }
                         }
-                        latest_video_cap.1.notify_one();
+                        latest_video_cap.2.notify_one();
                         frames_in_sec += 1;
                     }
                     Ok(None) => {
@@ -2609,21 +2658,6 @@ impl AppState {
                             engine_cap.logs.push(format!("Screen capture error: {err}"));
                             engine_cap.emit_snapshot();
                         }
-                    }
-                }
-
-                if sec_started.elapsed() >= Duration::from_secs(1) {
-                    fps_cap.store(frames_in_sec, Ordering::Relaxed);
-                    let cur = (
-                        frames_in_sec,
-                        res_w_cap.load(Ordering::Relaxed),
-                        res_h_cap.load(Ordering::Relaxed),
-                    );
-                    frames_in_sec = 0;
-                    sec_started = Instant::now();
-                    if cur != last_emitted {
-                        last_emitted = cur;
-                        engine_cap.emit_snapshot();
                     }
                 }
 
@@ -2989,6 +3023,8 @@ impl AppState {
         let writer_peer_v2 = Arc::clone(&peer_v2);
         let profile_notify = Arc::clone(&self.stream_profile_notify);
         let writer_task = tokio::spawn(async move {
+            #[cfg(target_os = "windows")]
+            let _timer_guard = novadesk_platform_windows::HighResTimerGuard::new();
             let mut probe = tokio::time::interval(Duration::from_millis(500));
             probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut stashed_input: Option<InputPacket> = None;
@@ -3141,6 +3177,7 @@ impl AppState {
             let mut frames_in_sec = 0u32;
             let mut sec_started = Instant::now();
             let mut last_cached_at = Instant::now() - Duration::from_secs(1);
+            let mut last_snapshot_at = Instant::now() - Duration::from_secs(5);
             let mut last_emitted = (0u32, 0u32, 0u32, None::<u32>);
             let mut latest_rtt: Option<u32> = None;
             loop {
@@ -3212,8 +3249,19 @@ impl AppState {
                             let cur = (frames_in_sec, width, height, latest_rtt);
                             frames_in_sec = 0;
                             sec_started = Instant::now();
-                            if cur != last_emitted {
+                            let dims_changed = width != last_emitted.1 || height != last_emitted.2;
+                            let rtt_changed = match (latest_rtt, last_emitted.3) {
+                                (Some(a), Some(b)) => a.abs_diff(b) >= 4,
+                                (a, b) => a != b,
+                            };
+                            let fps_changed = (cur.0 == 0) != (last_emitted.0 == 0)
+                                || cur.0.abs_diff(last_emitted.0) >= 3;
+                            if dims_changed
+                                || ((rtt_changed || fps_changed)
+                                    && last_snapshot_at.elapsed() >= Duration::from_millis(1800))
+                            {
                                 last_emitted = cur;
+                                last_snapshot_at = Instant::now();
                                 engine_reader.emit_snapshot();
                             }
                         }

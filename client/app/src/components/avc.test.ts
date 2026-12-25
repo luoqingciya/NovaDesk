@@ -66,3 +66,46 @@ it("requests a keyframe when a delta frame arrives before an IDR and decodes P-f
   expect(await avc.decode(new Uint8Array(8), false)).not.toBeNull();
   expect(chunks.map(c => c.type)).toEqual(["key", "delta"]);
 });
+
+it("recovers from transient decoder errors via PLI and falls back after 3 consecutive errors", async () => {
+  const fallback = vi.fn();
+  const pli = vi.fn();
+  let shouldThrow = true;
+  vi.stubGlobal("VideoDecoder", class {
+    static isConfigSupported = vi.fn(async () => ({ supported: true }));
+    state = "configured";
+    private out: (f: { close: () => void }) => void;
+    constructor(init: { output: (f: { close: () => void }) => void }) {
+      this.out = init.output;
+    }
+    configure() {}
+    decode() {
+      if (shouldThrow) throw new Error("corrupt nal");
+      this.out({ close: vi.fn() });
+    }
+    close() {
+      this.state = "closed";
+    }
+  });
+  vi.stubGlobal("EncodedVideoChunk", class {});
+  const avc = new AvcDecoder(fallback, pli);
+  expect(await avc.available()).toBe(true);
+
+  // First transient error triggers PLI recovery without permanently disabling H.264.
+  expect(await avc.decode(new Uint8Array(8), true)).toBeNull();
+  expect(pli).toHaveBeenCalledTimes(1);
+  expect(fallback).not.toHaveBeenCalled();
+
+  // Recovery succeeds on the next keyframe and resets the consecutive error counter.
+  shouldThrow = false;
+  expect(await avc.decode(new Uint8Array(8), true)).not.toBeNull();
+  expect(fallback).not.toHaveBeenCalled();
+
+  // Three consecutive errors permanently withdraw H.264 and fall back to JPEG.
+  shouldThrow = true;
+  expect(await avc.decode(new Uint8Array(8), true)).toBeNull();
+  expect(await avc.decode(new Uint8Array(8), true)).toBeNull();
+  expect(fallback).not.toHaveBeenCalled();
+  expect(await avc.decode(new Uint8Array(8), true)).toBeNull();
+  expect(fallback).toHaveBeenCalledTimes(1);
+});

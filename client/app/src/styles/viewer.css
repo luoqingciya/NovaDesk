@@ -105,11 +105,27 @@
   left: 100%;
   background: radial-gradient(circle at 100% 0, transparent 9.5px, var(--tab) 10px);
 }
+.viewer .viewer-bar button.viewer-display.is-switchable {
+  align-self: flex-end;
+  height: 34px;
+  justify-content: flex-start;
+  border-radius: 11px 11px 0 0;
+  background: var(--tab);
+  padding: 0 11px;
+  cursor: pointer;
+}
+.viewer .viewer-bar button.viewer-display.is-switchable:hover {
+  background: color-mix(in srgb, var(--tab) 88%, var(--ink) 12%);
+}
 .viewer-bar .viewer-signal {
   color: color-mix(in srgb, var(--ink) 72%, transparent);
   margin-left: 14px;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+.viewer-rtt {
+  font-weight: 500;
+  opacity: 0.85;
 }
 .viewer-signal svg { color: #0caa70; stroke-width: 2.5; }
 .viewer-signal svg.fair { color: #dc9018; }
@@ -119,7 +135,13 @@
 .viewer-bar .center-trigger { margin-right: 5px; }
 .viewer-bar .window-btn { width: 46px; padding: 0; }
 .viewer .viewer-bar .end:hover { color: white; background: #cf303e; }
-.viewer-screen { position: relative; isolation: isolate; min-height: 0; overflow: hidden; }
+.viewer-screen {
+  position: relative;
+  isolation: isolate;
+  min-height: 0;
+  overflow: hidden;
+  contain: layout style paint;
+}
 .viewer .uu-remote-stage-wrap, .viewer .uu-canvas-frame {
   width: 100%;
   height: 100%;
@@ -133,7 +155,7 @@
   z-index: 1;
   display: grid;
   gap: 1px;
-  background: rgb(0 0 0 / 46%);
+  background: rgb(0 0 0 / 50%);
   padding: 6px 8px;
   color: #ffffffe8;
   text-shadow: 0 1px 2px #0006;
@@ -141,6 +163,11 @@
   border-radius: 5px;
   pointer-events: none;
   user-select: none;
+  contain: layout style paint;
+}
+.viewer-hud-warn {
+  color: #ffd070;
+  margin-top: 2px;
 }
 .viewer-dismiss { position: absolute; inset: 0; z-index: 2; }
 .viewer-error { position: absolute; left: 10px; bottom: 10px; z-index: 3; }
@@ -158,6 +185,7 @@
   border-radius: 14px;
   box-shadow: 0 10px 48px #030c2340, 0 2px 9px #030c2314;
   overflow: hidden;
+  contain: layout style paint;
 }
 .center-title { gap: 4px; padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--border); }
 .center-title strong { flex: 1; font-size: 15px; }

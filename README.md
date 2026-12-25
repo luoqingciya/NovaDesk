@@ -109,7 +109,7 @@ NovaDesk/
   --runtime docker \
   --domain desk.example.com \
   --tls auto \
-  --version v0.1.0-Beta.2 \
+  --version v0.1.0-Beta.3 \
   --non-interactive
 
 # 方式 B：直接传入自己的 SSL 证书（阿里云/腾讯云/Let's Encrypt fullchain.pem + privkey.pem）：
@@ -119,7 +119,7 @@ NovaDesk/
   --tls custom \
   --tls-cert /path/to/fullchain.pem \
   --tls-key /path/to/privkey.pem \
-  --version v0.1.0-Beta.2 \
+  --version v0.1.0-Beta.3 \
   --non-interactive
 
 # 方式 C：本地源码 Compose 快速验证（开发/测试）：
@@ -132,11 +132,11 @@ docker compose -f deploy/docker/compose.yaml --env-file deploy/docker/.env up -d
 
 ```bash
 # 联网机打包完整离线包（或从 GitHub Release 下载 NovaDesk-server-offline-<version>-linux-amd64.tar.gz）：
-./scripts/deploy/build-offline-bundle.sh --version v0.1.0-Beta.2 --with-docker-images
+./scripts/deploy/build-offline-bundle.sh --version v0.1.0-Beta.3 --with-docker-images
 
 # 离线服务器解压并一键安装（支持 --runtime docker | systemd | binary，支持 --domain 与 --tls custom）：
-tar -xzf NovaDesk-server-offline-0.1.0-Beta.2-linux-amd64.tar.gz
-cd NovaDesk-server-offline-0.1.0-Beta.2-linux-amd64
+tar -xzf NovaDesk-server-offline-0.1.0-Beta.3-linux-amd64.tar.gz
+cd NovaDesk-server-offline-0.1.0-Beta.3-linux-amd64
 sudo ./install-offline.sh --runtime docker --public-host <内网IP或域名>
 ```
 
@@ -256,22 +256,22 @@ python3 scripts/release/verify_release.py \
   --manifest release-manifest.json \
   --checksums SHA256SUMS.txt \
   --artifacts-dir ./artifacts \
-  --expected-version v0.1.0-Beta.2
+  --expected-version v0.1.0-Beta.3
 ```
 
 仓库维护者可通过以下**任意一种方式**触发 [Release 工作流](.github/workflows/release.yml)（自动校验产物、从 [CHANGELOG.md](CHANGELOG.md) 提取更新说明并发布全平台安装器、`SHA256SUMS.txt` 与 GHCR 镜像）：
 
 1. **方式一：合并发版 PR 自动发版（推荐）**
    - 创建专门的发版 PR（更新 `CHANGELOG.md` 新增 `## [v<version>] - YYYY-MM-DD` 章节并将 `[未发布]` 内容归档其中）；
-   - 将该 PR 分支命名为 `release/v<version>`（例如 `release/v0.1.0-Beta.2`），**或**为 PR 打上 `release` 标签；
+   - 将该 PR 分支命名为 `release/v<version>`（例如 `release/v0.1.0-Beta.3`），**或**为 PR 打上 `release` 标签；
    - PR 合并前会自动运行 `validate-release-pr` 校验分支版本号与 `CHANGELOG.md` 一致且不重复；合入 `main` 后由 [release-on-pr.yml](.github/workflows/release-on-pr.yml) 自动创建并推送 Tag，随即触发全平台构建与 GitHub Release 发布。
 
 2. **方式二：手动推送受保护版本标签（兜底方式）**
 
 ```bash
 git checkout main && git pull --ff-only git@github.com:luoqingciya/NovaDesk.git main
-git tag -a v0.1.0-Beta.2 -m "NovaDesk v0.1.0-Beta.2"
-git push git@github.com:luoqingciya/NovaDesk.git refs/tags/v0.1.0-Beta.2
+git tag -a v0.1.0-Beta.3 -m "NovaDesk v0.1.0-Beta.3"
+git push git@github.com:luoqingciya/NovaDesk.git refs/tags/v0.1.0-Beta.3
 ```
 
 ## 文档与验收报告索引

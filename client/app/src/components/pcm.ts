@@ -71,31 +71,63 @@ class NovaDeskPcmRing extends AudioWorkletProcessor {
     this.read = 0;
     this.write = 0;
     this.count = 0;
+    this.priming = true;
+    this.lastOut = 0;
+    this.prefill = Math.min(4096, Math.max(512, Math.round(sampleRate * 0.04)));
+    this.target = Math.min(4800, Math.max(1024, Math.round(sampleRate * 0.05)));
+    this.maxBuf = Math.min(12288, Math.max(2048, Math.round(sampleRate * 0.14)));
     this.port.onmessage = (e) => {
-      const src = e.data;
-      if (!(src instanceof Float32Array)) return;
-      // Cap buffered jitter to ~120ms (5760 samples at 48kHz)
-      if (this.count + src.length > 6144) {
-        this.read = this.write;
-        this.count = 0;
+      const msg = e.data;
+      const raw = msg instanceof Float32Array ? msg : msg?.samples;
+      if (!(raw instanceof Float32Array) || raw.length === 0) return;
+      const inRate = typeof msg?.rate === "number" && msg.rate > 0 ? msg.rate : sampleRate;
+      let src = raw;
+      if (inRate !== sampleRate) {
+        const outLen = Math.max(1, Math.round((raw.length * sampleRate) / inRate));
+        const resampled = new Float32Array(outLen);
+        const step = (raw.length - 1) / Math.max(1, outLen - 1);
+        for (let i = 0; i < outLen; i++) {
+          const pos = i * step;
+          const idx = Math.floor(pos);
+          const frac = pos - idx;
+          const s0 = raw[idx];
+          const s1 = idx + 1 < raw.length ? raw[idx + 1] : s0;
+          resampled[i] = s0 + (s1 - s0) * frac;
+        }
+        src = resampled;
+      }
+      // Trim only the oldest excess down to target depth instead of dropping the whole buffer.
+      if (this.count + src.length > this.maxBuf) {
+        const drop = Math.min(this.count, this.count + src.length - this.target);
+        this.read = (this.read + drop) % this.cap;
+        this.count -= drop;
       }
       for (let i = 0; i < src.length; i++) {
         this.ring[this.write] = src[i];
         this.write = (this.write + 1) % this.cap;
       }
       this.count = Math.min(this.cap, this.count + src.length);
+      if (this.priming && this.count >= this.prefill) {
+        this.priming = false;
+      }
     };
   }
   process(_inputs, outputs) {
     const out = outputs[0]?.[0];
     if (!out) return true;
     for (let i = 0; i < out.length; i++) {
-      if (this.count > 0) {
-        out[i] = this.ring[this.read];
+      if (!this.priming && this.count > 0) {
+        const s = this.ring[this.read];
         this.read = (this.read + 1) % this.cap;
         this.count--;
+        this.lastOut = s;
+        out[i] = s;
       } else {
-        out[i] = 0;
+        this.priming = true;
+        // Exponential fade toward zero avoids audible clicks/pops on underrun.
+        this.lastOut *= 0.92;
+        if (Math.abs(this.lastOut) < 1e-4) this.lastOut = 0;
+        out[i] = this.lastOut;
       }
     }
     return true;
@@ -137,8 +169,8 @@ export function playback(ctx: AudioContext) {
     const pcm = decodeAudioBlock(bytes);
     if (!pcm) return;
 
-    if (workletReady && workletNode && pcm.rate === ctx.sampleRate) {
-      workletNode.port.postMessage(pcm.samples, [pcm.samples.buffer]);
+    if (workletReady && workletNode) {
+      workletNode.port.postMessage({ samples: pcm.samples, rate: pcm.rate }, [pcm.samples.buffer]);
       return;
     }
 

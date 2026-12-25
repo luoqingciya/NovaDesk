@@ -27,7 +27,7 @@ pub(crate) struct DxgiOutputCapture {
     staging: Option<ID3D11Texture2D>,
     staging_dims: (u32, u32),
     target_rect: (i32, i32, u32, u32),
-    last_frame: Option<RawFrame>,
+    has_captured: bool,
 }
 
 // Safety: Owned exclusively by `WindowsScreenCapture` on a single dedicated capture thread.
@@ -87,7 +87,7 @@ impl DxgiOutputCapture {
                         staging: None,
                         staging_dims: (0, 0),
                         target_rect: desired_rect,
-                        last_frame: None,
+                        has_captured: false,
                     });
                 }
             }
@@ -103,17 +103,16 @@ impl DxgiOutputCapture {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
-            let timeout_ms = if self.last_frame.is_none() { 50 } else { 0 };
+            let timeout_ms = if self.has_captured { 0 } else { 50 };
             let res = self
                 .dupl
                 .AcquireNextFrame(timeout_ms, &mut info, &mut resource);
             if let Err(err) = res {
                 if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
-                    if force {
-                        if let Some(mut cached) = self.last_frame.clone() {
-                            cached.pts_ms = now_ms();
-                            return DxgiOutcome::Frame(cached);
-                        }
+                    // On initial capture before any frame has been produced, fall back to GDI
+                    // so the caller immediately gets a frame even if the desktop is static.
+                    if !self.has_captured && force {
+                        return DxgiOutcome::Fallback;
                     }
                     return DxgiOutcome::Unchanged;
                 }
@@ -184,7 +183,7 @@ impl DxgiOutputCapture {
             let _ = self.dupl.ReleaseFrame();
             match outcome {
                 Some(frame) => {
-                    self.last_frame = Some(frame.clone());
+                    self.has_captured = true;
                     DxgiOutcome::Frame(frame)
                 }
                 None => DxgiOutcome::Fallback,

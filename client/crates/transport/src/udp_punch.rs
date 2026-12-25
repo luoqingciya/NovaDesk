@@ -19,8 +19,18 @@ const SEND_WINDOW_CHUNKS: usize = 160;
 const REORDER_WINDOW_CHUNKS: usize = 320;
 const MIN_CWND_CHUNKS: usize = 16;
 const MAX_RTX_PER_TICK: usize = 16;
-const PACING_BURST_CHUNKS: usize = 8;
+const MAX_FAST_RTX_PER_ACK: usize = 4;
+const PACING_BURST_CHUNKS: usize = 16;
+const PACING_MIN_SRTT_MS: f64 = 8.0;
+const UDP_SOCKET_BUF_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RECV_BATCH: usize = 16;
 const CAP_EXPRESS: u8 = 0x01;
+
+fn tune_udp_socket(socket: &UdpSocket) {
+    let sock_ref = socket2::SockRef::from(socket);
+    let _ = sock_ref.set_recv_buffer_size(UDP_SOCKET_BUF_BYTES);
+    let _ = sock_ref.set_send_buffer_size(UDP_SOCKET_BUF_BYTES);
+}
 
 const PKT_DATA: u8 = 1;
 const PKT_ACK: u8 = 2;
@@ -65,6 +75,7 @@ pub async fn punch_udp_socket(
     peer_candidates: &[SocketAddr],
     timeout: Duration,
 ) -> Result<SocketAddr, TransportError> {
+    tune_udp_socket(&socket);
     let local_is_v6 = socket
         .local_addr()
         .map_err(|e| TransportError::DirectFailed(format!("udp local_addr failed: {e}")))?
@@ -201,7 +212,8 @@ impl UdpFrameChannel {
         session_id: &str,
         role: SessionRole,
     ) -> Self {
-        let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(4);
+        tune_udp_socket(&socket);
+        let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(1);
         let (tx_prio, rx_prio) = mpsc::channel::<Vec<u8>>(32);
         let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>(64);
         let tag = session_punch_tag(session_id);
@@ -408,12 +420,21 @@ async fn run_udp_arq_pump_with_priority(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        // Flush queued chunks up to dynamic congestion window, paced in smooth bursts
-        // to avoid overflowing residential router buffers on large video frames.
+        // Flush queued chunks up to dynamic congestion window. Only pace bursts on
+        // WAN links (srtt >= 8ms) so sub-ms timer sleeps never stall LAN/Windows frames.
         let now_flush = Instant::now();
-        if !tx_queue.is_empty() && tx_inflight.len() < cwnd && now_flush >= next_pace_at {
+        let wan_pacing = srtt_ms.is_some_and(|srtt| srtt >= PACING_MIN_SRTT_MS);
+        if !tx_queue.is_empty()
+            && tx_inflight.len() < cwnd
+            && (!wan_pacing || now_flush >= next_pace_at)
+        {
+            let burst_limit = if wan_pacing {
+                PACING_BURST_CHUNKS
+            } else {
+                cwnd
+            };
             let mut burst_sent = 0usize;
-            while tx_inflight.len() < cwnd && burst_sent < PACING_BURST_CHUNKS {
+            while tx_inflight.len() < cwnd && burst_sent < burst_limit {
                 let Some(payload) = tx_queue.pop_front() else {
                     break;
                 };
@@ -437,11 +458,10 @@ async fn run_udp_arq_pump_with_priority(
                 rx_unacked_count = 0;
                 burst_sent += 1;
             }
-            if !tx_queue.is_empty() {
+            if wan_pacing && !tx_queue.is_empty() {
                 let bursts_per_rtt = (cwnd as f64 / PACING_BURST_CHUNKS as f64).max(2.0);
-                let pace_us = srtt_ms
-                    .map(|srtt| ((srtt * 1000.0) / bursts_per_rtt).clamp(400.0, 2500.0) as u64)
-                    .unwrap_or(600);
+                let srtt = srtt_ms.unwrap_or(20.0);
+                let pace_us = ((srtt * 1000.0) / bursts_per_rtt).clamp(1000.0, 3000.0) as u64;
                 next_pace_at = Instant::now() + Duration::from_micros(pace_us);
             }
         }
@@ -470,8 +490,12 @@ async fn run_udp_arq_pump_with_priority(
         let fast_rtx = srtt_ms
             .map(|srtt| Duration::from_millis((srtt * 0.5).clamp(8.0, 30.0) as u64))
             .unwrap_or(Duration::from_millis(15));
-        let need_pace_wake =
-            !tx_queue.is_empty() && tx_inflight.len() < cwnd && Instant::now() < next_pace_at;
+        let need_pace_wake = wan_pacing
+            && !tx_queue.is_empty()
+            && tx_inflight.len() < cwnd
+            && Instant::now() < next_pace_at;
+        // Bound internal chunk queue to half the congestion window to prevent bufferbloat.
+        let tx_queue_cap = (cwnd / 2).max(8);
 
         tokio::select! {
             biased;
@@ -576,7 +600,7 @@ async fn run_udp_arq_pump_with_priority(
                     last_ping_sent = now;
                 }
             }
-            maybe_frame = rx_in.recv(), if !app_tx_closed && tx_queue.len() < SEND_WINDOW_CHUNKS => {
+            maybe_frame = rx_in.recv(), if !app_tx_closed && tx_queue.len() < tx_queue_cap => {
                 match maybe_frame {
                     Some(frame) => {
                         let frame_len = u32::try_from(frame.len()).unwrap_or(0);
@@ -593,136 +617,167 @@ async fn run_udp_arq_pump_with_priority(
                 }
             }
             recv_res = socket.recv_from(&mut recv_buf) => {
-                let Ok((n, from)) = recv_res else {
+                let Ok((first_n, first_from)) = recv_res else {
                     break;
                 };
-                if from != peer_addr {
-                    continue;
-                }
-                if n >= PUNCH_PKT_LEN
-                    && &recv_buf[..4] == PUNCH_MAGIC
-                    && recv_buf[4..12] == punch_tag
-                    && recv_buf[12] == expected_peer_role
-                {
-                    if recv_buf[13] == 0 {
-                        let ack_pkt = build_punch_packet(&punch_tag, role, true);
-                        let _ = socket.send_to(&ack_pkt, peer_addr).await;
-                    }
-                    last_peer_activity = Instant::now();
-                    continue;
-                }
-                if n < DATA_HEADER_LEN || &recv_buf[..4] != DATA_MAGIC {
-                    continue;
-                }
-                let now = Instant::now();
-                last_peer_activity = now;
-                let pkt_type = recv_buf[4];
-                if (recv_buf[5] & CAP_EXPRESS) != 0 {
-                    peer_supports_express = true;
-                }
-                let seq = u32::from_be_bytes(recv_buf[6..10].try_into().unwrap());
-                let peer_ack = u32::from_be_bytes(recv_buf[10..14].try_into().unwrap());
-                let peer_sack = u64::from_be_bytes(recv_buf[14..22].try_into().unwrap());
+                let mut cur_pkt = Some((first_n, first_from));
+                let mut batch_count = 0usize;
+                let mut batch_needs_ack = false;
+                let mut peer_closed = false;
 
-                if pkt_type == PKT_EXPRESS_ACK {
-                    if let Some(chunk) = express_inflight.remove(&seq) {
-                        if !chunk.retransmitted {
-                            let sample_ms = now.duration_since(chunk.first_sent).as_secs_f64() * 1000.0;
-                            match srtt_ms {
-                                None => {
-                                    srtt_ms = Some(sample_ms);
-                                    rttvar_ms = (sample_ms * 0.5).max(5.0);
-                                }
-                                Some(srtt) => {
-                                    let diff = (srtt - sample_ms).abs();
-                                    rttvar_ms = 0.75 * rttvar_ms + 0.25 * diff;
-                                    srtt_ms = Some(0.875 * srtt + 0.125 * sample_ms);
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                let ack_outcome = apply_ack(
-                    &mut tx_inflight,
-                    peer_ack,
-                    peer_sack,
-                    &socket,
-                    peer_addr,
-                    fast_rtx,
-                    now,
-                )
-                .await;
-                if let Some(sample_ms) = ack_outcome.rtt_sample_ms {
-                    match srtt_ms {
-                        None => {
-                            srtt_ms = Some(sample_ms);
-                            rttvar_ms = (sample_ms * 0.5).max(5.0);
-                        }
-                        Some(srtt) => {
-                            let diff = (srtt - sample_ms).abs();
-                            rttvar_ms = 0.75 * rttvar_ms + 0.25 * diff;
-                            srtt_ms = Some(0.875 * srtt + 0.125 * sample_ms);
-                        }
-                    }
-                    if ack_outcome.acked_count > 0 && !ack_outcome.fast_retx_sent {
-                        cwnd = (cwnd + 2).min(SEND_WINDOW_CHUNKS);
-                    }
-                }
-                if ack_outcome.fast_retx_sent && now.duration_since(last_cwnd_drop) >= rto {
-                    cwnd = (cwnd * 7 / 8).max(MIN_CWND_CHUNKS);
-                    last_cwnd_drop = now;
-                }
-
-                match pkt_type {
-                    PKT_CLOSE => {
-                        break;
-                    }
-                    PKT_ACK | PKT_PING => {}
-                    PKT_EXPRESS => {
-                        let ack_pkt = encode_chunk_packet(
-                            PKT_EXPRESS_ACK,
-                            seq,
-                            rx_acked,
-                            build_sack_bits(rx_acked, &rx_ooo),
-                            &[],
-                        );
-                        let _ = socket.send_to(&ack_pkt, peer_addr).await;
-                        if seq > 0 && mark_express_seen(seq, &mut express_rx_max, &mut express_rx_window) {
-                            let payload = recv_buf[DATA_HEADER_LEN..n].to_vec();
-                            if !payload.is_empty() && tx_out.send(payload).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    PKT_DATA => {
-                        let payload = &recv_buf[DATA_HEADER_LEN..n];
-                        let gap_detected = seq > rx_acked + 1;
-                        let mut delivered = 0usize;
-                        if seq > rx_acked
-                            && usize::try_from(seq - rx_acked).unwrap_or(usize::MAX) <= REORDER_WINDOW_CHUNKS
+                while let Some((n, from)) = cur_pkt.take() {
+                    batch_count += 1;
+                    if from == peer_addr {
+                        if n >= PUNCH_PKT_LEN
+                            && &recv_buf[..4] == PUNCH_MAGIC
+                            && recv_buf[4..12] == punch_tag
+                            && recv_buf[12] == expected_peer_role
                         {
-                            rx_ooo.entry(seq).or_insert_with(|| payload.to_vec());
-                            while let Some(chunk) = rx_ooo.remove(&(rx_acked + 1)) {
-                                rx_acked += 1;
-                                rx_stream_buf.extend_from_slice(&chunk);
+                            if recv_buf[13] == 0 {
+                                let ack_pkt = build_punch_packet(&punch_tag, role, true);
+                                let _ = socket.send_to(&ack_pkt, peer_addr).await;
                             }
-                            let Some(count) = drain_complete_frames(&mut rx_stream_buf, &tx_out).await else {
-                                return;
-                            };
-                            delivered = count;
-                        }
-                        rx_unacked_count += 1;
-                        if delivered > 0 || gap_detected || rx_unacked_count >= 2 {
-                            let sack = build_sack_bits(rx_acked, &rx_ooo);
-                            let ack_pkt = encode_chunk_packet(PKT_ACK, 0, rx_acked, sack, &[]);
-                            let _ = socket.send_to(&ack_pkt, peer_addr).await;
-                            last_ack_sent = now;
-                            rx_unacked_count = 0;
+                            last_peer_activity = Instant::now();
+                        } else if n >= DATA_HEADER_LEN && &recv_buf[..4] == DATA_MAGIC {
+                            let now = Instant::now();
+                            last_peer_activity = now;
+                            let pkt_type = recv_buf[4];
+                            if (recv_buf[5] & CAP_EXPRESS) != 0 {
+                                peer_supports_express = true;
+                            }
+                            let seq = u32::from_be_bytes(recv_buf[6..10].try_into().unwrap());
+                            let peer_ack = u32::from_be_bytes(recv_buf[10..14].try_into().unwrap());
+                            let peer_sack = u64::from_be_bytes(recv_buf[14..22].try_into().unwrap());
+
+                            if pkt_type == PKT_EXPRESS_ACK {
+                                if let Some(chunk) = express_inflight.remove(&seq) {
+                                    if !chunk.retransmitted {
+                                        let sample_ms =
+                                            now.duration_since(chunk.first_sent).as_secs_f64() * 1000.0;
+                                        match srtt_ms {
+                                            None => {
+                                                srtt_ms = Some(sample_ms);
+                                                rttvar_ms = (sample_ms * 0.5).max(5.0);
+                                            }
+                                            Some(srtt) => {
+                                                let diff = (srtt - sample_ms).abs();
+                                                rttvar_ms = 0.75 * rttvar_ms + 0.25 * diff;
+                                                srtt_ms = Some(0.875 * srtt + 0.125 * sample_ms);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let ack_outcome = apply_ack(
+                                    &mut tx_inflight,
+                                    peer_ack,
+                                    peer_sack,
+                                    &socket,
+                                    peer_addr,
+                                    fast_rtx,
+                                    now,
+                                )
+                                .await;
+                                if let Some(sample_ms) = ack_outcome.rtt_sample_ms {
+                                    match srtt_ms {
+                                        None => {
+                                            srtt_ms = Some(sample_ms);
+                                            rttvar_ms = (sample_ms * 0.5).max(5.0);
+                                        }
+                                        Some(srtt) => {
+                                            let diff = (srtt - sample_ms).abs();
+                                            rttvar_ms = 0.75 * rttvar_ms + 0.25 * diff;
+                                            srtt_ms = Some(0.875 * srtt + 0.125 * sample_ms);
+                                        }
+                                    }
+                                    if ack_outcome.acked_count > 0 && !ack_outcome.fast_retx_sent {
+                                        cwnd = (cwnd + 2).min(SEND_WINDOW_CHUNKS);
+                                    }
+                                }
+                                if ack_outcome.fast_retx_sent
+                                    && now.duration_since(last_cwnd_drop) >= rto
+                                {
+                                    cwnd = (cwnd * 7 / 8).max(MIN_CWND_CHUNKS);
+                                    last_cwnd_drop = now;
+                                }
+
+                                match pkt_type {
+                                    PKT_CLOSE => {
+                                        peer_closed = true;
+                                        break;
+                                    }
+                                    PKT_ACK | PKT_PING => {}
+                                    PKT_EXPRESS => {
+                                        let ack_pkt = encode_chunk_packet(
+                                            PKT_EXPRESS_ACK,
+                                            seq,
+                                            rx_acked,
+                                            build_sack_bits(rx_acked, &rx_ooo),
+                                            &[],
+                                        );
+                                        let _ = socket.send_to(&ack_pkt, peer_addr).await;
+                                        if seq > 0
+                                            && mark_express_seen(
+                                                seq,
+                                                &mut express_rx_max,
+                                                &mut express_rx_window,
+                                            )
+                                        {
+                                            let payload = recv_buf[DATA_HEADER_LEN..n].to_vec();
+                                            if !payload.is_empty() && tx_out.send(payload).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    PKT_DATA => {
+                                        let payload = &recv_buf[DATA_HEADER_LEN..n];
+                                        let gap_detected = seq > rx_acked + 1;
+                                        let mut delivered = 0usize;
+                                        if seq > rx_acked
+                                            && usize::try_from(seq - rx_acked)
+                                                .unwrap_or(usize::MAX)
+                                                <= REORDER_WINDOW_CHUNKS
+                                        {
+                                            rx_ooo.entry(seq).or_insert_with(|| payload.to_vec());
+                                            while let Some(chunk) = rx_ooo.remove(&(rx_acked + 1)) {
+                                                rx_acked += 1;
+                                                rx_stream_buf.extend_from_slice(&chunk);
+                                            }
+                                            let Some(count) =
+                                                drain_complete_frames(&mut rx_stream_buf, &tx_out)
+                                                    .await
+                                            else {
+                                                return;
+                                            };
+                                            delivered = count;
+                                        }
+                                        rx_unacked_count += 1;
+                                        if delivered > 0 || gap_detected || rx_unacked_count >= 2 {
+                                            batch_needs_ack = true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
-                    _ => {}
+
+                    if batch_count < MAX_RECV_BATCH {
+                        if let Ok(next) = socket.try_recv_from(&mut recv_buf) {
+                            cur_pkt = Some(next);
+                        }
+                    }
+                }
+
+                if peer_closed {
+                    break;
+                }
+                if batch_needs_ack {
+                    let sack = build_sack_bits(rx_acked, &rx_ooo);
+                    let ack_pkt = encode_chunk_packet(PKT_ACK, 0, rx_acked, sack, &[]);
+                    let _ = socket.send_to(&ack_pkt, peer_addr).await;
+                    last_ack_sent = Instant::now();
+                    rx_unacked_count = 0;
                 }
             }
         }
@@ -795,16 +850,29 @@ async fn apply_ack(
         true
     });
 
-    // Fast retransmit missing hole if at least 2 higher chunks were SACKed
+    // Fast retransmit up to MAX_FAST_RTX_PER_ACK missing holes that have at least 2 higher
+    // chunks SACKed so multi-packet Wi-Fi micro-bursts recover in 1 RTT instead of N RTTs.
     let mut fast_retx_sent = false;
     if peer_sack.count_ones() >= 2 {
-        if let Some((&lowest_seq, chunk)) = inflight.iter_mut().next() {
-            if lowest_seq == peer_ack + 1 && now.duration_since(chunk.last_sent) >= fast_rtx {
+        let max_sacked_diff = 64 - peer_sack.leading_zeros();
+        let max_sacked_seq = peer_ack.saturating_add(max_sacked_diff);
+        let mut rtx_burst = 0usize;
+        for (&seq, chunk) in inflight.iter_mut() {
+            if seq >= max_sacked_seq || rtx_burst >= MAX_FAST_RTX_PER_ACK {
+                break;
+            }
+            let diff = seq.saturating_sub(peer_ack);
+            if diff == 0 || diff >= 64 {
+                continue;
+            }
+            let sacked_ahead = (peer_sack >> diff).count_ones();
+            if sacked_ahead >= 2 && now.duration_since(chunk.last_sent) >= fast_rtx {
                 let _ = socket.send_to(&chunk.bytes, peer_addr).await;
                 chunk.last_sent = now;
                 chunk.retransmitted = true;
                 chunk.rtx_count = chunk.rtx_count.saturating_add(1);
                 fast_retx_sent = true;
+                rtx_burst += 1;
             }
         }
     }
@@ -1142,5 +1210,55 @@ mod tests {
 
         forward.abort();
         let _ = tokio::join!(ch_a.close(), ch_b.close());
+    }
+
+    #[tokio::test]
+    async fn multi_hole_burst_loss_fast_retransmits_in_one_ack() {
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let recv_addr = receiver.local_addr().unwrap();
+
+        let old = Instant::now() - Duration::from_millis(50);
+        let mut inflight = BTreeMap::new();
+        for seq in 2..=6u32 {
+            let bytes = encode_chunk_packet(PKT_DATA, seq, 0, 0, &[seq as u8; 32]);
+            inflight.insert(
+                seq,
+                InFlightChunk {
+                    bytes,
+                    first_sent: old,
+                    last_sent: old,
+                    retransmitted: false,
+                    rtx_count: 0,
+                },
+            );
+        }
+        // Peer ACKed seq 1 and SACKed seq 5 and seq 6 (bits 3 and 4 -> seq 2,3,4 are missing holes).
+        let sack = (1u64 << 3) | (1u64 << 4);
+        let outcome = apply_ack(
+            &mut inflight,
+            1,
+            sack,
+            &sender,
+            recv_addr,
+            Duration::from_millis(10),
+            Instant::now(),
+        )
+        .await;
+        assert!(outcome.fast_retx_sent);
+        assert_eq!(outcome.acked_count, 2); // seq 5 and seq 6 SACKed
+
+        let mut got_seqs = Vec::new();
+        let mut buf = [0u8; 256];
+        for _ in 0..3 {
+            let (n, _) =
+                tokio::time::timeout(Duration::from_millis(200), receiver.recv_from(&mut buf))
+                    .await
+                    .expect("expected all 3 holes to fast-retransmit")
+                    .unwrap();
+            assert!(n >= DATA_HEADER_LEN);
+            got_seqs.push(u32::from_be_bytes(buf[6..10].try_into().unwrap()));
+        }
+        assert_eq!(got_seqs, vec![2, 3, 4]);
     }
 }
