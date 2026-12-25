@@ -132,18 +132,24 @@ impl X11LiveCapture {
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some();
-        let damage = conn
-            .damage_query_version(1, 1)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .and_then(|_| {
-                let id = conn.generate_id().ok()?;
-                conn.damage_create(id, root, damage::ReportLevel::NON_EMPTY)
-                    .ok()?
-                    .check()
-                    .ok()?;
-                Some(id)
-            });
+        // On XWayland (`WAYLAND_DISPLAY` present), the X11 root window does not reliably
+        // emit DamageNotify events for Wayland surfaces, so skip XDamage gating there.
+        let is_xwayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let damage = if is_xwayland {
+            None
+        } else {
+            conn.damage_query_version(1, 1)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|_| {
+                    let id = conn.generate_id().ok()?;
+                    conn.damage_create(id, root, damage::ReportLevel::NON_EMPTY)
+                        .ok()?
+                        .check()
+                        .ok()?;
+                    Some(id)
+                })
+        };
         Ok(Self {
             conn,
             root,

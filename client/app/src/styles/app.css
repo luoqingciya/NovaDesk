@@ -1166,7 +1166,7 @@ input[type="password"]:focus-visible {
 }
 
 .uu-remote-canvas.is-interactive {
-  cursor: crosshair;
+  cursor: default;
 }
 
 .uu-canvas-overlay {

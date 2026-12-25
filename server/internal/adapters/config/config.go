@@ -58,7 +58,7 @@ func LoadFromEnv(defaultAddr string) Config {
 		MaxConnsPerIP:         intEnvOrDefault("NOVADESK_MAX_CONNS_PER_IP", 64),
 		RateLimitPerSec:       float64EnvOrDefault("NOVADESK_RATE_LIMIT_PER_SEC", 30),
 		AllowedOrigins:        csvEnv("NOVADESK_ALLOWED_ORIGINS"),
-		Version:               envOrDefault("NOVADESK_VERSION", "0.1.0-Beta.3"),
+		Version:               envOrDefault("NOVADESK_VERSION", "0.1.0-Beta.4"),
 	}
 }
 

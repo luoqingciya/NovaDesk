@@ -15,7 +15,7 @@ STUN_PORT="3478"
 PUBLIC_HOST=""
 RELAY_PUBLIC_URL_OVERRIDE=""
 BIND_IP="0.0.0.0"
-VERSION="v0.1.0-Beta.3"
+VERSION="v0.1.0-Beta.4"
 INSTALL_DIR="/opt/novadesk"
 REPO="luoqingciya/NovaDesk"
 REGISTRY=""
@@ -47,7 +47,7 @@ Usage: install.sh [OPTIONS]
   --public-host <host>           Public IP (IPv4/IPv6) or domain advertised in RelayGrant URL
   --relay-public-url <url>       Explicit ws:// or wss:// URL for RelayGrant (overrides host/port assembly)
   --bind-ip <ip>                 Bind IP for host ports (default: 0.0.0.0, or 127.0.0.1 for --tls auto)
-  --version <tag>                Release tag/version (default: v0.1.0-Beta.3)
+  --version <tag>                Release tag/version (default: v0.1.0-Beta.4)
   --install-dir <dir>            Installation directory (default: /opt/novadesk)
   --repo <owner/repo>            GitHub repository (default: luoqingciya/NovaDesk)
   --registry <prefix>            Container registry prefix (default: ghcr.io/<repo>)

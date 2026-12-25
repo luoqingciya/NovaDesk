@@ -701,6 +701,10 @@ impl AppState {
         if let (Some(ch), Some(payload)) = (guard.as_ref(), cached_frame) {
             let _ = ch.send(InvokeResponseBody::Raw(payload));
         }
+        drop(guard);
+        // Always request a fresh keyframe when a viewer attaches so the newly mounted
+        // canvas synchronizes immediately even if the desktop is static.
+        self.request_keyframe();
         Ok(())
     }
 
@@ -3034,7 +3038,8 @@ impl AppState {
                 let dec = engine_writer.decoder_available.load(Ordering::Relaxed);
                 let t = writer_tier.load(Ordering::Relaxed);
                 let mode = writer_peer_v2.load(Ordering::Relaxed);
-                let use_v2 = mode == 2 || (mode == 0 && seq.is_multiple_of(2));
+                let pli_pending = engine_writer.keyframe_requested.load(Ordering::Relaxed);
+                let use_v2 = mode == 2 || (mode == 0 && (pli_pending || seq.is_multiple_of(2)));
                 if use_v2 {
                     let pli = engine_writer
                         .keyframe_requested
@@ -3223,11 +3228,14 @@ impl AppState {
                             };
                         res_w_atomic.store(width, Ordering::Relaxed);
                         res_h_atomic.store(height, Ordering::Relaxed);
+                        let is_independent = is_independent_video_frame(&payload);
                         let mut pending_cache = Some(payload);
                         if let Ok(ch_guard) = video_ch_arc.lock() {
                             if let Some(ch) = ch_guard.as_ref() {
                                 if let Some(frame) = pending_cache.take() {
-                                    if last_cached_at.elapsed() >= Duration::from_millis(500) {
+                                    if is_independent
+                                        && last_cached_at.elapsed() >= Duration::from_millis(500)
+                                    {
                                         if let Ok(mut last_guard) = last_video_arc.lock() {
                                             *last_guard = Some(frame.clone());
                                             last_cached_at = Instant::now();
@@ -3238,9 +3246,11 @@ impl AppState {
                             }
                         }
                         if let Some(frame) = pending_cache {
-                            if let Ok(mut last_guard) = last_video_arc.lock() {
-                                *last_guard = Some(frame);
-                                last_cached_at = Instant::now();
+                            if is_independent {
+                                if let Ok(mut last_guard) = last_video_arc.lock() {
+                                    *last_guard = Some(frame);
+                                    last_cached_at = Instant::now();
+                                }
                             }
                         }
                         frames_in_sec += 1;
@@ -3750,6 +3760,14 @@ fn is_loopback_host(host: &str) -> bool {
     )
 }
 
+fn is_independent_video_frame(payload: &[u8]) -> bool {
+    if payload.len() > 40 && payload.starts_with(b"NDS1") {
+        matches!(payload[4], stream::CODEC_JPEG | stream::CODEC_H264_KEY)
+    } else {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3849,6 +3867,19 @@ mod tests {
         );
         *state.last_video_payload.lock().unwrap() = None;
         assert!(state.last_video_payload.lock().unwrap().is_none());
+
+        // Only independent keyframes may populate last_video_payload for late-mounting viewers.
+        let mut nds = vec![0u8; 48];
+        nds[..4].copy_from_slice(b"NDS1");
+        nds[4] = stream::CODEC_JPEG;
+        assert!(is_independent_video_frame(&nds));
+        nds[4] = stream::CODEC_H264_KEY;
+        assert!(is_independent_video_frame(&nds));
+        nds[4] = stream::CODEC_H264_DELTA;
+        assert!(!is_independent_video_frame(&nds));
+        nds[4] = stream::CODEC_JPEG_TILES;
+        assert!(!is_independent_video_frame(&nds));
+        assert!(is_independent_video_frame(&[0u8; 24]));
     }
 
     #[test]

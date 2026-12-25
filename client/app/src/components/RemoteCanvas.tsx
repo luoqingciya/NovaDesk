@@ -177,9 +177,9 @@ export function RemoteCanvas({
     }
     let ctx = ctxRef.current;
     if (!ctx || ctx.canvas !== canvas) {
-      ctx =
-        canvas.getContext("2d", { alpha: false, desynchronized: true }) ??
-        canvas.getContext("2d", { alpha: false });
+      // Never request desynchronized:true: on Windows WebView2 and Linux Wayland
+      // frameless windows, desynchronized swapchains can detach and freeze canvas updates.
+      ctx = canvas.getContext("2d", { alpha: false });
       ctxRef.current = ctx;
     }
     if (!ctx) {
@@ -256,6 +256,7 @@ export function RemoteCanvas({
         observer.observe(canvas);
       }
     }
+    onViewportResize();
     return () => {
       window.removeEventListener("resize", onViewportResize);
       window.removeEventListener("orientationchange", onViewportResize);
@@ -271,13 +272,49 @@ export function RemoteCanvas({
     const advertise = (available: boolean) => {
       if (mounted) void bridge.setDecoderAvailable?.(available).catch(() => {});
     };
-    const avc = new AvcDecoder(
+    const presentDecoded = (
+      current: VideoFrameMessage,
+      decoded: ImageBitmap | HTMLImageElement | HTMLCanvasElement | VideoFrame,
+      decodeMs: number,
+      deferPaint: boolean,
+    ): boolean => {
+      if (!mounted) {
+        releaseDrawable(decoded);
+        return false;
+      }
+      hostCroppedRef.current = Boolean(current.stream?.hostCropped);
+      if (latestBitmapRef.current !== decoded) {
+        releaseDrawable(latestBitmapRef.current);
+      }
+      latestBitmapRef.current = decoded;
+      let renderMs = 0;
+      let painted = false;
+      if (!deferPaint) {
+        const paintStart = performance.now();
+        drawRef.current();
+        lastPaintAt = performance.now();
+        renderMs = lastPaintAt - paintStart;
+        painted = true;
+      }
+      onDecodedFrame?.(current, decodeMs, renderMs, "displayWidth" in decoded ? decoded : undefined);
+      if (!hasFrameRef.current) {
+        hasFrameRef.current = true;
+        setHasFrame(true);
+      }
+      return painted;
+    };
+
+    const avc = new AvcDecoder<VideoFrameMessage>(
       () => {
         failed = true;
         advertise(false);
       },
       () => {
         if (mounted) void bridge.requestKeyframe?.().catch(() => {});
+      },
+      (videoFrame, decodeMs, frameMeta) => {
+        tileBaseSyncedRef.current = false;
+        presentDecoded(frameMeta, videoFrame, decodeMs, false);
       },
     );
     void avc.available().then(supported => advertise(supported && !failed));
@@ -337,8 +374,8 @@ export function RemoteCanvas({
       return { encW, encH, patches };
     };
 
-    // Preserve ordered delta chains for stateful codecs (H.264 P-frames and JPEG-TILES)
-    // while keeping zero-queue latest-only drops for stateless full JPEG frames.
+    // Preserve ordered delta chains for JPEG-TILES while feeding H.264 directly
+    // into the pipelined WebCodecs decoder and keeping latest-only drops for full JPEG.
     let decoding = false;
     let pendingQueue: VideoFrameMessage[] = [];
     let lastPaintAt = 0;
@@ -346,18 +383,28 @@ export function RemoteCanvas({
       if (!mounted) return;
       const incomingCodec = frame.stream?.codec;
       if (incomingCodec === "H.264") {
-        if (frame.stream?.keyframe !== false) {
-          // A fresh IDR keyframe supersedes all older queued frames cleanly without PLI.
-          pendingQueue = [frame];
-        } else if (pendingQueue.length >= 6 || avc.queueSize >= 6) {
-          pendingQueue = [];
+        // Supersede any stale JPEG/tile work and submit directly to pipelined VideoDecoder.
+        pendingQueue = [];
+        const isKey = frame.stream?.keyframe !== false;
+        if (!isKey && avc.queueSize >= 12) {
           avc.resetForKeyframe();
-        } else {
-          pendingQueue.push(frame);
+          return;
         }
-      } else if (incomingCodec === "JPEG-TILES") {
+        const bytes = frame.encodedBytes;
+        const view = bytes.buffer instanceof ArrayBuffer
+          ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+          : bytes.slice();
+        avc.submit(view, isKey, frame);
+        return;
+      }
+
+      // Host switched to JPEG / JPEG-TILES: clear any pending H.264 stall watchdog cleanly.
+      avc.resetStream();
+
+      if (incomingCodec === "JPEG-TILES") {
         if (pendingQueue.length >= 8) {
           pendingQueue = [];
+          tileBaseSyncedRef.current = false;
           void bridge.requestKeyframe?.().catch(() => {});
         } else {
           pendingQueue.push(frame);
@@ -369,6 +416,7 @@ export function RemoteCanvas({
 
       if (decoding) return;
       decoding = true;
+      let needsPaint = false;
       try {
         while (mounted && pendingQueue.length > 0) {
           const current = pendingQueue.shift()!;
@@ -380,12 +428,10 @@ export function RemoteCanvas({
           const started = performance.now();
           let decoded: ImageBitmap | HTMLImageElement | HTMLCanvasElement | VideoFrame | null = null;
 
-          if (current.stream?.codec === "H.264") {
-            tileBaseSyncedRef.current = false;
-            decoded = await avc.decode(view, current.stream.keyframe !== false);
-          } else if (current.stream?.codec === "JPEG-TILES") {
+          if (current.stream?.codec === "JPEG-TILES") {
             const parsed = parseTileDiff(view);
             if (!parsed) {
+              tileBaseSyncedRef.current = false;
               void bridge.requestKeyframe?.().catch(() => {});
               continue;
             }
@@ -461,34 +507,19 @@ export function RemoteCanvas({
           }
 
           if (!decoded) continue;
-          if (!mounted) {
-            releaseDrawable(decoded);
-            break;
-          }
-          hostCroppedRef.current = Boolean(current.stream?.hostCropped);
-          if (latestBitmapRef.current !== decoded) {
-            releaseDrawable(latestBitmapRef.current);
-          }
-          latestBitmapRef.current = decoded;
           const ready = performance.now();
-          // If more delta frames are already queued in-memory within the same paint turn,
+          // If more JPEG-TILES frames are already queued within the same paint turn,
           // apply them before blitting so micro-bursts paint once instead of thrashing GPU.
           const coalesceBurst =
             pendingQueue.length > 0 &&
             ready - lastPaintAt < 12 &&
-            (pendingQueue[0].stream?.codec === "JPEG-TILES" ||
-              (pendingQueue[0].stream?.codec === "H.264" && pendingQueue[0].stream?.keyframe === false));
-          let renderMs = 0;
-          if (!coalesceBurst) {
-            drawRef.current();
-            lastPaintAt = performance.now();
-            renderMs = lastPaintAt - ready;
-          }
-          onDecodedFrame?.(current, ready - started, renderMs, "displayWidth" in decoded ? decoded : undefined);
-          if (!hasFrameRef.current) {
-            hasFrameRef.current = true;
-            setHasFrame(true);
-          }
+            pendingQueue[0].stream?.codec === "JPEG-TILES";
+          const painted = presentDecoded(current, decoded, ready - started, coalesceBurst);
+          needsPaint = !painted;
+        }
+        if (mounted && needsPaint) {
+          drawRef.current();
+          lastPaintAt = performance.now();
         }
       } finally {
         decoding = false;
