@@ -46,9 +46,26 @@ impl Worker {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        cmd.args(["-nostdin", "-loglevel", "quiet"]);
+        cmd.args([
+            "-nostdin",
+            "-loglevel",
+            "quiet",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+        ]);
         if backend == "h264_vaapi" {
-            cmd.args(["-vaapi_device", "/dev/dri/renderD128"]);
+            let device = std::env::var("NOVADESK_VAAPI_DEVICE")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| {
+                    (128..=135)
+                        .map(|n| format!("/dev/dri/renderD{n}"))
+                        .find(|p| std::path::Path::new(p).exists())
+                })
+                .unwrap_or_else(|| "/dev/dri/renderD128".to_string());
+            cmd.args(["-vaapi_device", &device]);
         }
         let mut filter = format!("scale={width}:{height}:flags=fast_bilinear,format=nv12");
         if backend == "h264_vaapi" {
@@ -203,6 +220,7 @@ pub struct HardwareEncoder {
     worker: Option<Worker>,
     backend: usize,
     retry_after: Option<Instant>,
+    consecutive_failures: u8,
 }
 
 impl HardwareEncoder {
@@ -265,7 +283,7 @@ impl HardwareEncoder {
                 self.worker = Worker::start(format, backend);
             }
             if let Some(worker) = self.worker.as_mut() {
-                let timeout = Duration::from_millis(if starting { 1200 } else { 180 });
+                let timeout = Duration::from_millis(if starting { 1200 } else { 450 });
                 if worker.input.try_send(Arc::clone(frame)).is_ok() {
                     if let Ok(bytes) = worker.output.recv_timeout(timeout) {
                         let is_idr = contains_nal(&bytes, 7)
@@ -273,12 +291,14 @@ impl HardwareEncoder {
                             && contains_nal(&bytes, 5);
                         if is_idr {
                             worker.emitted_idr = true;
+                            self.consecutive_failures = 0;
                             return Some(EncodedH264 {
                                 bytes,
                                 keyframe: true,
                             });
                         }
                         if pframe && worker.emitted_idr && contains_nal(&bytes, 1) {
+                            self.consecutive_failures = 0;
                             return Some(EncodedH264 {
                                 bytes,
                                 keyframe: false,
@@ -287,7 +307,15 @@ impl HardwareEncoder {
                     }
                 }
             }
+            let was_running = !starting;
             self.worker = None;
+            if was_running && self.consecutive_failures == 0 {
+                // Allow one transient GPU hiccup on a previously working backend before
+                // giving up and falling back to another backend or software JPEG.
+                self.consecutive_failures = 1;
+                return None;
+            }
+            self.consecutive_failures = 0;
             self.backend += 1;
         }
         // Cooldown before retrying hardware backends rather than permanently disabling GPU.

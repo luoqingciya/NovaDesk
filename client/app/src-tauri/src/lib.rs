@@ -428,6 +428,17 @@ fn build_tray_menu(app: &AppHandle, locale: &str, online: bool) -> tauri::Result
 
 #[cfg(desktop)]
 pub fn refresh_tray_menu(app: &AppHandle, locale: &str, online: bool) {
+    use std::sync::{Mutex, OnceLock};
+    static LAST_TRAY_STATE: OnceLock<Mutex<Option<(String, bool)>>> = OnceLock::new();
+    let cache = LAST_TRAY_STATE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.as_ref().is_some_and(|(prev_locale, prev_online)| {
+            prev_locale == locale && *prev_online == online
+        }) {
+            return;
+        }
+        *guard = Some((locale.to_string(), online));
+    }
     if let Some(tray) = app.tray_by_id("novadesk-tray") {
         if let Ok(menu) = build_tray_menu(app, locale, online) {
             let _ = tray.set_menu(Some(menu));

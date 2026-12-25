@@ -18,6 +18,47 @@ pub struct WindowsHostCapabilities {
     pub notes: String,
 }
 
+/// RAII guard requesting 1ms system timer granularity on Windows (`timeBeginPeriod(1)`)
+/// so 60 FPS capture pacing and sub-15ms async timers do not suffer 15.6ms jitter.
+pub struct HighResTimerGuard {
+    #[cfg(target_os = "windows")]
+    active: bool,
+}
+
+impl HighResTimerGuard {
+    pub fn new() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            let active = unsafe {
+                windows_sys::Win32::Media::timeBeginPeriod(1)
+                    == windows_sys::Win32::Media::TIMERR_NOERROR
+            };
+            Self { active }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Default for HighResTimerGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.active {
+            unsafe {
+                let _ = windows_sys::Win32::Media::timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn ensure_dpi_aware() {
     use std::sync::Once;

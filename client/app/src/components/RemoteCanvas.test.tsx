@@ -91,3 +91,31 @@ it("decodes NDS1 P-frame, tile-diff, and host-cropped header flags", () => {
   expect(tiles?.stream?.codec).toBe("JPEG-TILES");
   expect(tiles?.stream?.hostCropped).toBe(false);
 });
+
+it("forwards key repeats for editing keys while suppressing repeated modifiers", async () => {
+  const { h, canvas } = await setup();
+  fireEvent.keyDown(canvas, { code: "Backspace", key: "Backspace", repeat: false });
+  fireEvent.keyDown(canvas, { code: "Backspace", key: "Backspace", repeat: true });
+  fireEvent.keyDown(canvas, { code: "ControlLeft", key: "Control", repeat: false });
+  fireEvent.keyDown(canvas, { code: "ControlLeft", key: "Control", repeat: true });
+  expect(h.sentInputs).toEqual([
+    { kind: "key", code: 0x08, pressed: true },
+    { kind: "key", code: 0x08, pressed: true },
+    { kind: "key", code: 0x11, pressed: true },
+  ]);
+});
+
+it("maps discrete mouse wheel notches 1:1 and accumulates smooth trackpad pixel deltas", async () => {
+  const { h, canvas } = await setup();
+  vi.spyOn(performance, "now").mockReturnValue(1000);
+  // Single discrete desktop mouse wheel click (120px) emits exactly 1 notch immediately.
+  fireEvent.wheel(canvas, { deltaY: 120, deltaX: 0, deltaMode: 0 });
+  expect(h.sentInputs).toEqual([{ kind: "pointer_scroll", dx: 0, dy: -1 }]);
+
+  // Three small trackpad micro-deltas (-20px each) accumulate to a single +1 scroll notch.
+  fireEvent.wheel(canvas, { deltaY: -20, deltaX: 0, deltaMode: 0 });
+  fireEvent.wheel(canvas, { deltaY: -20, deltaX: 0, deltaMode: 0 });
+  expect(h.sentInputs.length).toBe(1);
+  fireEvent.wheel(canvas, { deltaY: -20, deltaX: 0, deltaMode: 0 });
+  expect(h.sentInputs.slice(1)).toEqual([{ kind: "pointer_scroll", dx: 0, dy: 1 }]);
+});

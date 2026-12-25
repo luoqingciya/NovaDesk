@@ -28,15 +28,20 @@ export class AvcDecoder {
   private failed = false;
   private awaitingKey = true;
   private lastPliAt = 0;
+  private consecutiveErrors = 0;
 
   constructor(
     private fallback: () => void,
     private onRequestKeyframe?: () => void,
   ) {}
 
-  private requestPli() {
+  get queueSize() {
+    return this.decoder?.decodeQueueSize ?? 0;
+  }
+
+  private requestPli(force = false) {
     const now = performance.now();
-    if (now - this.lastPliAt >= 150) {
+    if (force || now - this.lastPliAt >= 150) {
       this.lastPliAt = now;
       this.onRequestKeyframe?.();
     }
@@ -54,6 +59,27 @@ export class AvcDecoder {
     this.pending = undefined;
   }
 
+  private recoverOrFail() {
+    if (this.failed) return;
+    this.consecutiveErrors += 1;
+    this.finish(null);
+    if (this.decoder && this.decoder.state !== "closed") {
+      try {
+        this.decoder.close();
+      } catch {
+        // Ignore close errors on already-faulted decoder
+      }
+    }
+    this.decoder = undefined;
+    if (this.consecutiveErrors >= 3) {
+      this.fail();
+      return;
+    }
+    // Recover seamlessly by resetting the decoder and requesting a fresh IDR keyframe.
+    this.awaitingKey = true;
+    this.requestPli(true);
+  }
+
   private fail() {
     if (this.failed) return;
     this.failed = true;
@@ -65,7 +91,13 @@ export class AvcDecoder {
     this.failed = true;
     this.awaitingKey = true;
     this.finish(null);
-    if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
+    if (this.decoder && this.decoder.state !== "closed") {
+      try {
+        this.decoder.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
     this.decoder = undefined;
   }
 
@@ -79,13 +111,13 @@ export class AvcDecoder {
     return new Promise(resolve => {
       this.pending = resolve;
       try {
-        if (!this.decoder) {
+        if (!this.decoder || this.decoder.state === "closed") {
           this.decoder = new VideoDecoder({
             output: frame => {
-              if (isKey) this.awaitingKey = false;
+              this.consecutiveErrors = 0;
               this.finish(frame);
             },
-            error: () => this.fail(),
+            error: () => this.recoverOrFail(),
           });
           this.decoder.configure(selected);
         }
@@ -99,7 +131,7 @@ export class AvcDecoder {
           this.awaitingKey = false;
         }
       } catch {
-        this.fail();
+        this.recoverOrFail();
       }
     });
   }

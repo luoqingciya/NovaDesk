@@ -389,29 +389,35 @@ pub fn decode_tile_diff(payload: &[u8]) -> Result<DecodedTileDiff<'_>, CodecErro
 }
 
 /// Fast fixed-point bilinear BGRA downscaler that produces noticeably sharper text
-/// than nearest-neighbor while reusing the caller's destination buffer.
+/// than nearest-neighbor while reusing both the caller's destination buffer and `x_map`.
 fn downscale_bgra_bilinear_into(
     src: &[u8],
-    src_w: usize,
-    src_h: usize,
+    src_dims: (usize, usize),
     dst: &mut Vec<u8>,
-    dst_w: usize,
-    dst_h: usize,
+    dst_dims: (usize, usize),
+    x_map: &mut Vec<(usize, usize, u32)>,
+    x_map_key: &mut (usize, usize),
 ) {
+    let (src_w, src_h) = src_dims;
+    let (dst_w, dst_h) = dst_dims;
     dst.resize(dst_w * dst_h * 4, 0);
-    let mut x_map: Vec<(usize, usize, u32)> = Vec::with_capacity(dst_w);
     let max_x = src_w.saturating_sub(1);
     let max_y = src_h.saturating_sub(1);
-    for x in 0..dst_w {
-        let fx = if dst_w > 1 {
-            (x as u64 * (max_x as u64) * 256) / ((dst_w - 1) as u64)
-        } else {
-            0
-        };
-        let x0 = (fx >> 8) as usize;
-        let x1 = (x0 + 1).min(max_x);
-        let wx = (fx & 0xFF) as u32;
-        x_map.push((x0 * 4, x1 * 4, wx));
+    if *x_map_key != (src_w, dst_w) || x_map.len() != dst_w {
+        x_map.clear();
+        x_map.reserve(dst_w);
+        for x in 0..dst_w {
+            let fx = if dst_w > 1 {
+                (x as u64 * (max_x as u64) * 256) / ((dst_w - 1) as u64)
+            } else {
+                0
+            };
+            let x0 = (fx >> 8) as usize;
+            let x1 = (x0 + 1).min(max_x);
+            let wx = (fx & 0xFF) as u32;
+            x_map.push((x0 * 4, x1 * 4, wx));
+        }
+        *x_map_key = (src_w, dst_w);
     }
 
     for y in 0..dst_h {
@@ -427,33 +433,33 @@ fn downscale_bgra_bilinear_into(
         let row0 = &src[y0 * src_w * 4..(y0 + 1) * src_w * 4];
         let row1 = &src[y1 * src_w * 4..(y1 + 1) * src_w * 4];
         let dst_row = &mut dst[y * dst_w * 4..(y + 1) * dst_w * 4];
+        let (dst_pixels, _) = dst_row.as_chunks_mut::<4>();
 
-        for (x, &(o0, o1, wx)) in x_map.iter().enumerate() {
+        for (dst_px, &(o0, o1, wx)) in dst_pixels.iter_mut().zip(x_map.iter()) {
             let inv_wx = 256 - wx;
             let w00 = inv_wx * inv_wy;
             let w10 = wx * inv_wy;
             let w01 = inv_wx * wy;
             let w11 = wx * wy;
-            let d = x * 4;
-            dst_row[d] = ((u32::from(row0[o0]) * w00
+            dst_px[0] = ((u32::from(row0[o0]) * w00
                 + u32::from(row0[o1]) * w10
                 + u32::from(row1[o0]) * w01
                 + u32::from(row1[o1]) * w11
                 + 32768)
                 >> 16) as u8;
-            dst_row[d + 1] = ((u32::from(row0[o0 + 1]) * w00
+            dst_px[1] = ((u32::from(row0[o0 + 1]) * w00
                 + u32::from(row0[o1 + 1]) * w10
                 + u32::from(row1[o0 + 1]) * w01
                 + u32::from(row1[o1 + 1]) * w11
                 + 32768)
                 >> 16) as u8;
-            dst_row[d + 2] = ((u32::from(row0[o0 + 2]) * w00
+            dst_px[2] = ((u32::from(row0[o0 + 2]) * w00
                 + u32::from(row0[o1 + 2]) * w10
                 + u32::from(row1[o0 + 2]) * w01
                 + u32::from(row1[o1 + 2]) * w11
                 + 32768)
                 >> 16) as u8;
-            dst_row[d + 3] = 255;
+            dst_px[3] = 255;
         }
     }
 }
@@ -466,6 +472,8 @@ pub struct JpegEncodeScratch {
     prev_scaled: Vec<u8>,
     prev_dims: (u32, u32),
     prev_quality: u8,
+    x_map: Vec<(usize, usize, u32)>,
+    x_map_key: (usize, usize),
     tile_buf: Vec<u8>,
     jpeg_buf: Vec<u8>,
 }
@@ -513,11 +521,11 @@ impl JpegEncodeScratch {
         } else {
             downscale_bgra_bilinear_into(
                 &frame.data,
-                frame.width as usize,
-                frame.height as usize,
+                (frame.width as usize, frame.height as usize),
                 &mut self.scaled,
-                enc_w as usize,
-                enc_h as usize,
+                (enc_w as usize, enc_h as usize),
+                &mut self.x_map,
+                &mut self.x_map_key,
             );
             self.scaled.as_slice()
         };
@@ -572,15 +580,30 @@ impl JpegEncodeScratch {
                 return Ok(EncodedJpeg::Static);
             }
 
+            // Vertically coalesce adjacent dirty tile strips that share the exact same
+            // horizontal span `(rx, rw)` to cut JPEG header overhead and frontend decode calls.
+            let mut merged: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(runs.len());
+            for (rx, ry, rw, rh) in runs {
+                if let Some(prev) = merged
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.0 == rx && m.2 == rw && m.1 + m.3 == ry && m.3 + rh <= 256)
+                {
+                    prev.3 += rh;
+                } else {
+                    merged.push((rx, ry, rw, rh));
+                }
+            }
+
             let total_pixels = ew * eh;
-            if dirty_pixels * 100 <= total_pixels * 45 && runs.len() <= 64 {
-                let mut payload = Vec::with_capacity(10 + runs.len() * 1024);
+            if dirty_pixels * 100 <= total_pixels * 45 && merged.len() <= 64 {
+                let mut payload = Vec::with_capacity(10 + merged.len() * 1024);
                 payload.extend_from_slice(TILE_DIFF_MAGIC);
                 payload.extend_from_slice(&enc_u16_w.to_le_bytes());
                 payload.extend_from_slice(&enc_u16_h.to_le_bytes());
-                payload.extend_from_slice(&(runs.len() as u16).to_le_bytes());
+                payload.extend_from_slice(&(merged.len() as u16).to_le_bytes());
 
-                for &(rx, ry, rw, rh) in &runs {
+                for &(rx, ry, rw, rh) in &merged {
                     self.tile_buf.clear();
                     self.tile_buf.reserve(rw * rh * 4);
                     for row in ry..ry + rh {
@@ -812,5 +835,37 @@ mod tests {
                 .unwrap(),
             EncodedJpeg::FullJpeg { .. }
         ));
+    }
+
+    #[test]
+    fn incremental_tile_diff_merges_vertically_adjacent_strips() {
+        let mut scratch = JpegEncodeScratch::default();
+        let mut frame = generate_test_pattern_bgra(640, 360, 5);
+        assert!(matches!(
+            scratch
+                .encode_incremental(&frame, 640, 72, true, false)
+                .unwrap(),
+            EncodedJpeg::FullJpeg { .. }
+        ));
+        // Modify a 40x160 vertical region spanning 3 consecutive 64px tile rows at the same x span.
+        for y in 64..220usize {
+            for x in 128..168usize {
+                let off = (y * 640 + x) * 4;
+                frame.data[off] ^= 0xAA;
+            }
+        }
+        let diff = scratch
+            .encode_incremental(&frame, 640, 72, true, false)
+            .unwrap();
+        let EncodedJpeg::TileDiff { payload, .. } = diff else {
+            panic!("expected TileDiff");
+        };
+        let parsed = decode_tile_diff(&payload).unwrap();
+        // Adjacent rows sharing (x=128, w=64) must coalesce into a single vertical patch (h=192).
+        assert_eq!(parsed.patches.len(), 1);
+        assert_eq!(parsed.patches[0].x, 128);
+        assert_eq!(parsed.patches[0].y, 64);
+        assert_eq!(parsed.patches[0].width, 64);
+        assert_eq!(parsed.patches[0].height, 192);
     }
 }

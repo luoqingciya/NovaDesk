@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct EncodedPacket {
     pub bytes: Vec<u8>,
     pub is_h264_delta: bool,
+    pub is_tile_diff: bool,
 }
 
 pub enum LiveHostRuntime {
@@ -60,11 +61,21 @@ struct FrameCache {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 impl FrameCache {
+    fn refresh_interval(profile: crate::stream::Profile) -> Duration {
+        // Extended streams have 500ms NDQ/NDP keepalives and exact pixel/damage checks,
+        // so relax static-screen full refreshes to 4s to avoid 1-second bandwidth spikes.
+        if profile.extended {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_secs(1)
+        }
+    }
+
     fn needs_refresh(&self, profile: crate::stream::Profile) -> bool {
         let Some((_, old, sent)) = &self.last else {
             return true;
         };
-        *old != profile || sent.elapsed() >= Duration::from_secs(1)
+        *old != profile || sent.elapsed() >= Self::refresh_interval(profile)
     }
 
     #[cfg(test)]
@@ -78,6 +89,21 @@ impl FrameCache {
             .map(|opt| opt.map(|p| p.bytes))
     }
 
+    #[cfg(any(target_os = "windows", test))]
+    fn reencode_last(
+        &mut self,
+        profile: crate::stream::Profile,
+        start: Instant,
+        host_cropped: bool,
+        force_keyframe: bool,
+    ) -> Result<Option<EncodedPacket>, String> {
+        let Some((prev, _, _)) = &self.last else {
+            return Ok(None);
+        };
+        let frame = Arc::clone(prev);
+        self.encode_arc(frame, profile, start, host_cropped, force_keyframe, true)
+    }
+
     fn encode_ext(
         &mut self,
         frame: RawFrame,
@@ -86,14 +112,11 @@ impl FrameCache {
         host_cropped: bool,
         force_keyframe: bool,
     ) -> Result<Option<EncodedPacket>, String> {
-        let capture = start.elapsed().as_micros() as u32;
-        let encode = Instant::now();
-        let started = crate::stream::now().saturating_sub(u64::from(capture) / 1000);
         let profile_changed = self.last.as_ref().is_none_or(|(_, old, _)| *old != profile);
         let refresh_due = self
             .last
             .as_ref()
-            .is_none_or(|(_, _, sent)| sent.elapsed() >= Duration::from_secs(1));
+            .is_none_or(|(_, _, sent)| sent.elapsed() >= Self::refresh_interval(profile));
 
         if !force_keyframe && !profile_changed && !refresh_due {
             if let Some((prev, _, _)) = &self.last {
@@ -105,7 +128,35 @@ impl FrameCache {
                 }
             }
         }
-        let frame = Arc::new(frame);
+        self.encode_arc(
+            Arc::new(frame),
+            profile,
+            start,
+            host_cropped,
+            force_keyframe,
+            false,
+        )
+    }
+
+    fn encode_arc(
+        &mut self,
+        frame: Arc<RawFrame>,
+        profile: crate::stream::Profile,
+        start: Instant,
+        host_cropped: bool,
+        force_keyframe: bool,
+        bypass_static: bool,
+    ) -> Result<Option<EncodedPacket>, String> {
+        let capture = start.elapsed().as_micros() as u32;
+        let encode = Instant::now();
+        let started = crate::stream::now().saturating_sub(u64::from(capture) / 1000);
+        let profile_changed = self.last.as_ref().is_none_or(|(_, old, _)| *old != profile);
+        let refresh_due = bypass_static
+            || self
+                .last
+                .as_ref()
+                .is_none_or(|(_, _, sent)| sent.elapsed() >= Self::refresh_interval(profile));
+
         let hw = if profile.h264 {
             self.encoder.encode_ext(
                 &frame,
@@ -145,6 +196,7 @@ impl FrameCache {
             return Ok(Some(EncodedPacket {
                 bytes,
                 is_h264_delta: !h264.keyframe,
+                is_tile_diff: false,
             }));
         }
 
@@ -163,10 +215,14 @@ impl FrameCache {
                     force_full,
                 )
                 .map_err(|e| e.to_string())?;
-            let (codec, body) = match encoded {
+            let (codec, is_tile_diff, body) = match encoded {
                 EncodedJpeg::Static => return Ok(None),
-                EncodedJpeg::FullJpeg { jpeg_bytes, .. } => (crate::stream::CODEC_JPEG, jpeg_bytes),
-                EncodedJpeg::TileDiff { payload, .. } => (crate::stream::CODEC_JPEG_TILES, payload),
+                EncodedJpeg::FullJpeg { jpeg_bytes, .. } => {
+                    (crate::stream::CODEC_JPEG, false, jpeg_bytes)
+                }
+                EncodedJpeg::TileDiff { payload, .. } => {
+                    (crate::stream::CODEC_JPEG_TILES, true, payload)
+                }
             };
             let bytes = crate::stream::packet_ext(
                 profile,
@@ -182,6 +238,7 @@ impl FrameCache {
             return Ok(Some(EncodedPacket {
                 bytes,
                 is_h264_delta: false,
+                is_tile_diff,
             }));
         }
 
@@ -191,6 +248,7 @@ impl FrameCache {
         Ok(Some(EncodedPacket {
             bytes,
             is_h264_delta: false,
+            is_tile_diff: false,
         }))
     }
 }
@@ -515,10 +573,15 @@ impl LiveHostCapture {
             } => {
                 let crop = monitor_crop(topology, profile.monitor_id);
                 let force = force_keyframe || cache.needs_refresh(profile);
-                let Some(frame) = capture.capture_region(crop, force)? else {
-                    return Ok(None);
-                };
-                cache.encode_ext(frame, profile, started, crop.is_some(), force_keyframe)
+                match capture.capture_region(crop, force)? {
+                    Some(frame) => {
+                        cache.encode_ext(frame, profile, started, crop.is_some(), force_keyframe)
+                    }
+                    None if force => {
+                        cache.reencode_last(profile, started, crop.is_some(), force_keyframe)
+                    }
+                    None => Ok(None),
+                }
             }
             #[cfg(target_os = "linux")]
             LiveCaptureBackend::LinuxX11 {
@@ -635,5 +698,21 @@ mod frame_tests {
             .encode(frame, sharp, Instant::now())
             .unwrap()
             .is_some());
+
+        // Extended profile supports zero-copy re-encoding from cached Arc<RawFrame> on PLI/refresh.
+        let ext = crate::stream::Profile::new_v2(
+            crate::config::VideoQuality::Balanced,
+            false,
+            false,
+            true,
+            0,
+            1,
+        );
+        let reencoded = cache
+            .reencode_last(ext, Instant::now(), false, true)
+            .unwrap()
+            .expect("reencode_last should emit packet from cached frame");
+        assert!(!reencoded.is_tile_diff);
+        assert_eq!(reencoded.bytes[4], crate::stream::CODEC_JPEG);
     }
 }
