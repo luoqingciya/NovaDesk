@@ -1,4 +1,6 @@
-//! DXGI Desktop Duplication capture backend for Windows with automatic fallback to GDI.
+//! DXGI Desktop Duplication capture backend for Windows with HDR/format guard,
+//! pointer-only update tracking, cursor compositing, and clean GDI fallback.
+use crate::{composite_cursor_on_bgra, current_cursor_sig, GdiSurface};
 use novadesk_media::RawFrame;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::Interface;
@@ -28,6 +30,9 @@ pub(crate) struct DxgiOutputCapture {
     staging_dims: (u32, u32),
     target_rect: (i32, i32, u32, u32),
     has_captured: bool,
+    last_desktop: Option<(u32, u32, Vec<u8>)>,
+    last_cursor: Option<(i32, i32, isize)>,
+    cursor_scratch: Option<GdiSurface>,
 }
 
 // Safety: Owned exclusively by `WindowsScreenCapture` on a single dedicated capture thread.
@@ -88,6 +93,9 @@ impl DxgiOutputCapture {
                         staging_dims: (0, 0),
                         target_rect: desired_rect,
                         has_captured: false,
+                        last_desktop: None,
+                        last_cursor: None,
+                        cursor_scratch: None,
                     });
                 }
             }
@@ -97,6 +105,35 @@ impl DxgiOutputCapture {
 
     pub(crate) fn target_rect(&self) -> (i32, i32, u32, u32) {
         self.target_rect
+    }
+
+    fn emit_cached_with_cursor(&mut self, force: bool) -> DxgiOutcome {
+        let Some((width, height, ref clean)) = self.last_desktop else {
+            return if force {
+                DxgiOutcome::Fallback
+            } else {
+                DxgiOutcome::Unchanged
+            };
+        };
+        let cur_sig = current_cursor_sig(self.target_rect.0, self.target_rect.1);
+        if !force && cur_sig == self.last_cursor {
+            return DxgiOutcome::Unchanged;
+        }
+        let mut data = clean.clone();
+        self.last_cursor = composite_cursor_on_bgra(
+            &mut data,
+            width,
+            height,
+            self.target_rect.0,
+            self.target_rect.1,
+            &mut self.cursor_scratch,
+        );
+        DxgiOutcome::Frame(RawFrame {
+            width,
+            height,
+            pts_ms: now_ms(),
+            data,
+        })
     }
 
     pub(crate) fn capture(&mut self, force: bool) -> DxgiOutcome {
@@ -109,12 +146,14 @@ impl DxgiOutputCapture {
                 .AcquireNextFrame(timeout_ms, &mut info, &mut resource);
             if let Err(err) = res {
                 if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
-                    // On initial capture before any frame has been produced, fall back to GDI
-                    // so the caller immediately gets a frame even if the desktop is static.
-                    if !self.has_captured && force {
-                        return DxgiOutcome::Fallback;
+                    if !self.has_captured {
+                        return if force {
+                            DxgiOutcome::Fallback
+                        } else {
+                            DxgiOutcome::Unchanged
+                        };
                     }
-                    return DxgiOutcome::Unchanged;
+                    return self.emit_cached_with_cursor(force);
                 }
                 if err.code() == DXGI_ERROR_ACCESS_LOST {
                     return DxgiOutcome::Fallback;
@@ -122,14 +161,31 @@ impl DxgiOutputCapture {
                 return DxgiOutcome::Fallback;
             }
 
-            let outcome = (|| -> Option<RawFrame> {
+            // On pointer-only updates (`LastPresentTime == 0 && AccumulatedFrames == 0`),
+            // DXGI does not guarantee a populated desktop texture before the first present.
+            let desktop_updated = info.LastPresentTime != 0 || info.AccumulatedFrames > 0;
+            if !desktop_updated {
+                let _ = self.dupl.ReleaseFrame();
+                if !self.has_captured {
+                    return if force {
+                        DxgiOutcome::Fallback
+                    } else {
+                        DxgiOutcome::Unchanged
+                    };
+                }
+                return self.emit_cached_with_cursor(force);
+            }
+
+            let outcome = (|| -> Option<(u32, u32, Vec<u8>)> {
                 let res = resource?;
                 let tex: ID3D11Texture2D = res.cast().ok()?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 tex.GetDesc(&mut desc);
                 let width = desc.Width;
                 let height = desc.Height;
-                if width == 0 || height == 0 {
+                // Only BGRA8 can be copied directly into our staging surface; HDR/10-bit
+                // surfaces must fall back to GDI so DWM tone-maps cleanly instead of black.
+                if width == 0 || height == 0 || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
                     return None;
                 }
                 if self.staging.is_none() || self.staging_dims != (width, height) {
@@ -171,20 +227,34 @@ impl DxgiOutputCapture {
                     data[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
                 }
                 self.context.Unmap(staging, 0);
+                let (pixels, _) = data.as_chunks_mut::<4>();
+                for px in pixels {
+                    px[3] = 255;
+                }
 
-                Some(RawFrame {
-                    width,
-                    height,
-                    pts_ms: now_ms(),
-                    data,
-                })
+                Some((width, height, data))
             })();
 
             let _ = self.dupl.ReleaseFrame();
             match outcome {
-                Some(frame) => {
+                Some((width, height, clean)) => {
                     self.has_captured = true;
-                    DxgiOutcome::Frame(frame)
+                    let mut data = clean.clone();
+                    self.last_desktop = Some((width, height, clean));
+                    self.last_cursor = composite_cursor_on_bgra(
+                        &mut data,
+                        width,
+                        height,
+                        self.target_rect.0,
+                        self.target_rect.1,
+                        &mut self.cursor_scratch,
+                    );
+                    DxgiOutcome::Frame(RawFrame {
+                        width,
+                        height,
+                        pts_ms: now_ms(),
+                        data,
+                    })
                 }
                 None => DxgiOutcome::Fallback,
             }

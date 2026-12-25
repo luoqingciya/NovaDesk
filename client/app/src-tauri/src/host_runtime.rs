@@ -63,9 +63,9 @@ struct FrameCache {
 impl FrameCache {
     fn refresh_interval(profile: crate::stream::Profile) -> Duration {
         // Extended streams have 500ms NDQ/NDP keepalives and exact pixel/damage checks,
-        // so relax static-screen full refreshes to 4s to avoid 1-second bandwidth spikes.
+        // while keeping a 2s safety refresh net against any compositor/capture edge cases.
         if profile.extended {
-            Duration::from_secs(4)
+            Duration::from_secs(2)
         } else {
             Duration::from_secs(1)
         }
@@ -89,7 +89,7 @@ impl FrameCache {
             .map(|opt| opt.map(|p| p.bytes))
     }
 
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
     fn reencode_last(
         &mut self,
         profile: crate::stream::Profile,
@@ -591,24 +591,33 @@ impl LiveHostCapture {
             } => {
                 let crop = monitor_crop(topology, profile.monitor_id);
                 let force = force_keyframe || cache.needs_refresh(profile);
-                let Some(frame) = capture.capture_region(crop, force)? else {
-                    return Ok(None);
-                };
-                cache.encode_ext(frame, profile, started, crop.is_some(), force_keyframe)
+                match capture.capture_region(crop, force)? {
+                    Some(frame) => {
+                        cache.encode_ext(frame, profile, started, crop.is_some(), force_keyframe)
+                    }
+                    None if force => {
+                        cache.reencode_last(profile, started, crop.is_some(), force_keyframe)
+                    }
+                    None => Ok(None),
+                }
             }
             #[cfg(target_os = "linux")]
             LiveCaptureBackend::LinuxWayland { session, cache } => {
-                let Some(frame) = session.next_raw(interval)? else {
-                    return Ok(None);
-                };
-                let age = crate::stream::now().saturating_sub(frame.pts_ms).min(1000);
-                cache.encode_ext(
-                    frame,
-                    profile,
-                    Instant::now() - Duration::from_millis(age),
-                    false,
-                    force_keyframe,
-                )
+                let force = force_keyframe || cache.needs_refresh(profile);
+                match session.next_raw(interval)? {
+                    Some(frame) => {
+                        let age = crate::stream::now().saturating_sub(frame.pts_ms).min(1000);
+                        cache.encode_ext(
+                            frame,
+                            profile,
+                            Instant::now() - Duration::from_millis(age),
+                            false,
+                            force_keyframe,
+                        )
+                    }
+                    None if force => cache.reencode_last(profile, started, false, force_keyframe),
+                    None => Ok(None),
+                }
             }
             #[cfg(target_os = "android")]
             LiveCaptureBackend::Unsupported => {

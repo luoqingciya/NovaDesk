@@ -14,7 +14,7 @@ import type {
 export type Locale = "zh-CN" | "en-US";
 
 export const LOCALE_STORAGE_KEY = "novadesk.locale";
-const APP_VERSION_LABEL = `v${typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.1.0-Beta.3"}`;
+const APP_VERSION_LABEL = `v${typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.1.0-Beta.4"}`;
 
 export function detectInitialLocale(explicit?: Locale): Locale {
   if (explicit === "zh-CN" || explicit === "en-US") {

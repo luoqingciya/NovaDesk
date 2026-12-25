@@ -174,7 +174,7 @@ pub fn enumerate_topology() -> DisplayTopology {
 }
 
 #[cfg(target_os = "windows")]
-struct GdiSurface {
+pub(crate) struct GdiSurface {
     mem_dc: windows_sys::Win32::Graphics::Gdi::HDC,
     dib_bmp: windows_sys::Win32::Graphics::Gdi::HBITMAP,
     old_obj: windows_sys::Win32::Graphics::Gdi::HGDIOBJ,
@@ -257,6 +257,8 @@ pub struct WindowsScreenCapture {
     dxgi: Option<dxgi::DxgiOutputCapture>,
     #[cfg(target_os = "windows")]
     dxgi_retry_after: Option<std::time::Instant>,
+    #[cfg(target_os = "windows")]
+    dxgi_failures: u32,
 }
 
 impl WindowsScreenCapture {
@@ -271,6 +273,8 @@ impl WindowsScreenCapture {
             dxgi: None,
             #[cfg(target_os = "windows")]
             dxgi_retry_after: None,
+            #[cfg(target_os = "windows")]
+            dxgi_failures: 0,
         }
     }
 
@@ -285,6 +289,8 @@ impl WindowsScreenCapture {
             dxgi: None,
             #[cfg(target_os = "windows")]
             dxgi_retry_after: None,
+            #[cfg(target_os = "windows")]
+            dxgi_failures: 0,
         }
     }
 
@@ -312,22 +318,41 @@ impl WindowsScreenCapture {
                 if can_try_dxgi {
                     if self.dxgi.as_ref().is_some_and(|d| d.target_rect() != rect) {
                         self.dxgi = None;
+                        self.dxgi_failures = 0;
                     }
                     if self.dxgi.is_none() {
                         self.dxgi = dxgi::DxgiOutputCapture::new(rect);
                         if self.dxgi.is_none() {
-                            self.dxgi_retry_after =
-                                Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                            self.dxgi_failures = self.dxgi_failures.saturating_add(1);
+                            let backoff_secs = match self.dxgi_failures {
+                                1 => 5,
+                                2 => 15,
+                                _ => 60,
+                            };
+                            self.dxgi_retry_after = Some(
+                                std::time::Instant::now()
+                                    + std::time::Duration::from_secs(backoff_secs),
+                            );
                         }
                     }
                     if let Some(dupl) = self.dxgi.as_mut() {
                         match dupl.capture(force) {
-                            dxgi::DxgiOutcome::Frame(frame) => return Ok(Some(frame)),
+                            dxgi::DxgiOutcome::Frame(frame) => {
+                                self.dxgi_failures = 0;
+                                return Ok(Some(frame));
+                            }
                             dxgi::DxgiOutcome::Unchanged => return Ok(None),
                             dxgi::DxgiOutcome::Fallback => {
                                 self.dxgi = None;
+                                self.dxgi_failures = self.dxgi_failures.saturating_add(1);
+                                let backoff_secs = match self.dxgi_failures {
+                                    1 => 5,
+                                    2 => 15,
+                                    _ => 60,
+                                };
                                 self.dxgi_retry_after = Some(
-                                    std::time::Instant::now() + std::time::Duration::from_secs(3),
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_secs(backoff_secs),
                                 );
                             }
                         }
@@ -542,6 +567,128 @@ fn resolve_windows_capture_rect(
 }
 
 #[cfg(target_os = "windows")]
+fn query_cursor_pos(origin_x: i32, origin_y: i32) -> Option<(i32, i32, isize)> {
+    use windows_sys::Win32::Graphics::Gdi::DeleteObject;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, ICONINFO,
+    };
+    unsafe {
+        let mut ci: CURSORINFO = std::mem::zeroed();
+        ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut ci) == 0 || (ci.flags & CURSOR_SHOWING) == 0 || ci.hCursor == 0 {
+            return None;
+        }
+        let mut hot_x = 0i32;
+        let mut hot_y = 0i32;
+        let mut info: ICONINFO = std::mem::zeroed();
+        if GetIconInfo(ci.hCursor, &mut info) != 0 {
+            hot_x = info.xHotspot as i32;
+            hot_y = info.yHotspot as i32;
+            if info.hbmMask != 0 {
+                DeleteObject(info.hbmMask);
+            }
+            if info.hbmColor != 0 {
+                DeleteObject(info.hbmColor);
+            }
+        }
+        let cx = ci.ptScreenPos.x - origin_x - hot_x;
+        let cy = ci.ptScreenPos.y - origin_y - hot_y;
+        Some((cx, cy, ci.hCursor))
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn current_cursor_sig(origin_x: i32, origin_y: i32) -> Option<(i32, i32, isize)> {
+    query_cursor_pos(origin_x, origin_y)
+}
+
+#[cfg(target_os = "windows")]
+fn draw_cursor_on_dc(mem_dc: windows_sys::Win32::Graphics::Gdi::HDC, origin_x: i32, origin_y: i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
+    if let Some((cx, cy, hcursor)) = query_cursor_pos(origin_x, origin_y) {
+        unsafe {
+            let _ = DrawIconEx(mem_dc, cx, cy, hcursor, 0, 0, 0, 0, DI_NORMAL);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn composite_cursor_on_bgra(
+    data: &mut [u8],
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    scratch: &mut Option<GdiSurface>,
+) -> Option<(i32, i32, isize)> {
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
+
+    const PATCH: i32 = 96;
+    let sig @ (cx, cy, hcursor) = query_cursor_pos(origin_x, origin_y)?;
+    let w = width as i32;
+    let h = height as i32;
+    let x0 = cx.clamp(0, w);
+    let y0 = cy.clamp(0, h);
+    let x1 = (cx + PATCH).clamp(0, w);
+    let y1 = (cy + PATCH).clamp(0, h);
+    let pw = x1 - x0;
+    let ph = y1 - y0;
+    if pw <= 0 || ph <= 0 {
+        return Some(sig);
+    }
+
+    unsafe {
+        if scratch
+            .as_ref()
+            .is_none_or(|s| s.width != PATCH || s.height != PATCH)
+        {
+            let screen_dc = GetDC(0);
+            if screen_dc != 0 {
+                *scratch = GdiSurface::create(screen_dc, PATCH, PATCH);
+                ReleaseDC(0, screen_dc);
+            }
+        }
+        let Some(surf) = scratch.as_ref() else {
+            return Some(sig);
+        };
+        let frame_stride = (width as usize) * 4;
+        let patch_stride = (PATCH as usize) * 4;
+        let row_bytes = (pw as usize) * 4;
+        let surf_slice =
+            std::slice::from_raw_parts_mut(surf.bits_ptr, (PATCH as usize) * (PATCH as usize) * 4);
+        for row in 0..(ph as usize) {
+            let src_off = ((y0 as usize) + row) * frame_stride + (x0 as usize) * 4;
+            let dst_off = row * patch_stride;
+            surf_slice[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&data[src_off..src_off + row_bytes]);
+        }
+        let _ = DrawIconEx(
+            surf.mem_dc,
+            cx - x0,
+            cy - y0,
+            hcursor,
+            0,
+            0,
+            0,
+            0,
+            DI_NORMAL,
+        );
+        for row in 0..(ph as usize) {
+            let src_off = row * patch_stride;
+            let dst_off = ((y0 as usize) + row) * frame_stride + (x0 as usize) * 4;
+            data[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&surf_slice[src_off..src_off + row_bytes]);
+            let (dst_pixels, _) = data[dst_off..dst_off + row_bytes].as_chunks_mut::<4>();
+            for px in dst_pixels {
+                px[3] = 255;
+            }
+        }
+    }
+    Some(sig)
+}
+
+#[cfg(target_os = "windows")]
 fn try_capture_gdi_rect(
     surface_slot: &mut Option<GdiSurface>,
     crop: Option<(i32, i32, u32, u32)>,
@@ -581,8 +728,13 @@ fn try_capture_gdi_rect(
                 SRCCOPY,
             );
             if blt_ok != 0 {
+                draw_cursor_on_dc(surface.mem_dc, vx, vy);
                 let byte_len = (width as usize) * (height as usize) * 4;
-                let data = std::slice::from_raw_parts(surface.bits_ptr, byte_len).to_vec();
+                let mut data = std::slice::from_raw_parts(surface.bits_ptr, byte_len).to_vec();
+                let (pixels, _) = data.as_chunks_mut::<4>();
+                for px in pixels {
+                    px[3] = 255;
+                }
                 let pts_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()

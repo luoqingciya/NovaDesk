@@ -119,3 +119,17 @@ it("maps discrete mouse wheel notches 1:1 and accumulates smooth trackpad pixel 
   fireEvent.wheel(canvas, { deltaY: -20, deltaX: 0, deltaMode: 0 });
   expect(h.sentInputs.slice(1)).toEqual([{ kind: "pointer_scroll", dx: 0, dy: 1 }]);
 });
+
+it("never requests desynchronized canvas 2d contexts that freeze WebView2/Wayland repaints", async () => {
+  const { h } = await setup();
+  const getCtx = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue({ width: 16, height: 16, close: vi.fn() }));
+  await act(async () => {
+    h.pushVideoFrame({ srcWidth: 16, srcHeight: 16, ptsMs: 1, encodedBytes: new Uint8Array(16) });
+  });
+  expect(getCtx).toHaveBeenCalled();
+  for (const call of getCtx.mock.calls) {
+    const opts = call[1] as CanvasRenderingContext2DSettings | undefined;
+    expect(opts?.desynchronized).not.toBe(true);
+  }
+});

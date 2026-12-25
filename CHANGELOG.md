@@ -4,6 +4,20 @@
 
 ## [未发布]
 
+## [v0.1.0-Beta.4] - 2026-12-25
+
+### 修复
+
+- **修复控制端画面冻结与严重卡顿**。移除 Canvas 2D 的 `desynchronized: true` 与画布容器层隔离，解决 Windows WebView2 及 Linux Wayland 无边框窗口下画布脱离合成器导致画面完全不更新的问题；修复 `JPEG-TILES` 队列溢出与突发合并时可能漏绘的边界情况。
+- **修复 FFmpeg 硬件编码死锁与多秒停顿**。移除放在 rawvideo 输入前的 `-fflags nobuffer -flags low_delay`（该组合在新版 FFmpeg 与 VAAPI/NVENC/QSV/AMF/MF 管道下会引发初始化死锁），为 Windows `h264_mf` 改用低延迟参数（`-hw_encoding 1 -scenario display_remoting -rate_control ld_vbr`），改为单次最多探测 1 个硬件后端并自动缓存补齐 SPS/PPS，彻底消除 3.6–4.8 秒周期性卡死。
+- **WebCodecs H.264 改为非阻塞流水线解码与动态 SPS 匹配**。从关键帧 Annex B SPS 动态提取真实 `avc1.PPCCLL` 档位（修复 1080p Level 4.2 超过原硬编码 Level 3.2 的问题），取消逐帧同步等待，消除 GPU/GStreamer 解码器内部缓冲引起的 800ms 死锁与 PLI 重启风暴，并在停顿时自动切换软件解码或快速回退 JPEG。
+- **修复远程画布十字加号鼠标样式并补全 Windows 远端光标显示**。将交互态远程画布指针由 `cursor: crosshair` 改为正常指针 `cursor: default`；Windows DXGI 与 GDI 采集均支持合成真实系统光标，修复 DXGI 启动首帧丢失、纯光标移动不刷新、HDR/10-bit 显示器黑屏及失败后每 3 秒反复重建设备的抖动。
+- **加固 Linux 静态画面关键帧响应与控制端首帧缓存**。Wayland/X11 在静态画面收到 PLI 时立即基于缓存重编码响应，XWayland 下禁用不可靠的根窗口 `XDamage` 跳过；控制端 `last_video_payload` 仅缓存独立完整帧并在挂载远控窗口时主动请求关键帧。
+
+### 升级说明
+
+- 与 `v0.1.0-Beta.3` 服务端完全兼容，已升级至 `Beta.3` 的服务端无需重复部署，直接升级各端客户端即可恢复流畅画面与正常鼠标指针；常驻在线服务可参阅[在线服务升级指南](https://github.com/luoqingciya/NovaDesk/blob/v0.1.0-Beta.4/docs/presence.md)。
+
 ## [v0.1.0-Beta.3] - 2026-12-25
 
 ### 改进

@@ -43,15 +43,15 @@ test("CLI writes override config file for tauri.conf.json and explicit version o
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "novadesk-msi-test-"));
   try {
     const configPath = path.join(tmpDir, "tauri.conf.json");
-    fs.writeFileSync(configPath, JSON.stringify({ version: "0.1.0-Beta.3" }));
+    fs.writeFileSync(configPath, JSON.stringify({ version: "0.1.0-Beta.4" }));
     const overridePath = path.join(tmpDir, "tauri.msi.tmp.conf.json");
     const stdout = execFileSync(process.execPath, [SCRIPT_PATH, configPath, overridePath], {
       encoding: "utf8",
     }).trim();
 
-    assert.equal(stdout, "override:0.1.0-3");
+    assert.equal(stdout, "override:0.1.0-4");
     const written = JSON.parse(fs.readFileSync(overridePath, "utf8"));
-    assert.deepEqual(written, { version: "0.1.0-3" });
+    assert.deepEqual(written, { version: "0.1.0-4" });
 
     const explicitOut = path.join(tmpDir, "tauri.msi.explicit.conf.json");
     const explicitStdout = execFileSync(
