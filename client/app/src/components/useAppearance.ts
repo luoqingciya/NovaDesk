@@ -28,6 +28,18 @@ export function useAppearance() {
     return () => media?.removeEventListener?.("change", apply);
   }, [theme]);
 
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "novadesk.theme") {
+        setTheme(e.newValue === "light" || e.newValue === "dark" ? e.newValue : "system");
+      } else if (e.key === "novadesk.compact") {
+        setCompact(e.newValue === "true");
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
   return {
     theme, compact,
     changeTheme(next: Theme) {

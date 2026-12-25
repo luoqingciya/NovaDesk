@@ -19,23 +19,26 @@ func TestAllowDesktopWaitOnRecord(t *testing.T) {
 		CallerID:  "ctrl",
 		CalleeID:  "host",
 	})
-	if got := caller.desktop.begin(&pb.DesktopQuery{SessionId: "sess-busy", ProbeId: "p1"}); got != "host" {
-		t.Fatalf("expected caller ticket for host, got %q", got)
+	if got, state := caller.desktop.begin(&pb.DesktopQuery{SessionId: "sess-busy", ProbeId: "p1"}); got != "host" || state != "" {
+		t.Fatalf("expected caller ticket for host, got (%q, %q)", got, state)
 	}
-	if got := callee.desktop.begin(&pb.DesktopQuery{SessionId: "sess-busy", ProbeId: "p2"}); got != "" {
-		t.Fatalf("callee must not receive ticket, got %q", got)
+	if got, state := callee.desktop.begin(&pb.DesktopQuery{SessionId: "sess-busy", ProbeId: "p2"}); got != "" || state != "expired" {
+		t.Fatalf("callee must not receive ticket, got (%q, %q)", got, state)
 	}
 }
 
 func TestDesktopTicket(t *testing.T) {
 	var ticket desktopTicket
 	q := &pb.DesktopQuery{SessionId: "s", ProbeId: "p"}
-	if ticket.begin(q) != "" {
+	if peer, state := ticket.begin(q); peer != "" || state != "expired" {
 		t.Fatal("no prior call")
 	}
 	ticket.allow("s", "peer")
-	if ticket.begin(q) != "peer" || ticket.begin(q) != "" {
-		t.Fatal("rate limit")
+	if peer, _ := ticket.begin(q); peer != "peer" {
+		t.Fatal("first probe should succeed")
+	}
+	if peer, state := ticket.begin(q); peer != "" || state != "waiting" {
+		t.Fatalf("throttled probe should return waiting, got (%q, %q)", peer, state)
 	}
 	if ticket.consume("s", "p", "other") || ticket.consume("old", "p", "peer") || ticket.consume("s", "wrong", "peer") {
 		t.Fatal("wrong binding")
@@ -45,7 +48,7 @@ func TestDesktopTicket(t *testing.T) {
 	}
 	ticket.allow("s", "peer")
 	ticket.until = time.Now().Add(-time.Second)
-	if ticket.begin(q) != "" {
-		t.Fatal("expired")
+	if peer, state := ticket.begin(q); peer != "" || state != "expired" {
+		t.Fatalf("expired ticket should return expired, got (%q, %q)", peer, state)
 	}
 }

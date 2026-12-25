@@ -1,10 +1,12 @@
 package relayws
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -22,6 +24,7 @@ const (
 	writeTimeout        = 10 * time.Second
 	defaultPingInterval = 15 * time.Second
 	defaultPongWait     = 45 * time.Second
+	maxPreAuthPacket    = 64 * 1024       // 64 KiB cap before voucher authentication
 	maxRelayPacket      = 4 * 1024 * 1024 // 4 MiB max opaque ciphertext frame
 )
 
@@ -57,28 +60,38 @@ func (c *relayConn) sendPing() error {
 }
 
 type sessionPair struct {
-	controller *relayConn
-	host       *relayConn
-	readyCh    chan struct{}
-	closed     bool
+	controller   *relayConn
+	host         *relayConn
+	readyCh      chan struct{}
+	bothAuthedCh chan struct{}
+	closedCh     chan struct{}
+	ctrlAuthed   bool
+	hostAuthed   bool
+	closed       bool
 }
 
 type byteLimiter struct {
 	mu         sync.Mutex
 	ratePerSec int64
+	maxBurst   float64
 	tokens     float64
 	lastRefill time.Time
 }
 
 func newByteLimiter(ratePerSec int64) *byteLimiter {
+	maxBurst := float64(ratePerSec)
+	if ratePerSec > 0 && maxBurst < float64(maxRelayPacket) {
+		maxBurst = float64(maxRelayPacket)
+	}
 	return &byteLimiter{
 		ratePerSec: ratePerSec,
-		tokens:     float64(ratePerSec),
+		maxBurst:   maxBurst,
+		tokens:     maxBurst,
 		lastRefill: time.Now(),
 	}
 }
 
-func (b *byteLimiter) wait(done <-chan struct{}, n int) bool {
+func (b *byteLimiter) wait(pairClosed <-chan struct{}, serverStop <-chan struct{}, n int) bool {
 	if b.ratePerSec <= 0 || n <= 0 {
 		return true
 	}
@@ -87,12 +100,13 @@ func (b *byteLimiter) wait(done <-chan struct{}, n int) bool {
 		b.mu.Lock()
 		now := time.Now()
 		elapsed := now.Sub(b.lastRefill).Seconds()
-		b.tokens += elapsed * float64(b.ratePerSec)
-		maxBurst := float64(b.ratePerSec)
-		if b.tokens > maxBurst {
-			b.tokens = maxBurst
+		if elapsed > 0 {
+			b.tokens += elapsed * float64(b.ratePerSec)
+			if b.tokens > b.maxBurst {
+				b.tokens = b.maxBurst
+			}
+			b.lastRefill = now
 		}
-		b.lastRefill = now
 		if b.tokens >= need {
 			b.tokens -= need
 			b.mu.Unlock()
@@ -106,7 +120,10 @@ func (b *byteLimiter) wait(done <-chan struct{}, n int) bool {
 		}
 		timer := time.NewTimer(sleepDur)
 		select {
-		case <-done:
+		case <-pairClosed:
+			timer.Stop()
+			return false
+		case <-serverStop:
 			timer.Stop()
 			return false
 		case <-timer.C:
@@ -127,8 +144,13 @@ type Hub struct {
 	limiter         *httpserver.IPLimiter
 	now             func() time.Time
 
+	stopOnce sync.Once
+	stopCh   chan struct{}
+
+	consumedMu sync.Mutex
+	consumed   map[string]int64
+
 	mu       sync.Mutex
-	consumed map[string]int64
 	sessions map[string]*sessionPair
 
 	upgrader websocket.Upgrader
@@ -160,11 +182,40 @@ func (h *Hub) StartSweeper(ctx context.Context, interval time.Duration) {
 
 func (h *Hub) pruneConsumedVouchers() {
 	nowMs := h.now().UnixMilli()
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.consumedMu.Lock()
+	defer h.consumedMu.Unlock()
 	for k, exp := range h.consumed {
 		if nowMs > exp {
 			delete(h.consumed, k)
+		}
+	}
+}
+
+// CloseAll drains and closes every active or waiting relay session on server shutdown.
+func (h *Hub) CloseAll() {
+	h.stopOnce.Do(func() {
+		close(h.stopCh)
+	})
+	h.mu.Lock()
+	pairs := make([]*sessionPair, 0, len(h.sessions))
+	for id, pair := range h.sessions {
+		if !pair.closed {
+			pair.closed = true
+			closeIfOpen(pair.readyCh)
+			closeIfOpen(pair.bothAuthedCh)
+			closeIfOpen(pair.closedCh)
+		}
+		pairs = append(pairs, pair)
+		delete(h.sessions, id)
+	}
+	h.mu.Unlock()
+
+	for _, pair := range pairs {
+		if pair.controller != nil {
+			_ = pair.controller.ws.Close()
+		}
+		if pair.host != nil {
+			_ = pair.host.ws.Close()
 		}
 	}
 }
@@ -191,11 +242,13 @@ func NewHub(verifyKey ed25519.PublicKey, pairWaitTimeout time.Duration, maxBytes
 		maxBytesPerSec:  maxBytesPerSec,
 		logger:          logger,
 		now:             time.Now,
+		stopCh:          make(chan struct{}),
 		consumed:        make(map[string]int64),
 		sessions:        make(map[string]*sessionPair),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  64 * 1024,
 			WriteBufferSize: 64 * 1024,
+			WriteBufferPool: &sync.Pool{},
 			CheckOrigin:     func(_ *http.Request) bool { return true },
 		},
 	}
@@ -234,7 +287,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.rejectedConns.Add(1)
 		return
 	}
-	ws.SetReadLimit(maxRelayPacket)
+	ws.SetReadLimit(maxPreAuthPacket)
 	h.handleConn(ws)
 }
 
@@ -276,6 +329,7 @@ func (h *Hub) handleConn(ws *websocket.Conn) {
 		return
 	}
 
+	ws.SetReadLimit(maxRelayPacket)
 	conn.role = role
 	pair, pairedNow, err := h.registerPeer(claims.SessionID, conn)
 	if err != nil {
@@ -290,17 +344,28 @@ func (h *Hub) handleConn(ws *websocket.Conn) {
 		defer timer.Stop()
 		select {
 		case <-pair.readyCh:
-		case <-timer.C:
-			_ = conn.sendEnvelope(h.authFail("pair_timeout", "peer did not join relay in time"))
+		case <-h.stopCh:
 			return
+		case <-timer.C:
+			if h.claimPairTimeout(claims.SessionID, pair) {
+				_ = conn.sendEnvelope(h.authFail("pair_timeout", "peer did not join relay in time"))
+				return
+			}
 		}
 	}
 
-	if h.isPairClosed(pair) {
+	peer := h.getPeer(pair, role)
+	if peer == nil {
 		return
 	}
 
 	if err := conn.sendEnvelope(h.authSuccess()); err != nil {
+		return
+	}
+
+	// Two-phase barrier: ensure both peers have transmitted RelayAuthResponse before
+	// either side forwards opaque E2E ciphertext onto the partner's socket.
+	if !h.awaitBothAuthed(pair, role) {
 		return
 	}
 
@@ -326,6 +391,10 @@ func (h *Hub) handleConn(ws *websocket.Conn) {
 			select {
 			case <-done:
 				return
+			case <-pair.closedCh:
+				return
+			case <-h.stopCh:
+				return
 			case <-ticker.C:
 				if err := conn.sendPing(); err != nil {
 					_ = ws.Close()
@@ -335,37 +404,45 @@ func (h *Hub) handleConn(ws *websocket.Conn) {
 		}
 	}()
 	limiter := newByteLimiter(h.maxBytesPerSec)
+	var frameBuf bytes.Buffer
 
 	for {
-		mType, frame, readErr := ws.ReadMessage()
+		mType, reader, readErr := ws.NextReader()
 		if readErr != nil {
 			return
 		}
 		_ = ws.SetReadDeadline(time.Now().Add(pongWait))
 		if mType != websocket.BinaryMessage {
+			_, _ = io.Copy(io.Discard, reader)
 			continue
 		}
-		peer := h.getPeer(pair, role)
-		if peer == nil {
+		frameBuf.Reset()
+		if _, copyErr := io.Copy(&frameBuf, reader); copyErr != nil {
 			return
 		}
-		if !limiter.wait(done, len(frame)) {
+		frame := frameBuf.Bytes()
+		if !limiter.wait(pair.closedCh, h.stopCh, len(frame)) {
 			return
 		}
 		if sendErr := peer.sendBinary(frame); sendErr != nil {
 			return
 		}
 		h.bytesForwarded.Add(uint64(len(frame)))
+		if frameBuf.Cap() > 512*1024 && len(frame) < 64*1024 {
+			frameBuf = bytes.Buffer{}
+		}
 	}
 }
 
 func (h *Hub) markVoucherConsumed(tokenID string, expiresAtMs int64) bool {
-	nowMs := h.now().UnixMilli()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for k, exp := range h.consumed {
-		if nowMs > exp {
-			delete(h.consumed, k)
+	h.consumedMu.Lock()
+	defer h.consumedMu.Unlock()
+	if len(h.consumed) > 16384 {
+		nowMs := h.now().UnixMilli()
+		for k, exp := range h.consumed {
+			if nowMs > exp {
+				delete(h.consumed, k)
+			}
 		}
 	}
 	if _, exists := h.consumed[tokenID]; exists {
@@ -380,8 +457,15 @@ func (h *Hub) registerPeer(sessionID string, conn *relayConn) (*sessionPair, boo
 	defer h.mu.Unlock()
 	pair, exists := h.sessions[sessionID]
 	if !exists {
-		pair = &sessionPair{readyCh: make(chan struct{})}
+		pair = &sessionPair{
+			readyCh:      make(chan struct{}),
+			bothAuthedCh: make(chan struct{}),
+			closedCh:     make(chan struct{}),
+		}
 		h.sessions[sessionID] = pair
+	}
+	if pair.closed {
+		return nil, false, errors.New("relay session already closed")
 	}
 	switch conn.role {
 	case domain.RoleController:
@@ -400,13 +484,62 @@ func (h *Hub) registerPeer(sessionID string, conn *relayConn) (*sessionPair, boo
 
 	pairedNow := pair.controller != nil && pair.host != nil
 	if pairedNow {
-		select {
-		case <-pair.readyCh:
-		default:
-			close(pair.readyCh)
-		}
+		closeIfOpen(pair.readyCh)
 	}
 	return pair, pairedNow, nil
+}
+
+// claimPairTimeout atomically closes an unpaired session on timeout.
+// Returns false if the partner actually arrived before the lock was acquired.
+func (h *Hub) claimPairTimeout(sessionID string, pair *sessionPair) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if pair.closed {
+		return false
+	}
+	if pair.controller != nil && pair.host != nil {
+		return false
+	}
+	pair.closed = true
+	if cur, ok := h.sessions[sessionID]; ok && cur == pair {
+		delete(h.sessions, sessionID)
+	}
+	closeIfOpen(pair.readyCh)
+	closeIfOpen(pair.bothAuthedCh)
+	closeIfOpen(pair.closedCh)
+	return true
+}
+
+func (h *Hub) awaitBothAuthed(pair *sessionPair, role domain.RelayRole) bool {
+	h.mu.Lock()
+	if pair.closed {
+		h.mu.Unlock()
+		return false
+	}
+	if role == domain.RoleController {
+		pair.ctrlAuthed = true
+	} else {
+		pair.hostAuthed = true
+	}
+	if pair.ctrlAuthed && pair.hostAuthed {
+		closeIfOpen(pair.bothAuthedCh)
+		h.mu.Unlock()
+		return true
+	}
+	h.mu.Unlock()
+
+	timer := time.NewTimer(h.pairWaitTimeout)
+	defer timer.Stop()
+	select {
+	case <-pair.bothAuthedCh:
+		return !h.isPairClosed(pair)
+	case <-pair.closedCh:
+		return false
+	case <-h.stopCh:
+		return false
+	case <-timer.C:
+		return false
+	}
 }
 
 func (h *Hub) getPeer(pair *sessionPair, selfRole domain.RelayRole) *relayConn {
@@ -428,11 +561,9 @@ func (h *Hub) cleanupSession(sessionID string, pair *sessionPair) {
 		if cur, ok := h.sessions[sessionID]; ok && cur == pair {
 			delete(h.sessions, sessionID)
 		}
-		select {
-		case <-pair.readyCh:
-		default:
-			close(pair.readyCh)
-		}
+		closeIfOpen(pair.readyCh)
+		closeIfOpen(pair.bothAuthedCh)
+		closeIfOpen(pair.closedCh)
 	}
 	ctrl := pair.controller
 	host := pair.host
@@ -443,6 +574,14 @@ func (h *Hub) cleanupSession(sessionID string, pair *sessionPair) {
 	}
 	if host != nil {
 		_ = host.ws.Close()
+	}
+}
+
+func closeIfOpen(ch chan struct{}) {
+	select {
+	case <-ch:
+	default:
+		close(ch)
 	}
 }
 

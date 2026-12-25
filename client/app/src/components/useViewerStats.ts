@@ -18,7 +18,7 @@ export function useViewerStats(elapsedMs: number) {
   const batch = useRef({ ...counters(), width: 0, height: 0, codec: "JPEG", target: 0, tier: 0 });
   const [sample, setSample] = useState({
     capture: 0, encode: 0, render: 0, delivery: null as number | null, total: null as number | null,
-    codec: "JPEG", target: 0, tier: 0,
+    codec: "JPEG", target: 0, tier: 0, stale: false, hasTiming: false,
     time: clock(Math.floor(elapsedMs / 1000)), fps: 0, kbps: 0, decode: 0, width: 0, height: 0,
   });
   const onFrame = useCallback((frame: VideoFrameMessage, decodeMs: number, renderMs: number) => {
@@ -52,18 +52,23 @@ export function useViewerStats(elapsedMs: number) {
       const period = Math.max(1, now - last);
       last = now;
       const b = batch.current;
-      setSample({
+      const active = b.frames > 0;
+      setSample(prev => ({
         time: clock(Math.max(0, Math.floor((Date.now() - start) / 1000))),
         width: b.width,
         height: b.height,
         fps: Math.round(b.frames * 1000 / period),
         kbps: Math.round(b.bytes * 8 / period),
         codec: b.codec, target: b.target, tier: b.tier,
-        capture: average(b.capture, b.frames), encode: average(b.encode, b.frames),
-        decode: average(b.decode, b.frames), render: average(b.render, b.frames),
-        delivery: b.timed ? average(b.delivery, b.timed) : null,
-        total: b.timed ? average(b.total, b.timed) : null,
-      });
+        stale: !active && prev.hasTiming,
+        hasTiming: active || prev.hasTiming,
+        capture: active ? average(b.capture, b.frames) : prev.capture,
+        encode: active ? average(b.encode, b.frames) : prev.encode,
+        decode: active ? average(b.decode, b.frames) : prev.decode,
+        render: active ? average(b.render, b.frames) : prev.render,
+        delivery: b.timed ? average(b.delivery, b.timed) : prev.delivery,
+        total: b.timed ? average(b.total, b.timed) : prev.total,
+      }));
       Object.assign(b, counters());
     }, 1000);
     return () => window.clearInterval(timer);

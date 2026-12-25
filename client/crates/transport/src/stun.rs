@@ -119,13 +119,18 @@ pub async fn discover_reflexive_addr(
     stun_server: &str,
     timeout: Duration,
 ) -> Result<SocketAddr, TransportError> {
+    let deadline = Instant::now() + timeout;
     let local_is_v6 = socket
         .local_addr()
         .map_err(|e| TransportError::DirectFailed(format!("stun local_addr failed: {e}")))?
         .is_ipv6();
 
+    let dns_rem = deadline.saturating_duration_since(Instant::now());
+    if dns_rem.is_zero() {
+        return Err(TransportError::Timeout);
+    }
     let resolved: Vec<SocketAddr> =
-        tokio::time::timeout(timeout, tokio::net::lookup_host(stun_server))
+        tokio::time::timeout(dns_rem, tokio::net::lookup_host(stun_server))
             .await
             .map_err(|_| TransportError::Timeout)?
             .map_err(|e| TransportError::DirectFailed(format!("stun dns lookup failed: {e}")))?
@@ -140,7 +145,6 @@ pub async fn discover_reflexive_addr(
     OsRng.fill_bytes(&mut tx_id);
     let req = build_binding_request(tx_id);
 
-    let deadline = Instant::now() + timeout;
     let retransmit_step = (timeout / 3).max(Duration::from_millis(80));
     let mut recv_buf = [0u8; 1500];
 
@@ -162,6 +166,7 @@ pub async fn discover_reflexive_addr(
                         return Ok(mapped);
                     }
                 }
+                Ok(Err(e)) if crate::udp_punch::is_transient_udp_err(&e) => continue,
                 Ok(Err(e)) => {
                     return Err(TransportError::DirectFailed(format!(
                         "stun recv failed: {e}"
@@ -177,6 +182,7 @@ pub async fn discover_reflexive_addr(
 
 /// Probes all STUN servers concurrently on the same bound socket and returns
 /// the first valid reflexive address before `timeout` expires.
+/// Sends probes immediately as each DNS lookup resolves without blocking on slow/dead entries.
 pub async fn discover_reflexive_from_any(
     socket: &UdpSocket,
     stun_servers: &[String],
@@ -188,12 +194,15 @@ pub async fn discover_reflexive_from_any(
     let local_is_v6 = socket.local_addr().ok()?.is_ipv6();
     let deadline = Instant::now() + timeout;
 
-    let resolve_budget = (timeout / 2).max(Duration::from_millis(120)).min(timeout);
     let mut resolve_set = JoinSet::new();
     for server in stun_servers {
         let srv = server.clone();
         resolve_set.spawn(async move {
-            tokio::time::timeout(resolve_budget, tokio::net::lookup_host(srv))
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            tokio::time::timeout(rem, tokio::net::lookup_host(srv))
                 .await
                 .ok()?
                 .ok()
@@ -206,51 +215,57 @@ pub async fn discover_reflexive_from_any(
 
     let mut seen = HashSet::new();
     let mut targets: Vec<(SocketAddr, [u8; 12], [u8; STUN_HEADER_LEN])> = Vec::new();
-    while let Some(res) = resolve_set.join_next().await {
-        if let Ok(Some(addrs)) = res {
-            for addr in addrs {
-                if seen.insert(addr) {
-                    let mut tx_id = [0u8; 12];
-                    OsRng.fill_bytes(&mut tx_id);
-                    let req = build_binding_request(tx_id);
-                    targets.push((addr, tx_id, req));
-                }
-            }
-        }
-        if !targets.is_empty() && Instant::now() >= deadline {
+    let mut retransmit = tokio::time::interval(Duration::from_millis(120));
+    retransmit.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut recv_buf = [0u8; 1500];
+
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
             break;
         }
-    }
-    if targets.is_empty() {
-        return None;
-    }
-
-    let retransmit_step = Duration::from_millis(120);
-    let mut recv_buf = [0u8; 1500];
-    while Instant::now() < deadline {
-        for (addr, _, req) in &targets {
-            let _ = socket.send_to(req, *addr).await;
+        if resolve_set.is_empty() && targets.is_empty() {
+            break;
         }
-        let step_deadline = (Instant::now() + retransmit_step).min(deadline);
-        loop {
-            let rem = step_deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
+        tokio::select! {
+            resolved = resolve_set.join_next(), if !resolve_set.is_empty() => {
+                if let Some(Ok(Some(addrs))) = resolved {
+                    for addr in addrs {
+                        if seen.insert(addr) {
+                            let mut tx_id = [0u8; 12];
+                            OsRng.fill_bytes(&mut tx_id);
+                            let req = build_binding_request(tx_id);
+                            let _ = socket.send_to(&req, addr).await;
+                            targets.push((addr, tx_id, req));
+                        }
+                    }
+                }
             }
-            match tokio::time::timeout(rem, socket.recv_from(&mut recv_buf)).await {
-                Ok(Ok((n, from))) => {
-                    for (addr, tx_id, _) in &targets {
-                        if *addr == from {
-                            if let Some(mapped) = parse_binding_response(&recv_buf[..n], tx_id) {
-                                if !mapped.ip().is_unspecified() && mapped.port() > 0 {
-                                    return Some(mapped);
+            _ = retransmit.tick(), if !targets.is_empty() => {
+                for (addr, _, req) in &targets {
+                    let _ = socket.send_to(req, *addr).await;
+                }
+            }
+            recv_res = tokio::time::timeout(rem, socket.recv_from(&mut recv_buf)), if !targets.is_empty() => {
+                match recv_res {
+                    Ok(Ok((n, from))) => {
+                        for (addr, tx_id, _) in &targets {
+                            if *addr == from {
+                                if let Some(mapped) = parse_binding_response(&recv_buf[..n], tx_id) {
+                                    if !mapped.ip().is_unspecified() && mapped.port() > 0 {
+                                        return Some(mapped);
+                                    }
                                 }
                             }
                         }
                     }
+                    Ok(Err(e)) if crate::udp_punch::is_transient_udp_err(&e) => continue,
+                    Ok(Err(_)) => return None,
+                    Err(_) => break,
                 }
-                Ok(Err(_)) => return None,
-                Err(_) => break,
+            }
+            _ = tokio::time::sleep(rem), if targets.is_empty() => {
+                break;
             }
         }
     }

@@ -66,16 +66,20 @@ const WORKLET_CODE = `
 class NovaDeskPcmRing extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.cap = 16384;
+    this.cap = Math.max(16384, Math.ceil(sampleRate * 0.5));
     this.ring = new Float32Array(this.cap);
     this.read = 0;
     this.write = 0;
     this.count = 0;
     this.priming = true;
     this.lastOut = 0;
-    this.prefill = Math.min(4096, Math.max(512, Math.round(sampleRate * 0.04)));
-    this.target = Math.min(4800, Math.max(1024, Math.round(sampleRate * 0.05)));
-    this.maxBuf = Math.min(12288, Math.max(2048, Math.round(sampleRate * 0.14)));
+    this.resampPos = 0;
+    this.prevSample = 0;
+    this.hasPrev = false;
+    this.lastInRate = 0;
+    this.prefill = Math.min(Math.floor(this.cap * 0.25), Math.max(512, Math.round(sampleRate * 0.04)));
+    this.target = Math.min(Math.floor(this.cap * 0.35), Math.max(1024, Math.round(sampleRate * 0.05)));
+    this.maxBuf = Math.min(Math.floor(this.cap * 0.8), Math.max(2048, Math.round(sampleRate * 0.14)));
     this.port.onmessage = (e) => {
       const msg = e.data;
       const raw = msg instanceof Float32Array ? msg : msg?.samples;
@@ -83,18 +87,47 @@ class NovaDeskPcmRing extends AudioWorkletProcessor {
       const inRate = typeof msg?.rate === "number" && msg.rate > 0 ? msg.rate : sampleRate;
       let src = raw;
       if (inRate !== sampleRate) {
-        const outLen = Math.max(1, Math.round((raw.length * sampleRate) / inRate));
-        const resampled = new Float32Array(outLen);
-        const step = (raw.length - 1) / Math.max(1, outLen - 1);
-        for (let i = 0; i < outLen; i++) {
-          const pos = i * step;
-          const idx = Math.floor(pos);
-          const frac = pos - idx;
-          const s0 = raw[idx];
-          const s1 = idx + 1 < raw.length ? raw[idx + 1] : s0;
-          resampled[i] = s0 + (s1 - s0) * frac;
+        // Continuous-phase linear resampler eliminates 50 Hz block-boundary buzz.
+        if (this.lastInRate !== inRate) {
+          this.lastInRate = inRate;
+          this.resampPos = 0;
+          this.prevSample = raw[0];
+          this.hasPrev = true;
         }
-        src = resampled;
+        const step = inRate / sampleRate;
+        const maxOut = Math.ceil((raw.length + 2) / step) + 2;
+        const out = new Float32Array(maxOut);
+        let written = 0;
+        let pos = this.resampPos;
+        const len = raw.length;
+        while (pos < len) {
+          let s0;
+          let s1;
+          let frac;
+          if (pos < 0) {
+            s0 = this.hasPrev ? this.prevSample : raw[0];
+            s1 = raw[0];
+            frac = pos + 1;
+          } else {
+            const idx = Math.floor(pos);
+            frac = pos - idx;
+            s0 = raw[idx];
+            s1 = idx + 1 < len ? raw[idx + 1] : s0;
+          }
+          if (written < maxOut) {
+            out[written++] = s0 + (s1 - s0) * frac;
+          }
+          pos += step;
+        }
+        this.resampPos = pos - len;
+        this.prevSample = raw[len - 1];
+        this.hasPrev = true;
+        src = out.subarray(0, written);
+      } else {
+        this.lastInRate = inRate;
+        this.resampPos = 0;
+        this.prevSample = raw[raw.length - 1];
+        this.hasPrev = true;
       }
       // Trim only the oldest excess down to target depth instead of dropping the whole buffer.
       if (this.count + src.length > this.maxBuf) {
@@ -136,10 +169,13 @@ class NovaDeskPcmRing extends AudioWorkletProcessor {
 registerProcessor("novadesk-pcm-ring", NovaDeskPcmRing);
 `;
 
-export function playback(ctx: AudioContext) {
+export type PlaybackHandler = ((bytes: Uint8Array) => void) & { dispose: () => void };
+
+export function playback(ctx: AudioContext): PlaybackHandler {
   let next = 0;
   let workletNode: AudioWorkletNode | null = null;
   let workletReady = false;
+  let disposed = false;
 
   if (
     typeof AudioWorkletNode !== "undefined" &&
@@ -153,7 +189,7 @@ export function playback(ctx: AudioContext) {
       .addModule(url)
       .then(() => {
         URL.revokeObjectURL(url);
-        if (ctx.state === "closed") return;
+        if (disposed || ctx.state === "closed") return;
         const node = new AudioWorkletNode(ctx, "novadesk-pcm-ring");
         node.connect(ctx.destination);
         workletNode = node;
@@ -164,7 +200,12 @@ export function playback(ctx: AudioContext) {
       });
   }
 
-  return (bytes: Uint8Array) => {
+  const handler = ((bytes: Uint8Array) => {
+    if (disposed || ctx.state === "closed") return;
+    if (ctx.state === "suspended") {
+      void ctx.resume?.().catch(() => {});
+      return;
+    }
     if (ctx.state !== "running") return;
     const pcm = decodeAudioBlock(bytes);
     if (!pcm) return;
@@ -183,5 +224,21 @@ export function playback(ctx: AudioContext) {
     if (next < ctx.currentTime + 0.002) next = ctx.currentTime + 0.04;
     source.start(next);
     next += buffer.duration;
+  }) as PlaybackHandler;
+
+  handler.dispose = () => {
+    disposed = true;
+    workletReady = false;
+    if (workletNode) {
+      try {
+        workletNode.port.onmessage = null;
+        workletNode.disconnect();
+      } catch {
+        // Ignore disconnect errors on closing context
+      }
+      workletNode = null;
+    }
   };
+
+  return handler;
 }

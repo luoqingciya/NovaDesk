@@ -44,4 +44,28 @@ describe("mobile viewport", () => {
     touch.update("touchcancel", [], 120, rect, 1, send);
     expect(send).toHaveBeenLastCalledWith({ kind: "pointer_button", button: "left", pressed: false });
   });
+
+  it("anchors unclamped pinch-zoom exactly under the finger midpoint", () => {
+    const touch = new TouchViewport();
+    const send = vi.fn();
+    // Midpoint at x=125 -> remote normalized x = 125 / 200 = 0.625.
+    touch.update("touchstart", [{ x: 100, y: 100 }, { x: 150, y: 100 }], 0, rect, 1, send);
+    // Spread 2x symmetrically around x=125 -> zoom = 2, dw = 400.
+    touch.update("touchmove", [{ x: 75, y: 100 }, { x: 175, y: 100 }], 30, rect, 1, send);
+    expect(touch.zoom).toBe(2);
+    const scaled = { dx: -100, dy: 0, dw: 400, dh: 200 };
+    touch.position(scaled);
+    // Remote x=0.625 must land at scaled.dx + 0.625 * 400 = 125 => scaled.dx = -125.
+    expect(scaled.dx).toBe(-125);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("maps parallel two-finger swipes at 1x zoom to remote scroll events", () => {
+    const touch = new TouchViewport();
+    const send = vi.fn();
+    touch.update("touchstart", [{ x: 80, y: 100 }, { x: 120, y: 100 }], 0, rect, 1, send);
+    touch.update("touchmove", [{ x: 80, y: 130 }, { x: 120, y: 130 }], 20, rect, 1, send);
+    expect(touch.zoom).toBeUndefined();
+    expect(send.mock.calls.flat()).toEqual([{ kind: "pointer_scroll", dx: 0, dy: 1 }]);
+  });
 });

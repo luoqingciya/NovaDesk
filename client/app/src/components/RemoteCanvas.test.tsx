@@ -1,7 +1,8 @@
 import { displayRegion, sourceRect, type Geometry } from "./displayRegion";
 import { act, fireEvent, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { createTestBridge, decodeVideoFrameBuffer } from "../api/clientBridge";
+import { createTestBridge, decodeVideoFrameBuffer, normalizeTestSignalUrl } from "../api/clientBridge";
+import { keyboardEventToVk } from "../utils/keyMap";
 import { RemoteCanvas } from "./RemoteCanvas";
 
 afterEach(() => {
@@ -132,4 +133,32 @@ it("never requests desynchronized canvas 2d contexts that freeze WebView2/Waylan
     const opts = call[1] as CanvasRenderingContext2DSettings | undefined;
     expect(opts?.desynchronized).not.toBe(true);
   }
+});
+
+it("maps extended keys, NumLock-aware numpad keys, and releases stuck keys on Meta keyup", async () => {
+  expect(keyboardEventToVk("PrintScreen", "PrintScreen")).toBe(0x2c);
+  expect(keyboardEventToVk("NumLock", "NumLock")).toBe(0x90);
+  expect(keyboardEventToVk("NumpadAdd", "+")).toBe(0x6b);
+  expect(keyboardEventToVk("Numpad8", "8")).toBe(0x68);
+  expect(keyboardEventToVk("Numpad8", "ArrowUp")).toBe(0x26);
+  expect(keyboardEventToVk("NumpadDecimal", ".")).toBe(0x6e);
+  expect(keyboardEventToVk("NumpadDecimal", "Delete")).toBe(0x2e);
+  expect(normalizeTestSignalUrl("::1")).toBe("ws://[::1]:18081/ws/v1");
+  expect(normalizeTestSignalUrl("fe80::1")).toBe("ws://[fe80::1]:18081/ws/v1");
+
+  const { h, canvas } = await setup();
+  // IME Process events must not emit raw virtual keys
+  fireEvent.keyDown(canvas, { code: "KeyA", key: "Process", keyCode: 229 });
+  expect(h.sentInputs).toHaveLength(0);
+
+  // Meta+C where OS swallows KeyC keyup -> releasing Meta releases KeyC cleanly
+  fireEvent.keyDown(canvas, { code: "MetaLeft", key: "Meta" });
+  fireEvent.keyDown(canvas, { code: "KeyC", key: "c" });
+  fireEvent.keyUp(canvas, { code: "MetaLeft", key: "Meta" });
+  expect(h.sentInputs).toEqual([
+    { kind: "key", code: 0x5b, pressed: true },
+    { kind: "key", code: 0x43, pressed: true },
+    { kind: "key", code: 0x5b, pressed: false },
+    { kind: "key", code: 0x43, pressed: false },
+  ]);
 });

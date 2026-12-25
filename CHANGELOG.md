@@ -4,6 +4,24 @@
 
 ## [未发布]
 
+## [v0.1.0-Beta.5] - 2026-12-26
+
+### 修复
+
+- **根治桌面端视频冻结的协议魔数冲突与解帧竞态**。将桌面文件传输协议魔数由 `NDS1` 调整为 `NDF1` 并新增 `stream::is_video_packet()` 严格守卫，彻底消除控制端误吞扩展视频帧导致画面锁死的问题；WebCodecs H.264 解码器引入单调 `epoch` 隔离切流残帧，区分静止桌面单缓冲帧与初始硬件解码卡死，避免静止屏误回退 JPEG；画布切流增加代次校验防止异步 JPEG 覆盖较新的 H.264 `VideoFrame`。
+- **修复音频跨采样率接缝杂音与传输层边界隐患**。客户端 `AudioWorklet` 改用跨块连续相位重采样并按采样率动态扩容环形缓冲，消除 48kHz ↔ 44.1kHz 50Hz 接缝杂音，被控端音频编码跨帧保持 IMA-ADPCM `step_index` 连续并支持 WASAPI I16/I32；E2E 通道防重放窗口扩展至 2048 包、校验 X25519 弱贡献值并在 Ed25519 验签通过后再落盘 TOFU；UDP 打洞补齐 Express 通道保序重组、Windows `SIO_UDP_CONNRESET` 防护与跨网 ARQ/AIMD 参数调优，修复信令断线 CPU 忙等。
+- **修复 FFmpeg 硬件管道死锁与多平台键鼠/采集细节**。FFmpeg 硬件编码拆分独立 stdin 写入线程消除大帧阻塞，跨网自适应码率改为基线超额 RTT 判定避免稳定跨网误降档；Windows 启用 Per-Monitor V2 DPI 感知、`held_keys`/`held_buttons` 完整释放、`MapVirtualKeyW` 扫描码、双向滚轮、HiDPI 光标合成、`CAPTUREBLT`+`GdiFlush` 与 DXGI 首帧零退避；Linux X11 新增 XFixes 光标合成与静止桌面光标单帧刷新、修复 SysV SHM 泄漏，Wayland 优化 GStreamer 管线（`videorate drop-only=true max-rate=60`）、加固 Portal 关闭与 token 原子写入，并补齐 logind 断线重连。
+
+### 改进
+
+- **远程画布、键鼠与触控交互体验全面打磨**。修复 HiDPI 下 `100% 原始` 缩放的真实 1:1 物理像素显示，新增桌面缩放溢出平移（只读模式直接拖拽 / 控制模式 `Ctrl+Alt+拖拽`）、原生非被动滚轮监听、黑边点击防误触、IME 组合态保护、`Meta+Key` 抬键防卡键及断流刷新提示；补齐 `PrintScreen`/`NumLock`/`F13–F24` 与 NumLock 感知小键盘；修正移动端双指缩放锚点并新增双指平行滚轮。
+- **桌面全屏悬浮工具栏、快捷截屏与跨窗口体验统一**。桌面全屏模式自动折叠顶栏为顶部悬浮隐藏工具栏，支持 `Ctrl+Alt+F` 全屏、`Ctrl+Alt+O` 性能浮窗、`Ctrl+Alt+S` 远程截屏，不再劫持 `Ctrl+Shift+Esc` 与画布内 `Esc`；优化静态帧 HUD 防跳动、修复移动端最小化预览截屏、补齐纯图标按钮无障碍 `aria-label`、新增 `ErrorBoundary` 及跨窗口外观/语言与活动显示器同步。
+- **服务端高并发安全加固与部署收口**。中继服务修复 `byteLimiter` 大帧卡死并引入双向鉴权屏障（防止密文抢跑 `RelayAuthResponse`）、鉴权前 64 KiB 限流、写缓冲池复用与优雅关闭；信令服务补充预注册超时、连接归属校验、会话串行锁、60s 呼叫上限与 `SessionEnd` 去重；限流器支持可信代理 `NOVADESK_TRUSTED_PROXIES` 与 IPv6 `/64` 聚合，STUN 改为零分配响应，Caddyfile 收窄至必要路径、Compose 添加日志轮转与非 root UID `10001` 目录权限。
+
+### 升级说明
+
+- 本版本包含服务端安全与中继并发加固以及桌面端文件传输协议魔数修复（`NDS1` → `NDF1`），建议同步升级服务端与各端客户端至 `v0.1.0-Beta.5`；常驻在线服务可参阅[在线服务升级指南](https://github.com/luoqingciya/NovaDesk/blob/v0.1.0-Beta.5/docs/presence.md)。
+
 ## [v0.1.0-Beta.4] - 2026-12-25
 
 ### 修复

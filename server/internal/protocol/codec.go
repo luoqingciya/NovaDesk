@@ -59,8 +59,8 @@ func ValidateEnvelope(env *protocolv1.Envelope) error {
 	if env.ProtocolVersion != ProtocolVersionV1 {
 		return fmt.Errorf("%w: %d", ErrUnsupportedVersion, env.ProtocolVersion)
 	}
-	if strings.TrimSpace(env.MessageId) == "" {
-		return fmt.Errorf("%w: message_id must not be empty", ErrInvalidField)
+	if strings.TrimSpace(env.MessageId) == "" || len(env.MessageId) > 128 {
+		return fmt.Errorf("%w: message_id must be 1..128 bytes", ErrInvalidField)
 	}
 	if env.Payload == nil {
 		return ErrMissingPayload
@@ -138,8 +138,8 @@ func ValidateEnvelope(env *protocolv1.Envelope) error {
 				return fmt.Errorf("%w: accepted call must specify granted_scope", ErrInvalidField)
 			}
 		case protocolv1.CallDecision_CALL_DECISION_ACCEPT_CONTROL:
-			if resp.GrantedScope == protocolv1.SessionScope_SESSION_SCOPE_UNSPECIFIED {
-				return fmt.Errorf("%w: accepted call must specify granted_scope", ErrInvalidField)
+			if resp.GrantedScope != protocolv1.SessionScope_SESSION_SCOPE_CONTROL {
+				return fmt.Errorf("%w: accept_control must grant control scope", ErrInvalidField)
 			}
 		default:
 			return fmt.Errorf("%w: unknown decision", ErrInvalidField)

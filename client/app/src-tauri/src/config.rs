@@ -87,24 +87,34 @@ impl Default for PersistedConfig {
 impl PersistedConfig {
     pub fn load_or_create(path: PathBuf) -> (Self, Option<PathBuf>) {
         if path.exists() {
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(mut cfg) = serde_json::from_str::<PersistedConfig>(&raw) {
-                    if DeviceId::new(&cfg.device_id).is_err() {
-                        cfg.device_id = generate_numeric_device_id();
+            match std::fs::read_to_string(&path) {
+                Ok(raw) => {
+                    if let Ok(mut cfg) = serde_json::from_str::<PersistedConfig>(&raw) {
+                        if DeviceId::new(&cfg.device_id).is_err() {
+                            cfg.device_id = generate_numeric_device_id();
+                        }
+                        if decode_seed(&cfg.keypair_seed_hex).is_none() {
+                            cfg.keypair_seed_hex =
+                                encode_hex(&DeviceKeypair::generate().seed_bytes());
+                        }
+                        if cfg.signal_url.trim().is_empty() {
+                            cfg.signal_url = DEFAULT_SIGNAL_URL.to_string();
+                        }
+                        if cfg!(target_os = "android") {
+                            cfg.close_to_tray = false;
+                            cfg.start_minimized = false;
+                            cfg.one_time_password_enabled = false;
+                        }
+                        let _ = save_atomic(&path, &cfg);
+                        return (cfg, Some(path));
                     }
-                    if decode_seed(&cfg.keypair_seed_hex).is_none() {
-                        cfg.keypair_seed_hex = encode_hex(&DeviceKeypair::generate().seed_bytes());
-                    }
-                    if cfg.signal_url.trim().is_empty() {
-                        cfg.signal_url = DEFAULT_SIGNAL_URL.to_string();
-                    }
-                    if cfg!(target_os = "android") {
-                        cfg.close_to_tray = false;
-                        cfg.start_minimized = false;
-                        cfg.one_time_password_enabled = false;
-                    }
-                    let _ = save_atomic(&path, &cfg);
-                    return (cfg, Some(path));
+                    // Preserve corrupt config file before regenerating a fresh identity.
+                    let backup = path.with_extension("json.corrupt");
+                    let _ = std::fs::rename(&path, &backup);
+                }
+                Err(_) => {
+                    let backup = path.with_extension("json.unreadable");
+                    let _ = std::fs::rename(&path, &backup);
                 }
             }
         }
@@ -234,18 +244,37 @@ impl PersistedConfig {
 }
 
 fn save_atomic(path: &Path, cfg: &PersistedConfig) -> Result<(), String> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, format!("{json}\n")).map_err(|e| e.to_string())?;
+    let suffix = OsRng.next_u64();
+    let tmp = path.with_extension(format!("json.{suffix:016x}.tmp"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
+    if let Err(err) = file.write_all(format!("{json}\n").as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    let _ = file.sync_all();
+    drop(file);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
 }
 
 pub fn generate_numeric_device_id() -> String {

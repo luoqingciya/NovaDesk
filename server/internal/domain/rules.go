@@ -139,14 +139,14 @@ func (s *SessionRecord) ApplyDecision(decision CallDecision, granted SessionScop
 		s.GrantedScope = ScopeViewOnly
 		return nil
 	case DecisionAcceptControl:
-		if s.RequestedScope == ScopeViewOnly && granted == ScopeControl {
+		if granted == ScopeViewOnly {
+			return ErrInvalidDecision
+		}
+		if s.RequestedScope == ScopeViewOnly {
 			return ErrScopeEscalation
 		}
-		if granted == ScopeUnspecified {
-			granted = s.RequestedScope
-		}
 		s.Status = StatusActive
-		s.GrantedScope = granted
+		s.GrantedScope = ScopeControl
 		return nil
 	default:
 		return ErrInvalidDecision

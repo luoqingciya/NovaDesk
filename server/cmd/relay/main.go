@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -28,13 +29,14 @@ func main() {
 		return
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: config.ParseLogLevel(cfg.LogLevel)}))
 	verifyKey, err := config.LoadVerifyKey(cfg.VoucherVerifyKeyHex, cfg.VoucherVerifyKeyFile)
 	if err != nil {
 		logger.Warn("relay voucher verify key not configured; /ws/relay/v1 will reject until configured", "error", err)
 	}
 	voucherKeyFingerprint := config.KeyFingerprint(verifyKey)
-	limiter := httpserver.NewIPLimiter(cfg.MaxConnsPerIP, cfg.RateLimitPerSec)
+	limiter := httpserver.NewIPLimiter(cfg.MaxConnsPerIP, cfg.RateLimitPerSec).
+		WithTrustedProxies(cfg.TrustedProxies)
 	hub := relayws.NewHub(verifyKey, cfg.PairWaitTimeout, cfg.RelayMaxBytesPerSec, logger).
 		WithProtection(limiter, cfg.AllowedOrigins)
 
@@ -67,7 +69,10 @@ func main() {
 				"# HELP novadesk_ws_connections_rejected_total Total rejected WebSocket connections.\n# TYPE novadesk_ws_connections_rejected_total counter\nnovadesk_ws_connections_rejected_total{service=\"relay\"} %d",
 			active, waiting, forwarded, rejected,
 		)
-	}).WithTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
+	}).WithTLS(cfg.TLSCertFile, cfg.TLSKeyFile).WithOnShutdown(hub.CloseAll)
+	if len(verifyKey) != ed25519.PublicKeySize {
+		srv.SetReady(false)
+	}
 	srv.Handle("/ws/relay/v1", hub)
 
 	if err := srv.Run(ctx, cfg.ShutdownTimeout); err != nil {

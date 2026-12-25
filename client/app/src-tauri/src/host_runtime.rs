@@ -53,7 +53,7 @@ pub enum LiveHostRuntime {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[derive(Default)]
 struct FrameCache {
-    last: Option<(Arc<RawFrame>, crate::stream::Profile, Instant)>,
+    last: Option<(Arc<RawFrame>, crate::stream::Profile, bool, Instant)>,
     encoder: crate::hardware::HardwareEncoder,
     jpeg_scratch: JpegEncodeScratch,
     last_was_h264: bool,
@@ -71,11 +71,13 @@ impl FrameCache {
         }
     }
 
-    fn needs_refresh(&self, profile: crate::stream::Profile) -> bool {
-        let Some((_, old, sent)) = &self.last else {
+    fn needs_refresh(&self, profile: crate::stream::Profile, host_cropped: bool) -> bool {
+        let Some((_, old, old_cropped, sent)) = &self.last else {
             return true;
         };
-        *old != profile || sent.elapsed() >= Self::refresh_interval(profile)
+        *old != profile
+            || *old_cropped != host_cropped
+            || sent.elapsed() >= Self::refresh_interval(profile)
     }
 
     #[cfg(test)]
@@ -97,9 +99,13 @@ impl FrameCache {
         host_cropped: bool,
         force_keyframe: bool,
     ) -> Result<Option<EncodedPacket>, String> {
-        let Some((prev, _, _)) = &self.last else {
+        let Some((prev, old_profile, old_cropped, _)) = &self.last else {
             return Ok(None);
         };
+        // Never re-emit a stale frame captured for a different monitor or crop state.
+        if old_profile.monitor_id != profile.monitor_id || *old_cropped != host_cropped {
+            return Ok(None);
+        }
         let frame = Arc::clone(prev);
         self.encode_arc(frame, profile, start, host_cropped, force_keyframe, true)
     }
@@ -112,14 +118,17 @@ impl FrameCache {
         host_cropped: bool,
         force_keyframe: bool,
     ) -> Result<Option<EncodedPacket>, String> {
-        let profile_changed = self.last.as_ref().is_none_or(|(_, old, _)| *old != profile);
+        let profile_changed = self
+            .last
+            .as_ref()
+            .is_none_or(|(_, old, old_cropped, _)| *old != profile || *old_cropped != host_cropped);
         let refresh_due = self
             .last
             .as_ref()
-            .is_none_or(|(_, _, sent)| sent.elapsed() >= Self::refresh_interval(profile));
+            .is_none_or(|(_, _, _, sent)| sent.elapsed() >= Self::refresh_interval(profile));
 
         if !force_keyframe && !profile_changed && !refresh_due {
-            if let Some((prev, _, _)) = &self.last {
+            if let Some((prev, _, _, _)) = &self.last {
                 if prev.width == frame.width
                     && prev.height == frame.height
                     && prev.data == frame.data
@@ -150,18 +159,22 @@ impl FrameCache {
         let capture = start.elapsed().as_micros() as u32;
         let encode = Instant::now();
         let started = crate::stream::now().saturating_sub(u64::from(capture) / 1000);
-        let profile_changed = self.last.as_ref().is_none_or(|(_, old, _)| *old != profile);
+        let profile_changed = self
+            .last
+            .as_ref()
+            .is_none_or(|(_, old, old_cropped, _)| *old != profile || *old_cropped != host_cropped);
         let refresh_due = bypass_static
             || self
                 .last
                 .as_ref()
-                .is_none_or(|(_, _, sent)| sent.elapsed() >= Self::refresh_interval(profile));
+                .is_none_or(|(_, _, _, sent)| sent.elapsed() >= Self::refresh_interval(profile));
 
         let hw = if profile.h264 {
             self.encoder.encode_ext(
                 &frame,
                 profile.width,
                 profile.quality,
+                profile.fps,
                 profile.pframe,
                 force_keyframe || profile_changed || !self.last_was_h264,
             )
@@ -192,7 +205,7 @@ impl FrameCache {
             } else {
                 h264.bytes
             };
-            self.last = Some((frame, profile, Instant::now()));
+            self.last = Some((frame, profile, host_cropped, Instant::now()));
             return Ok(Some(EncodedPacket {
                 bytes,
                 is_h264_delta: !h264.keyframe,
@@ -216,7 +229,14 @@ impl FrameCache {
                 )
                 .map_err(|e| e.to_string())?;
             let (codec, is_tile_diff, body) = match encoded {
-                EncodedJpeg::Static => return Ok(None),
+                EncodedJpeg::Static => {
+                    // Cache the latest raw frame so subpixel differences that vanished during
+                    // downscaling don't trigger repeated downscale + tile scans every tick.
+                    if let Some((prev, _, _, _)) = self.last.as_mut() {
+                        *prev = frame;
+                    }
+                    return Ok(None);
+                }
                 EncodedJpeg::FullJpeg { jpeg_bytes, .. } => {
                     (crate::stream::CODEC_JPEG, false, jpeg_bytes)
                 }
@@ -234,7 +254,7 @@ impl FrameCache {
                 encode.elapsed().as_micros() as u32,
                 &body,
             );
-            self.last = Some((frame, profile, Instant::now()));
+            self.last = Some((frame, profile, host_cropped, Instant::now()));
             return Ok(Some(EncodedPacket {
                 bytes,
                 is_h264_delta: false,
@@ -244,7 +264,7 @@ impl FrameCache {
 
         let bytes = JpegVideoPacket::encode_bgra(&frame, profile.width, profile.quality)
             .map_err(|e| e.to_string())?;
-        self.last = Some((frame, profile, Instant::now()));
+        self.last = Some((frame, profile, host_cropped, Instant::now()));
         Ok(Some(EncodedPacket {
             bytes,
             is_h264_delta: false,
@@ -572,13 +592,14 @@ impl LiveHostCapture {
                 cache,
             } => {
                 let crop = monitor_crop(topology, profile.monitor_id);
-                let force = force_keyframe || cache.needs_refresh(profile);
+                let host_cropped = crop.is_some();
+                let force = force_keyframe || cache.needs_refresh(profile, host_cropped);
                 match capture.capture_region(crop, force)? {
                     Some(frame) => {
-                        cache.encode_ext(frame, profile, started, crop.is_some(), force_keyframe)
+                        cache.encode_ext(frame, profile, started, host_cropped, force_keyframe)
                     }
                     None if force => {
-                        cache.reencode_last(profile, started, crop.is_some(), force_keyframe)
+                        cache.reencode_last(profile, started, host_cropped, force_keyframe)
                     }
                     None => Ok(None),
                 }
@@ -590,30 +611,28 @@ impl LiveHostCapture {
                 cache,
             } => {
                 let crop = monitor_crop(topology, profile.monitor_id);
-                let force = force_keyframe || cache.needs_refresh(profile);
+                let host_cropped = crop.is_some();
+                let force = force_keyframe || cache.needs_refresh(profile, host_cropped);
                 match capture.capture_region(crop, force)? {
                     Some(frame) => {
-                        cache.encode_ext(frame, profile, started, crop.is_some(), force_keyframe)
+                        cache.encode_ext(frame, profile, started, host_cropped, force_keyframe)
                     }
                     None if force => {
-                        cache.reencode_last(profile, started, crop.is_some(), force_keyframe)
+                        cache.reencode_last(profile, started, host_cropped, force_keyframe)
                     }
                     None => Ok(None),
                 }
             }
             #[cfg(target_os = "linux")]
             LiveCaptureBackend::LinuxWayland { session, cache } => {
-                let force = force_keyframe || cache.needs_refresh(profile);
+                let force = force_keyframe || cache.needs_refresh(profile, false);
                 match session.next_raw(interval)? {
                     Some(frame) => {
                         let age = crate::stream::now().saturating_sub(frame.pts_ms).min(1000);
-                        cache.encode_ext(
-                            frame,
-                            profile,
-                            Instant::now() - Duration::from_millis(age),
-                            false,
-                            force_keyframe,
-                        )
+                        let cap_started = Instant::now()
+                            .checked_sub(Duration::from_millis(age))
+                            .unwrap_or_else(Instant::now);
+                        cache.encode_ext(frame, profile, cap_started, false, force_keyframe)
                     }
                     None if force => cache.reencode_last(profile, started, false, force_keyframe),
                     None => Ok(None),
@@ -702,7 +721,7 @@ mod frame_tests {
             .encode(frame.clone(), sharp, Instant::now())
             .unwrap()
             .is_some());
-        cache.last.as_mut().unwrap().2 -= Duration::from_secs(1);
+        cache.last.as_mut().unwrap().3 -= Duration::from_secs(1);
         assert!(cache
             .encode(frame, sharp, Instant::now())
             .unwrap()

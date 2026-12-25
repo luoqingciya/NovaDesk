@@ -1,6 +1,7 @@
-//! Desktop-only, opt-in transfers. NDS1 is an extension of the encrypted
-//! media stream. Only the controller probes, so legacy hosts ignore it and
-//! legacy controllers never receive unfamiliar frames.
+//! Desktop-only, opt-in transfers. NDF1 is an extension of the encrypted
+//! media stream (using a distinct magic from NDS1 video packets). Only the
+//! controller probes, so legacy hosts ignore it and legacy controllers never
+//! receive unfamiliar frames.
 mod bulk;
 use super::{AppState, E2EPacket, OutgoingControl, SessionScope, SessionState};
 pub(super) use bulk::Cache;
@@ -12,7 +13,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
-pub(super) const MAGIC: &[u8] = b"NDS1";
+pub(super) const MAGIC: &[u8] = b"NDF1";
 const CHUNK: usize = 64 * 1024;
 const PIPE_WINDOW_CHUNKS: usize = 4;
 const FILE_LIMIT: usize = 8 * 1024 * 1024;
@@ -145,6 +146,17 @@ impl Link {
     }
 
     fn send(&self, kind: u8, id: u64, offset: usize, body: &[u8]) {
+        self.send_with_permit(kind, id, offset, body, None);
+    }
+
+    fn send_with_permit(
+        &self,
+        kind: u8,
+        id: u64,
+        offset: usize,
+        body: &[u8],
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) {
         let mut frame = Vec::with_capacity(HEADER + body.len());
         frame.extend_from_slice(MAGIC);
         frame.push(kind);
@@ -153,10 +165,10 @@ impl Link {
         frame.extend_from_slice(body);
         let packet = E2EPacket::Video(frame);
         let outgoing = if kind == DATA {
-            let Ok(permit) = self.chunks.clone().try_acquire_owned() else {
+            let Some(p) = permit.or_else(|| self.chunks.clone().try_acquire_owned().ok()) else {
                 return;
             };
-            OutgoingControl::FileChunk(packet, permit)
+            OutgoingControl::FileChunk(packet, p)
         } else {
             OutgoingControl::Packet(packet)
         };
@@ -214,12 +226,16 @@ impl Link {
     }
 
     pub(super) fn expire(&mut self) {
+        // Never discard an already-received file while the user has the Save dialog open.
+        if matches!(self.phase, Phase::Received | Phase::WaitingSave) {
+            return;
+        }
         if self
             .job
             .as_ref()
             .is_some_and(|j| j.touched.elapsed() >= Duration::from_secs(120))
         {
-            self.finish(Phase::Expired, self.phase != Phase::Received);
+            self.finish(Phase::Expired, true);
         }
     }
 
@@ -418,15 +434,14 @@ impl Link {
                     1
                 };
                 let target_sent = (offset + window_chunks * CHUNK).min(job.size);
-                // Never enqueue an entire file behind a stalled transport.
-                if job.sent < target_sent && self.chunks.available_permits() == 0 {
-                    if !self.bulk.pipelined {
-                        self.finish(Phase::Failed, true);
-                    }
-                    return;
-                }
-                let mut to_send: Vec<(usize, Vec<u8>)> = Vec::new();
-                while job.sent < target_sent && to_send.len() < self.chunks.available_permits() {
+                // Acquire permits BEFORE advancing job.sent so a chunk is never dropped
+                // while job.sent moves forward (which would cause an offset mismatch abort).
+                let mut to_send: Vec<(usize, Vec<u8>, tokio::sync::OwnedSemaphorePermit)> =
+                    Vec::new();
+                while job.sent < target_sent {
+                    let Ok(permit) = self.chunks.clone().try_acquire_owned() else {
+                        break;
+                    };
                     let chunk_off = job.sent;
                     let end = (chunk_off + CHUNK).min(job.size);
                     let bytes = if let Some(disk) = self.bulk.disk.as_mut() {
@@ -439,15 +454,21 @@ impl Link {
                         job.bytes[chunk_off..end].to_vec()
                     };
                     job.sent = end;
-                    to_send.push((chunk_off, bytes));
+                    to_send.push((chunk_off, bytes, permit));
+                }
+                if to_send.is_empty() && job.sent < target_sent {
+                    if !self.bulk.pipelined {
+                        self.finish(Phase::Failed, true);
+                    }
+                    return;
                 }
                 if !self.bulk.pipelined {
                     job.offset = job.sent;
                 }
                 job.touched = Instant::now();
                 self.phase = Phase::Sending;
-                for (chunk_off, bytes) in to_send {
-                    self.send(DATA, id, chunk_off, &bytes);
+                for (chunk_off, bytes, permit) in to_send {
+                    self.send_with_permit(DATA, id, chunk_off, &bytes, Some(permit));
                 }
             }
             DATA if self.phase == Phase::Receiving => {

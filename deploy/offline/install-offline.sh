@@ -138,6 +138,9 @@ if [[ "${RUNTIME}" == "docker" ]]; then
     chmod 0600 "${KEYS_DIR}/voucher_signing.key"
     chmod 0644 "${KEYS_DIR}/voucher_verify.pub"
   fi
+  if [[ "$(id -u)" -eq 0 ]]; then
+    chown -R 10001:10001 "${KEYS_DIR}"
+  fi
 
   cp "${BUNDLE_DIR}/docker/compose.offline.yaml" "${INSTALL_DIR}/compose.offline.yaml"
   TLS_COMPOSE_PATH=""
@@ -150,6 +153,9 @@ if [[ "${RUNTIME}" == "docker" ]]; then
     cp "${TLS_KEY}" "${INSTALL_DIR}/certs/server.key"
     chmod 0644 "${INSTALL_DIR}/certs/server.crt"
     chmod 0600 "${INSTALL_DIR}/certs/server.key"
+    if [[ "$(id -u)" -eq 0 ]]; then
+      chown -R 10001:10001 "${INSTALL_DIR}/certs"
+    fi
     TLS_CERT_DEST="${INSTALL_DIR}/certs/server.crt"
     TLS_KEY_DEST="${INSTALL_DIR}/certs/server.key"
     cp "${BUNDLE_DIR}/docker/compose.tls-custom.yaml" "${INSTALL_DIR}/compose.tls-custom.yaml"
@@ -170,6 +176,7 @@ NOVADESK_RELAY_PUBLIC_URL=${RELAY_PUBLIC_URL}
 NOVADESK_STUN_LISTEN_ADDR=${STUN_LISTEN_ADDR}
 NOVADESK_KEYS_DIR=${KEYS_DIR}
 NOVADESK_BIND_IP=${BIND_IP}
+NOVADESK_STUN_BIND_IP=0.0.0.0
 SIGNAL_HOST_PORT=${SIGNAL_PORT}
 RELAY_HOST_PORT=${RELAY_PORT}
 STUN_HOST_PORT=${STUN_PORT}

@@ -68,7 +68,7 @@ async fn probe_with_fallbacks(bus: &Connection) -> Result<Option<bool>, zbus::Er
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
-        if let Ok(reply) = bus
+        match bus
             .call_method(
                 Some("org.freedesktop.login1"),
                 "/org/freedesktop/login1",
@@ -78,15 +78,22 @@ async fn probe_with_fallbacks(bus: &Connection) -> Result<Option<bool>, zbus::Er
             )
             .await
         {
-            if let Ok(path) = reply.body().deserialize::<OwnedObjectPath>() {
-                if let Ok(Some(val)) = probe_session_path(bus, path.as_str()).await {
-                    return Ok(Some(val));
+            Ok(reply) => {
+                if let Ok(path) = reply.body().deserialize::<OwnedObjectPath>() {
+                    match probe_session_path(bus, path.as_str()).await {
+                        Ok(Some(val)) => return Ok(Some(val)),
+                        Ok(None) => {}
+                        Err(err) if matches!(err, zbus::Error::InputOutput(_)) => return Err(err),
+                        Err(_) => {}
+                    }
                 }
             }
+            Err(err) if matches!(err, zbus::Error::InputOutput(_)) => return Err(err),
+            Err(_) => {}
         }
     }
 
-    if let Ok(reply) = bus
+    match bus
         .call_method(
             Some("org.freedesktop.login1"),
             "/org/freedesktop/login1/user/self",
@@ -96,16 +103,25 @@ async fn probe_with_fallbacks(bus: &Connection) -> Result<Option<bool>, zbus::Er
         )
         .await
     {
-        if let Ok(val) = reply.body().deserialize::<OwnedValue>() {
-            if let Ok((_id, path)) = <(String, OwnedObjectPath)>::try_from(val) {
-                let p = path.as_str();
-                if !p.is_empty() && p != "/" {
-                    if let Ok(Some(active)) = probe_session_path(bus, p).await {
-                        return Ok(Some(active));
+        Ok(reply) => {
+            if let Ok(val) = reply.body().deserialize::<OwnedValue>() {
+                if let Ok((_id, path)) = <(String, OwnedObjectPath)>::try_from(val) {
+                    let p = path.as_str();
+                    if !p.is_empty() && p != "/" {
+                        match probe_session_path(bus, p).await {
+                            Ok(Some(active)) => return Ok(Some(active)),
+                            Ok(None) => {}
+                            Err(err) if matches!(err, zbus::Error::InputOutput(_)) => {
+                                return Err(err)
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
             }
         }
+        Err(err) if matches!(err, zbus::Error::InputOutput(_)) => return Err(err),
+        Err(_) => {}
     }
 
     Ok(None)

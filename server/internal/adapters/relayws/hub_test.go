@@ -244,9 +244,14 @@ func TestRelayHubRateLimiterAndByteLimiterCancel(t *testing.T) {
 	// Verify byteLimiter.wait returns immediately when done is closed
 	bl := newByteLimiter(10) // 10 B/s -> would otherwise sleep many seconds
 	done := make(chan struct{})
+	stopCh := make(chan struct{})
 	close(done)
 	started := time.Now()
-	if bl.wait(done, 1000) {
+	// Drain initial burst first so wait must sleep unless cancelled
+	if !bl.wait(stopCh, stopCh, maxRelayPacket) {
+		t.Fatal("expected initial burst to succeed")
+	}
+	if bl.wait(done, stopCh, 1000) {
 		t.Fatal("expected wait to abort when done is closed")
 	}
 	if time.Since(started) > 100*time.Millisecond {

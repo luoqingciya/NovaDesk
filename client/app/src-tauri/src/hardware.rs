@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Format = (u32, u32, u32, u8, bool);
+type Format = (u32, u32, u32, u8, u8, bool);
 
 pub struct EncodedH264 {
     pub bytes: Vec<u8>,
@@ -41,12 +41,14 @@ impl Drop for Worker {
 
 impl Worker {
     fn start(format: Format, backend: &str) -> Result<Self, StartError> {
-        let (w, h, limit, qp, pframe) = format;
-        let width = w.min(limit) & !1;
+        let (w, h, limit, qp, fps, pframe) = format;
+        let capped_w = if limit == 0 { w } else { w.min(limit) };
+        let width = capped_w.min(4096) & !1;
         let height = ((h as u64 * width as u64 / w as u64) as u32) & !1;
         if width < 16 || !(16..=4096).contains(&height) {
             return Err(StartError::Failed);
         }
+        let fps = fps.clamp(10, 60);
         let mut cmd = Command::new("ffmpeg");
         #[cfg(windows)]
         {
@@ -81,7 +83,7 @@ impl Worker {
             "-s",
             &format!("{w}x{h}"),
             "-r",
-            "60",
+            &fps.to_string(),
             "-i",
             "pipe:0",
             "-map",
@@ -195,17 +197,20 @@ impl Worker {
         let mut lines = BufReader::new(child.stderr.take().ok_or(StartError::Failed)?).lines();
         let (input, rx) = mpsc::sync_channel::<Arc<RawFrame>>(1);
         let (tx, output) = mpsc::sync_channel(1);
+        // Separate writer and reader threads so full OS pipes on large BGRA frames
+        // never deadlock FFmpeg while it is emitting an encoded access unit.
         std::thread::spawn(move || {
             while let Ok(data) = rx.recv() {
-                if stdin.write_all(&data.data).is_err() {
+                if stdin.write_all(&data.data).is_err() || stdin.flush().is_err() {
                     break;
                 }
-                let Some(Ok(line)) = lines
-                    .by_ref()
-                    .find(|l| !matches!(l, Ok(s) if s.starts_with('#')))
-                else {
-                    break;
-                };
+            }
+        });
+        std::thread::spawn(move || {
+            while let Some(Ok(line)) = lines
+                .by_ref()
+                .find(|l| !matches!(l, Ok(s) if s.starts_with('#')))
+            {
                 let Some(size) = line
                     .split(',')
                     .nth(4)
@@ -292,7 +297,7 @@ impl HardwareEncoder {
 
     #[cfg(test)]
     pub fn encode(&mut self, frame: &Arc<RawFrame>, limit: u32, quality: u8) -> Option<Vec<u8>> {
-        self.encode_ext(frame, limit, quality, false, false)
+        self.encode_ext(frame, limit, quality, 60, false, false)
             .map(|out| out.bytes)
     }
 
@@ -301,6 +306,7 @@ impl HardwareEncoder {
         frame: &Arc<RawFrame>,
         limit: u32,
         quality: u8,
+        fps: u8,
         pframe: bool,
         force_keyframe: bool,
     ) -> Option<EncodedH264> {
@@ -322,7 +328,7 @@ impl HardwareEncoder {
 
         if frame.width == 0
             || frame.height == 0
-            || frame.data.len() > 32 * 1024 * 1024
+            || frame.data.len() > 128 * 1024 * 1024
             || !frame.data.len().is_multiple_of(4)
             || frame.width as u64 * frame.height as u64 != (frame.data.len() / 4) as u64
         {
@@ -333,6 +339,7 @@ impl HardwareEncoder {
             frame.height,
             limit,
             45 - quality.min(90) / 4,
+            fps.clamp(10, 60),
             pframe,
         );
 
@@ -403,10 +410,11 @@ impl HardwareEncoder {
                 }
             }
         }
-        let was_running = !starting;
+        let was_running = !starting || self.had_working_backend;
         self.worker = None;
         if was_running && self.consecutive_failures == 0 {
-            // Allow one transient GPU hiccup on a previously working backend before moving on.
+            // Allow one transient GPU hiccup or slow PLI cold-start on a proven working
+            // backend before falling through to another backend or software JPEG.
             self.consecutive_failures = 1;
             return None;
         }
@@ -472,7 +480,7 @@ mod tests {
         for i in 0..5 {
             let frame = novadesk_media::generate_test_pattern_bgra(1920, 1080, i + 10);
             let out = encoder
-                .encode_ext(&std::sync::Arc::new(frame), 1280, 68, true, false)
+                .encode_ext(&std::sync::Arc::new(frame), 1280, 68, 60, true, false)
                 .expect("no hardware encoder for p-frames");
             assert_eq!(out.keyframe, i == 0);
         }

@@ -35,6 +35,27 @@ pub struct PressedInputTracker {
     held_buttons: BTreeSet<PointerButton>,
 }
 
+const MAX_HELD_KEYS: usize = 64;
+
+fn canonical_tracked_vk(code: u32) -> Option<u32> {
+    if !(1..=0xFE).contains(&code) {
+        return None;
+    }
+    Some(code)
+}
+
+fn modifier_alias(code: u32) -> Option<u32> {
+    match code {
+        0x10 => Some(0xA0),
+        0xA0 => Some(0x10),
+        0x11 => Some(0xA2),
+        0xA2 => Some(0x11),
+        0x12 => Some(0xA4),
+        0xA4 => Some(0x12),
+        _ => None,
+    }
+}
+
 impl PressedInputTracker {
     pub fn record(&mut self, event: &RemoteInputEvent) {
         match event {
@@ -42,13 +63,20 @@ impl PressedInputTracker {
                 code,
                 pressed: true,
             } => {
-                self.held_keys.insert(*code);
+                if let Some(vk) = canonical_tracked_vk(*code) {
+                    if self.held_keys.len() < MAX_HELD_KEYS || self.held_keys.contains(&vk) {
+                        self.held_keys.insert(vk);
+                    }
+                }
             }
             RemoteInputEvent::Key {
                 code,
                 pressed: false,
             } => {
                 self.held_keys.remove(code);
+                if let Some(alias) = modifier_alias(*code) {
+                    self.held_keys.remove(&alias);
+                }
             }
             RemoteInputEvent::PointerButton {
                 button,

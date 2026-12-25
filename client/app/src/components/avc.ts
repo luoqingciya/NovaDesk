@@ -48,6 +48,7 @@ export async function avcConfig(): Promise<VideoDecoderConfig | null> {
 
 interface InFlightMeta<T> {
   timestamp: number;
+  epoch: number;
   started: number;
   tag: T;
 }
@@ -62,6 +63,8 @@ export class AvcDecoder<T = undefined> {
   private pendingResolve?: (frame: VideoFrame | null) => void;
   private stallTimer?: number;
   private stamp = 0;
+  private epoch = 0;
+  private hasEmitted = false;
   private failed = false;
   private awaitingKey = true;
   private lastPliAt = 0;
@@ -96,10 +99,23 @@ export class AvcDecoder<T = undefined> {
     }
   }
 
+  private resetDecoderPipeline() {
+    this.epoch += 1;
+    if (this.decoder && this.decoder.state === "configured") {
+      try {
+        this.decoder.reset();
+        this.configuredCodec = null;
+      } catch {
+        this.closeDecoderInstance();
+      }
+    }
+  }
+
   resetForKeyframe() {
     this.awaitingKey = true;
     this.clearStallTimer();
     this.inflight = [];
+    this.resetDecoderPipeline();
     this.resolvePending(null);
     this.requestPli();
   }
@@ -107,8 +123,10 @@ export class AvcDecoder<T = undefined> {
   /** Resets transient decoder state when host switches temporarily to JPEG without disabling H.264. */
   resetStream() {
     this.awaitingKey = true;
+    this.hasEmitted = false;
     this.clearStallTimer();
     this.inflight = [];
+    this.resetDecoderPipeline();
     this.resolvePending(null);
   }
 
@@ -121,10 +139,15 @@ export class AvcDecoder<T = undefined> {
 
   private armStallTimer() {
     if (this.stallTimer !== undefined || this.failed || this.inflight.length === 0) return;
+    // After the pipeline has already emitted frames, a single buffered frame on a static desktop
+    // may legitimately wait up to 2s for the next keepalive frame; only arm the watchdog when
+    // waiting for initial output, a blocking decode() call, or >= 2 frames are queued.
+    if (this.hasEmitted && !this.pendingResolve && this.inflight.length < 2) return;
+    const timeoutMs = !this.hasEmitted || this.pendingResolve ? 1200 : 3500;
     this.stallTimer = window.setTimeout(() => {
       this.stallTimer = undefined;
       this.handleStall();
-    }, 1200);
+    }, timeoutMs);
   }
 
   private resolvePending(frame: VideoFrame | null) {
@@ -151,6 +174,7 @@ export class AvcDecoder<T = undefined> {
 
   private handleStall() {
     if (this.failed || this.inflight.length === 0) return;
+    this.epoch += 1;
     this.inflight = [];
     this.resolvePending(null);
     this.closeDecoderInstance();
@@ -159,6 +183,7 @@ export class AvcDecoder<T = undefined> {
       this.stallRecoveries += 1;
       this.activeConfig = { ...this.activeConfig, hardwareAcceleration: "no-preference" };
       this.awaitingKey = true;
+      this.hasEmitted = false;
       this.requestPli(true);
       return;
     }
@@ -167,6 +192,7 @@ export class AvcDecoder<T = undefined> {
 
   private recoverOrFail() {
     if (this.failed) return;
+    this.epoch += 1;
     this.consecutiveErrors += 1;
     this.clearStallTimer();
     this.inflight = [];
@@ -181,6 +207,7 @@ export class AvcDecoder<T = undefined> {
       return;
     }
     this.awaitingKey = true;
+    this.hasEmitted = false;
     this.requestPli(true);
   }
 
@@ -192,8 +219,10 @@ export class AvcDecoder<T = undefined> {
   }
 
   close() {
+    this.epoch += 1;
     this.failed = true;
     this.awaitingKey = true;
+    this.hasEmitted = false;
     this.clearStallTimer();
     this.inflight = [];
     this.resolvePending(null);
@@ -202,36 +231,38 @@ export class AvcDecoder<T = undefined> {
 
   private handleOutput(frame: VideoFrame) {
     this.clearStallTimer();
-    this.consecutiveErrors = 0;
-    this.stallRecoveries = 0;
-
-    let started = performance.now();
-    let tag: T | undefined;
-    const idx = this.inflight.findIndex(m => m.timestamp === frame.timestamp);
-    if (idx >= 0) {
-      const entry = this.inflight[idx];
-      started = entry.started;
-      tag = entry.tag;
-      this.inflight.splice(0, idx + 1);
-    } else if (this.inflight.length > 0) {
-      const entry = this.inflight.shift()!;
-      started = entry.started;
-      tag = entry.tag;
-    }
-    if (this.inflight.length > 0) {
-      this.armStallTimer();
-    }
-
     if (this.failed) {
       frame.close();
       return;
     }
-    const decodeMs = Math.max(0, performance.now() - started);
+
+    let matched: InFlightMeta<T> | undefined;
+    const idx = this.inflight.findIndex(m => m.timestamp === frame.timestamp && m.epoch === this.epoch);
+    if (idx >= 0) {
+      matched = this.inflight[idx];
+      this.inflight.splice(0, idx + 1);
+    } else if (this.inflight.length > 0 && this.inflight[0].epoch === this.epoch) {
+      matched = this.inflight.shift();
+    }
+    if (!matched) {
+      // Discard frames from a previous decoder epoch (e.g. after resetStream or resetForKeyframe).
+      frame.close();
+      return;
+    }
+
+    this.consecutiveErrors = 0;
+    this.stallRecoveries = 0;
+    this.hasEmitted = true;
+    if (this.inflight.length > 0) {
+      this.armStallTimer();
+    }
+
+    const decodeMs = Math.max(0, performance.now() - matched.started);
     if (this.resolvePending(frame)) {
       return;
     }
     if (this.onOutput) {
-      this.onOutput(frame, decodeMs, tag as T);
+      this.onOutput(frame, decodeMs, matched.tag);
       return;
     }
     frame.close();
@@ -283,7 +314,7 @@ export class AvcDecoder<T = undefined> {
       if (this.inflight.length > 24) {
         this.inflight.splice(0, this.inflight.length - 12);
       }
-      this.inflight.push({ timestamp, started: performance.now(), tag });
+      this.inflight.push({ timestamp, epoch: this.epoch, started: performance.now(), tag });
       this.decoder!.decode(new EncodedVideoChunk({
         type: isKey ? "key" : "delta",
         timestamp,

@@ -123,10 +123,9 @@ impl PeerIdentityStore {
         Self { pinned }
     }
 
-    /// Pins a peer's Ed25519 public key on first sight, or returns `PeerIdentityMismatch`
-    /// if the peer's key changed since the previous connection.
-    pub fn verify_or_pin(
-        &mut self,
+    /// Verifies the peer's key against an existing pin without pinning new keys yet.
+    pub fn verify_if_pinned(
+        &self,
         peer_id: &DeviceId,
         peer_pubkey: &[u8],
     ) -> Result<(), TransportError> {
@@ -141,11 +140,96 @@ impl PeerIdentityStore {
                     peer_id: peer_id.to_string(),
                 });
             }
-            return Ok(());
         }
-        self.pinned
-            .insert(peer_id.as_str().to_string(), peer_pubkey.to_vec());
         Ok(())
+    }
+
+    /// Pins a peer's Ed25519 public key after cryptographic verification succeeds.
+    pub fn pin(&mut self, peer_id: &DeviceId, peer_pubkey: &[u8]) -> Result<(), TransportError> {
+        self.verify_if_pinned(peer_id, peer_pubkey)?;
+        self.pinned
+            .entry(peer_id.as_str().to_string())
+            .or_insert_with(|| peer_pubkey.to_vec());
+        Ok(())
+    }
+
+    /// Pins a peer's Ed25519 public key on first sight, or returns `PeerIdentityMismatch`
+    /// if the peer's key changed since the previous connection.
+    pub fn verify_or_pin(
+        &mut self,
+        peer_id: &DeviceId,
+        peer_pubkey: &[u8],
+    ) -> Result<(), TransportError> {
+        self.pin(peer_id, peer_pubkey)
+    }
+}
+
+const REPLAY_WINDOW_WORDS: usize = 32;
+const REPLAY_WINDOW_SIZE: u64 = (REPLAY_WINDOW_WORDS * 64) as u64; // 2048 packets
+
+#[derive(Clone, Default)]
+struct ReplayWindow {
+    max_seq: u64,
+    bits: [u64; REPLAY_WINDOW_WORDS],
+}
+
+impl ReplayWindow {
+    fn check(&self, seq: u64) -> Result<(), TransportError> {
+        if seq == 0 {
+            return Err(TransportError::AeadError(
+                "invalid sequence number 0".to_string(),
+            ));
+        }
+        if seq <= self.max_seq {
+            let diff = self.max_seq - seq;
+            if diff >= REPLAY_WINDOW_SIZE {
+                return Err(TransportError::AeadError(format!(
+                    "stale sequence {seq} outside {REPLAY_WINDOW_SIZE}-packet replay window (max {})",
+                    self.max_seq
+                )));
+            }
+            let word = (diff / 64) as usize;
+            let bit = diff % 64;
+            if (self.bits[word] & (1u64 << bit)) != 0 {
+                return Err(TransportError::AeadError(format!(
+                    "replayed sequence {seq}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, seq: u64) {
+        if seq > self.max_seq {
+            let shift = seq - self.max_seq;
+            if shift >= REPLAY_WINDOW_SIZE {
+                self.bits = [0u64; REPLAY_WINDOW_WORDS];
+                self.bits[0] = 1;
+            } else {
+                let word_shift = (shift / 64) as usize;
+                let bit_shift = (shift % 64) as u32;
+                for i in (0..REPLAY_WINDOW_WORDS).rev() {
+                    if i >= word_shift {
+                        let mut val = self.bits[i - word_shift] << bit_shift;
+                        if bit_shift > 0 && i > word_shift {
+                            val |= self.bits[i - word_shift - 1] >> (64 - bit_shift);
+                        }
+                        self.bits[i] = val;
+                    } else {
+                        self.bits[i] = 0;
+                    }
+                }
+                self.bits[0] |= 1;
+            }
+            self.max_seq = seq;
+        } else {
+            let diff = self.max_seq - seq;
+            if diff < REPLAY_WINDOW_SIZE {
+                let word = (diff / 64) as usize;
+                let bit = diff % 64;
+                self.bits[word] |= 1u64 << bit;
+            }
+        }
     }
 }
 
@@ -156,8 +240,7 @@ pub struct SessionCipherState {
     tx_cipher: ChaCha20Poly1305,
     rx_cipher: ChaCha20Poly1305,
     tx_seq: u64,
-    rx_max_seq: u64,
-    rx_window: u128,
+    rx_window: ReplayWindow,
     short_auth_code: String,
 }
 
@@ -203,8 +286,7 @@ impl SessionCipherState {
             tx_cipher,
             rx_cipher,
             tx_seq: 1,
-            rx_max_seq: 0,
-            rx_window: 0,
+            rx_window: ReplayWindow::default(),
             short_auth_code,
         }
     }
@@ -249,11 +331,9 @@ impl SessionCipherState {
             session_id: self.session_id.clone(),
             role: self.role,
             rx_cipher: self.rx_cipher.clone(),
-            rx_max_seq: self.rx_max_seq,
-            rx_window: self.rx_window,
+            rx_window: self.rx_window.clone(),
         };
         let out = rx.decrypt_frame(frame)?;
-        self.rx_max_seq = rx.rx_max_seq;
         self.rx_window = rx.rx_window;
         Ok(out)
     }
@@ -271,7 +351,6 @@ impl SessionCipherState {
                 session_id: self.session_id,
                 role: self.role,
                 rx_cipher: self.rx_cipher,
-                rx_max_seq: self.rx_max_seq,
                 rx_window: self.rx_window,
             },
         )
@@ -329,8 +408,7 @@ pub struct SessionRxCipher {
     session_id: String,
     role: SessionRole,
     rx_cipher: ChaCha20Poly1305,
-    rx_max_seq: u64,
-    rx_window: u128,
+    rx_window: ReplayWindow,
 }
 
 impl SessionRxCipher {
@@ -341,25 +419,7 @@ impl SessionRxCipher {
             ));
         }
         let seq = u64::from_be_bytes(frame[4..12].try_into().unwrap());
-        if seq == 0 {
-            return Err(TransportError::AeadError(
-                "invalid sequence number 0".to_string(),
-            ));
-        }
-        if seq <= self.rx_max_seq {
-            let diff = self.rx_max_seq - seq;
-            if diff >= 128 {
-                return Err(TransportError::AeadError(format!(
-                    "stale sequence {seq} outside 128-packet replay window (max {})",
-                    self.rx_max_seq
-                )));
-            }
-            if (self.rx_window & (1u128 << diff)) != 0 {
-                return Err(TransportError::AeadError(format!(
-                    "replayed sequence {seq}"
-                )));
-            }
-        }
+        self.rx_window.check(seq)?;
         let peer_dir: u8 = match self.role {
             SessionRole::Controller => 2,
             SessionRole::Host => 1,
@@ -378,18 +438,7 @@ impl SessionRxCipher {
             )
             .map_err(|e| TransportError::AeadError(e.to_string()))?;
 
-        if seq > self.rx_max_seq {
-            let shift = seq - self.rx_max_seq;
-            if shift >= 128 {
-                self.rx_window = 1u128;
-            } else {
-                self.rx_window = (self.rx_window << shift) | 1u128;
-            }
-            self.rx_max_seq = seq;
-        } else {
-            let diff = self.rx_max_seq - seq;
-            self.rx_window |= 1u128 << diff;
-        }
+        self.rx_window.record(seq);
         Ok(plaintext)
     }
 }
@@ -439,9 +488,14 @@ impl ChannelStream {
 
     async fn close(self) -> Result<(), TransportError> {
         match self {
-            Self::WebSocket(mut ws) => tokio_tungstenite::WebSocketStream::close(ws.as_mut(), None)
-                .await
-                .map_err(|e| TransportError::WebSocket(e.to_string())),
+            Self::WebSocket(mut ws) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio_tungstenite::WebSocketStream::close(ws.as_mut(), None),
+                )
+                .await;
+                Ok(())
+            }
             Self::DirectTcp(mut tcp) => {
                 let _ = tcp.shutdown().await;
                 Ok(())
@@ -546,8 +600,11 @@ impl EncryptedSessionChannel {
         identity_store: &mut PeerIdentityStore,
         timeout: Duration,
     ) -> Result<Self, TransportError> {
-        identity_store.verify_or_pin(peer.id, peer.ed25519_pub)?;
+        // Reject known identity mismatch immediately, but defer TOFU pinning
+        // until the peer proves possession of its Ed25519 private key.
+        identity_store.verify_if_pinned(peer.id, peer.ed25519_pub)?;
 
+        let deadline = std::time::Instant::now() + timeout;
         let my_secret = EphemeralSecret::random_from_rng(OsRng);
         let my_eph_pub = *PublicKey::from(&my_secret).as_bytes();
         let my_role_str = role_str(role);
@@ -558,9 +615,19 @@ impl EncryptedSessionChannel {
         hello.extend_from_slice(&my_eph_pub);
         hello.extend_from_slice(&sig);
 
-        stream.send_binary(hello).await?;
+        let send_rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if send_rem.is_zero() {
+            return Err(TransportError::Timeout);
+        }
+        tokio::time::timeout(send_rem, stream.send_binary(hello))
+            .await
+            .map_err(|_| TransportError::Timeout)??;
 
-        let peer_msg = tokio::time::timeout(timeout, stream.recv_binary())
+        let recv_rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if recv_rem.is_zero() {
+            return Err(TransportError::Timeout);
+        }
+        let peer_msg = tokio::time::timeout(recv_rem, stream.recv_binary())
             .await
             .map_err(|_| TransportError::Timeout)??;
 
@@ -585,6 +652,12 @@ impl EncryptedSessionChannel {
         .map_err(TransportError::E2EHandshakeFailed)?;
 
         let shared = my_secret.diffie_hellman(&PublicKey::from(peer_eph_bytes));
+        if !shared.was_contributory() {
+            return Err(TransportError::E2EHandshakeFailed(
+                "non-contributory X25519 peer ephemeral key".to_string(),
+            ));
+        }
+        identity_store.pin(peer.id, peer.ed25519_pub)?;
         let (ctrl_eph, host_eph) = match role {
             SessionRole::Controller => (&my_eph_pub, &peer_eph_bytes),
             SessionRole::Host => (&peer_eph_bytes, &my_eph_pub),
@@ -778,10 +851,10 @@ impl EncryptedSessionSender {
 
     pub async fn close(self) -> Result<(), TransportError> {
         match self.writer {
-            ChannelWriter::WebSocket(mut sink) => sink
-                .close()
-                .await
-                .map_err(|e| TransportError::WebSocket(e.to_string())),
+            ChannelWriter::WebSocket(mut sink) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
+                Ok(())
+            }
             ChannelWriter::DirectTcp(mut tcp) => {
                 let _ = tcp.shutdown().await;
                 Ok(())
@@ -889,11 +962,22 @@ impl EncryptedRelayChannel {
     }
 }
 
-fn map_ws_error(err: WsError) -> TransportError {
+pub(crate) fn map_ws_error(err: WsError) -> TransportError {
     match err {
         WsError::ConnectionClosed
         | WsError::AlreadyClosed
         | WsError::Protocol(WsProtocolError::ResetWithoutClosingHandshake) => {
+            TransportError::Closed
+        }
+        WsError::Io(ref io_err)
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionAborted
+            ) =>
+        {
             TransportError::Closed
         }
         other => TransportError::WebSocket(other.to_string()),
@@ -965,10 +1049,20 @@ mod replay_window_tests {
         let f4 = tx.encrypt_frame(b"four").unwrap();
         assert_eq!(rx.decrypt_frame(&f4).unwrap(), b"four");
 
-        // Advance well beyond 128 packets and ensure old sequences are rejected
-        for _ in 0..140 {
+        // Advance past 200 packets: delayed frame within 2048-packet window must STILL succeed
+        // (protects cross-lane UDP Express vs Data bursts from false eviction).
+        let delayed = tx.encrypt_frame(b"delayed-in-window").unwrap();
+        for _ in 0..200 {
             let f = tx.encrypt_frame(b"step").unwrap();
             assert_eq!(rx.decrypt_frame(&f).unwrap(), b"step");
+        }
+        assert_eq!(rx.decrypt_frame(&delayed).unwrap(), b"delayed-in-window");
+        assert!(rx.decrypt_frame(&delayed).is_err());
+
+        // Advance past 2048 packets and ensure old sequences outside the window are rejected
+        for _ in 0..2060 {
+            let f = tx.encrypt_frame(b"far").unwrap();
+            assert_eq!(rx.decrypt_frame(&f).unwrap(), b"far");
         }
         assert!(rx.decrypt_frame(&f1).is_err());
     }

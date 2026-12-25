@@ -1169,6 +1169,10 @@ input[type="password"]:focus-visible {
   cursor: default;
 }
 
+.uu-remote-canvas.is-panning {
+  cursor: grabbing;
+}
+
 .uu-canvas-overlay {
   position: absolute;
   inset: 0;
@@ -1178,6 +1182,53 @@ input[type="password"]:focus-visible {
   text-align: center;
   color: #cddaf0;
   pointer-events: none;
+}
+
+.uu-canvas-waiting {
+  display: grid;
+  justify-items: center;
+  gap: 0.7rem;
+}
+
+.uu-canvas-stall-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.45rem 0.9rem;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(11, 19, 34, 0.86);
+  color: #f1f5f9;
+  font-size: 0.8rem;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+}
+
+.uu-error-boundary {
+  min-block-size: 100dvb;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 0.85rem;
+  padding: 2rem;
+  text-align: center;
+}
+
+.uu-error-boundary h1 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+
+.uu-error-boundary p {
+  margin: 0;
+  max-inline-size: 48ch;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
 }
 
 .uu-host-sharing-box {
@@ -1312,7 +1363,7 @@ input[type="password"]:focus-visible {
 
 .uu-segmented button.primary {
   background: var(--brand);
-  color: #ffffff;
+  color: var(--brand-text);
 }
 
 .actions {

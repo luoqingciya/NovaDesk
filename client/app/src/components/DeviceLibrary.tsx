@@ -49,9 +49,12 @@ export function DeviceLibrary({ initialRecent = false, snapshot, locale, bridge,
     d.alias.toLowerCase().includes(filter) || d.id.toLowerCase().includes(filter.replace(/\s/g, ""))
   );
 
-  function updatePins(ids: string[]) {
-    setPins(ids);
-    try { localStorage.setItem("novadesk.pins", JSON.stringify(ids)); } catch { /* Session only */ }
+  function updatePins(updater: (prev: string[]) => string[]) {
+    setPins(prev => {
+      const ids = updater(prev);
+      try { localStorage.setItem("novadesk.pins", JSON.stringify(ids)); } catch { /* Session only */ }
+      return ids;
+    });
   }
 
   function switchList(next: boolean) {
@@ -160,7 +163,7 @@ export function DeviceLibrary({ initialRecent = false, snapshot, locale, bridge,
                   setRemoving("");
                   void runAction(async () => {
                     const next = await bridge.removeDevice(d.id, recent);
-                    if (!recent) updatePins(pins.filter(id => id !== d.id));
+                    if (!recent) updatePins(prev => prev.filter(id => id !== d.id));
                     if (editing?.id === d.id) setEditing(null);
                     return next;
                   });
@@ -170,22 +173,22 @@ export function DeviceLibrary({ initialRecent = false, snapshot, locale, bridge,
               <>
                 {!recent && (
                   <>
-                    <button className="icon-action" title={pinned ? t.unpin : t.pin} aria-pressed={pinned}
-                      onClick={() => updatePins(pinned ? pins.filter(id => id !== d.id) : [...pins, d.id])}>
-                      {pinned ? <PinOff /> : <Pin />}
+                    <button className="icon-action" aria-label={pinned ? t.unpin : t.pin} title={pinned ? t.unpin : t.pin} aria-pressed={pinned}
+                      onClick={() => updatePins(prev => pinned ? prev.filter(id => id !== d.id) : [...prev, d.id])}>
+                      {pinned ? <PinOff aria-hidden="true" /> : <Pin aria-hidden="true" />}
                     </button>
-                    <button disabled={pending} className="icon-action" title={t.rename} onClick={() => edit(d)}><Pencil /></button>
+                    <button disabled={pending} className="icon-action" aria-label={t.rename} title={t.rename} onClick={() => edit(d)}><Pencil aria-hidden="true" /></button>
                   </>
                 )}
                 {recent && !favorite && (
-                  <button className="icon-action" title={t.favorite} onClick={() => {
+                  <button className="icon-action" aria-label={t.favorite} title={t.favorite} onClick={() => {
                     switchList(false);
                     edit(d);
-                  }}><Star /></button>
+                  }}><Star aria-hidden="true" /></button>
                 )}
                 <button disabled={!idle || !snapshot.online} onClick={() => connect(d.id)}>{scope === "control" ? t.quickConnectBtn : t.requestViewOnlyBtn}</button>
-                <button className="icon-action" disabled={pending} title={recent ? t.removeRecent : t.removeDeviceBtn}
-                  onClick={() => setRemoving(d.id)}><Trash2 /></button>
+                <button className="icon-action" disabled={pending} aria-label={recent ? t.removeRecent : t.removeDeviceBtn} title={recent ? t.removeRecent : t.removeDeviceBtn}
+                  onClick={() => setRemoving(d.id)}><Trash2 aria-hidden="true" /></button>
               </>
             )}
           </div>

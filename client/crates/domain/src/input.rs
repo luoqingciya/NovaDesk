@@ -112,18 +112,29 @@ impl DisplayTopology {
         self.monitors.iter().find(|m| m.id == id)
     }
 
-    /// Returns `(min_x, min_y, total_width, total_height)` bounding all monitors.
+    /// Returns `(min_x, min_y, total_width, total_height)` bounding all monitors
+    /// in the same scaled physical coordinate space used by `map_normalized_to_virtual_desktop`.
     pub fn virtual_bounds(&self) -> Option<(i32, i32, u32, u32)> {
+        let scaled_span = |m: &MonitorGeometry| -> (i32, i32) {
+            let scale = if m.scale_factor.is_finite() && m.scale_factor > 0.0 {
+                m.scale_factor
+            } else {
+                1.0
+            };
+            let w = ((m.width as f64) * scale).round().max(1.0) as i32;
+            let h = ((m.height as f64) * scale).round().max(1.0) as i32;
+            (m.x.saturating_add(w), m.y.saturating_add(h))
+        };
         let first = self.monitors.first()?;
         let mut min_x = first.x;
         let mut min_y = first.y;
-        let mut max_x = first.x.saturating_add(first.width as i32);
-        let mut max_y = first.y.saturating_add(first.height as i32);
+        let (mut max_x, mut max_y) = scaled_span(first);
         for m in self.monitors.iter().skip(1) {
             min_x = min_x.min(m.x);
             min_y = min_y.min(m.y);
-            max_x = max_x.max(m.x.saturating_add(m.width as i32));
-            max_y = max_y.max(m.y.saturating_add(m.height as i32));
+            let (rx, ry) = scaled_span(m);
+            max_x = max_x.max(rx);
+            max_y = max_y.max(ry);
         }
         let width = max_x.saturating_sub(min_x).max(1) as u32;
         let height = max_y.saturating_sub(min_y).max(1) as u32;
@@ -139,6 +150,9 @@ pub fn map_normalized_to_virtual_desktop(
     norm_x: f64,
     norm_y: f64,
 ) -> Option<(i32, i32)> {
+    if !norm_x.is_finite() || !norm_y.is_finite() {
+        return None;
+    }
     let monitor = topology
         .monitor(monitor_id)
         .or_else(|| topology.primary())?;
@@ -246,7 +260,15 @@ mod tests {
             map_normalized_to_virtual_desktop(&topo, 1, 1.5, -0.2),
             Some((1919, 0))
         );
-        assert_eq!(topo.virtual_bounds(), Some((-1280, 0, 3200, 1080)));
+        assert_eq!(topo.virtual_bounds(), Some((-1280, 0, 3200, 1180)));
+        assert_eq!(
+            map_normalized_to_virtual_desktop(&topo, 1, f64::NAN, 0.5),
+            None
+        );
+        assert_eq!(
+            map_normalized_to_virtual_desktop(&topo, 1, 0.5, f64::INFINITY),
+            None
+        );
     }
 
     #[test]

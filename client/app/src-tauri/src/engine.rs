@@ -100,6 +100,7 @@ pub struct ClientSnapshot {
     pub video_quality: VideoQuality,
     pub video_stats: VideoStats,
     pub displays: Vec<novadesk_domain::MonitorGeometry>,
+    pub active_display_id: u32,
     #[cfg(desktop)]
     pub audio_state: &'static str,
     pub controller_elapsed_ms: u64,
@@ -148,6 +149,7 @@ enum Admission {
 struct MutableState {
     auth_revision: u64,
     config: PersistedConfig,
+    device_fingerprint: String,
     config_path: Option<PathBuf>,
     restore_store_path: Option<PathBuf>,
     capabilities: DeviceCapabilities,
@@ -155,6 +157,7 @@ struct MutableState {
     scale_mode: ScaleMode,
     video_stats: VideoStats,
     displays: Vec<novadesk_domain::MonitorGeometry>,
+    active_display_id: u32,
     #[cfg(desktop)]
     audio: audio::Audio,
     controller_since: Option<Instant>,
@@ -255,12 +258,11 @@ impl MutableState {
     }
 
     fn snapshot(&self, logs: &LogSink, clipboard_sync: bool) -> ClientSnapshot {
-        let keypair = self.config.keypair();
         let online = matches!(self.signal_state, SignalConnectionState::Connected);
         let otp_active = self.capabilities.can_host && self.config.one_time_password_enabled;
         ClientSnapshot {
             local_device_id: self.config.device_id.clone(),
-            device_fingerprint: keypair.fingerprint(),
+            device_fingerprint: self.device_fingerprint.clone(),
             signal_url: self.config.signal_url.clone(),
             signal_state: self.signal_state.clone(),
             online,
@@ -268,6 +270,7 @@ impl MutableState {
             video_quality: self.config.video_quality,
             video_stats: self.video_stats.clone(),
             displays: self.displays.clone(),
+            active_display_id: self.active_display_id,
             #[cfg(desktop)]
             audio_state: self.audio.state(),
             controller_elapsed_ms: self
@@ -340,7 +343,13 @@ enum EngineCommand {
 struct HostRuntimeControl {
     injector: Arc<AsyncMutex<Option<LiveHostInjector>>>,
     capture_stop: CaptureStopHandle,
-    capture_wake: Arc<(Mutex<u64>, std::sync::Condvar)>,
+    capture_wake: Arc<(Mutex<(u64, bool)>, std::sync::Condvar)>,
+    latest_video_wake: Arc<(
+        Mutex<Option<crate::host_runtime::EncodedPacket>>,
+        std::sync::Condvar,
+        Notify,
+    )>,
+    capture_thread: Option<std::thread::JoinHandle<()>>,
     granted_scope: Arc<Mutex<SessionScope>>,
     input_enabled: Arc<AtomicBool>,
     last_input_seq: Arc<AtomicU64>,
@@ -419,6 +428,7 @@ struct PendingHostGrant {
 struct PendingControllerGrant {
     session_id: String,
     peer_id: DeviceId,
+    requested_scope: SessionScope,
     peer_pubkey: Option<Vec<u8>>,
     granted_scope: Option<SessionScope>,
 }
@@ -452,6 +462,8 @@ pub struct AppState {
     clipboard_sync_enabled: Arc<AtomicBool>,
     #[cfg(desktop)]
     clipboard_last_hash: Arc<Mutex<Option<[u8; 32]>>>,
+    #[cfg(desktop)]
+    clipboard_io_lock: Arc<Mutex<()>>,
     fps_atomic: Arc<AtomicU32>,
     res_w_atomic: Arc<AtomicU32>,
     res_h_atomic: Arc<AtomicU32>,
@@ -481,6 +493,7 @@ impl AppState {
             inner: Mutex::new(MutableState {
                 auth_revision: 0,
                 config,
+                device_fingerprint: fp,
                 config_path,
                 restore_store_path,
                 capabilities,
@@ -488,6 +501,7 @@ impl AppState {
                 scale_mode: ScaleMode::Fit,
                 video_stats: VideoStats::default(),
                 displays: Vec::new(),
+                active_display_id: 1,
                 #[cfg(desktop)]
                 audio: audio::Audio::default(),
                 controller_since: None,
@@ -525,6 +539,8 @@ impl AppState {
             clipboard_sync_enabled: Arc::new(AtomicBool::new(false)),
             #[cfg(desktop)]
             clipboard_last_hash: Arc::new(Mutex::new(None)),
+            #[cfg(desktop)]
+            clipboard_io_lock: Arc::new(Mutex::new(())),
             fps_atomic: Arc::new(AtomicU32::new(0)),
             res_w_atomic: Arc::new(AtomicU32::new(0)),
             res_h_atomic: Arc::new(AtomicU32::new(0)),
@@ -557,49 +573,45 @@ impl AppState {
             Ok(s) => s,
             Err(_) => return,
         };
-        if let Ok(guard) = self.app_handle.lock() {
-            if let Some(app) = guard.as_ref() {
-                let _ = app.emit("session-state-changed", &snap);
-                #[cfg(desktop)]
-                crate::refresh_tray_menu(app, &snap.locale, snap.online);
-            }
+        let app = self.app_handle.lock().ok().and_then(|g| g.clone());
+        if let Some(app) = app {
+            let _ = app.emit("session-state-changed", &snap);
+            #[cfg(desktop)]
+            crate::refresh_tray_menu(&app, &snap.locale, snap.online);
         }
     }
 
     #[cfg(desktop)]
     fn reveal_main_window(&self) {
-        if let Ok(guard) = self.app_handle.lock() {
-            if let Some(app) = guard.as_ref() {
-                crate::restore_main_window(app);
-            }
+        let app = self.app_handle.lock().ok().and_then(|g| g.clone());
+        if let Some(app) = app {
+            crate::restore_main_window(&app);
         }
     }
 
     #[cfg(desktop)]
     fn open_remote_window_if_desktop(&self, peer_id: &str) {
-        if let Ok(guard) = self.app_handle.lock() {
-            if let Some(app) = guard.as_ref() {
-                let locale = self
-                    .inner
-                    .lock()
-                    .map(|g| g.config.locale.clone())
-                    .unwrap_or_else(|_| "zh-CN".to_string());
-                let title = if locale.starts_with("en") {
-                    format!("NovaDesk · Remote {peer_id}")
-                } else {
-                    format!("NovaDesk · 远程控制 {peer_id}")
-                };
-                let _ = crate::open_remote_viewer_window(app, &title);
-            }
+        let app = self.app_handle.lock().ok().and_then(|g| g.clone());
+        if let Some(app) = app {
+            let locale = self
+                .inner
+                .lock()
+                .map(|g| g.config.locale.clone())
+                .unwrap_or_else(|_| "zh-CN".to_string());
+            let title = if locale.starts_with("en") {
+                format!("NovaDesk · Remote {peer_id}")
+            } else {
+                format!("NovaDesk · 远程控制 {peer_id}")
+            };
+            let _ = crate::open_remote_viewer_window(&app, &title);
         }
     }
 
     #[cfg(desktop)]
     fn close_remote_window_if_desktop(&self) {
-        if let Ok(guard) = self.app_handle.lock() {
-            if let Some(app) = guard.as_ref() {
-                crate::close_remote_viewer_window(app);
-            }
+        let app = self.app_handle.lock().ok().and_then(|g| g.clone());
+        if let Some(app) = app {
+            crate::close_remote_viewer_window(&app);
         }
     }
 
@@ -648,9 +660,13 @@ impl AppState {
     pub fn set_active_display(&self, monitor_id: u32) {
         let id = monitor_id.max(1);
         let prev = self.active_display_id.swap(id, Ordering::Relaxed);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.active_display_id = id;
+        }
         if prev != id {
             self.keyframe_requested.store(true, Ordering::Release);
             self.stream_profile_notify.notify_one();
+            self.emit_snapshot();
         }
     }
 
@@ -666,12 +682,18 @@ impl AppState {
         #[cfg(desktop)]
         {
             if effective {
-                // Seed current hash so toggling on doesn't immediately overwrite peer's clipboard.
-                if let Some(cur) = crate::clipboard::read_text() {
-                    if let Ok(mut h) = self.clipboard_last_hash.lock() {
-                        *h = Some(crate::clipboard::text_hash(&cur));
+                // Seed current clipboard hash asynchronously off the UI thread so slow/hung
+                // clipboard owners never freeze window interactions.
+                let last_hash = Arc::clone(&self.clipboard_last_hash);
+                let io_lock = Arc::clone(&self.clipboard_io_lock);
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _io = io_lock.lock();
+                    if let Some(cur) = crate::clipboard::read_text() {
+                        if let Ok(mut h) = last_hash.lock() {
+                            *h = Some(crate::clipboard::text_hash(&cur));
+                        }
                     }
-                }
+                });
             }
             if let Ok(tx_guard) = self.active_ctrl_tx.lock() {
                 if let Some(tx) = tx_guard.as_ref() {
@@ -705,6 +727,15 @@ impl AppState {
         // Always request a fresh keyframe when a viewer attaches so the newly mounted
         // canvas synchronizes immediately even if the desktop is static.
         self.request_keyframe();
+        Ok(())
+    }
+
+    pub fn detach_video_channel_sync(&self) -> Result<(), String> {
+        let mut guard = self
+            .video_channel
+            .lock()
+            .map_err(|_| "video channel lock poisoned")?;
+        *guard = None;
         Ok(())
     }
 
@@ -1150,6 +1181,11 @@ impl AppState {
         self.res_w_atomic.store(0, Ordering::Relaxed);
         self.res_h_atomic.store(0, Ordering::Relaxed);
         self.fps_atomic.store(0, Ordering::Relaxed);
+        self.active_display_id.store(1, Ordering::Relaxed);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.controller_since = None;
+            guard.active_display_id = 1;
+        }
         #[cfg(desktop)]
         self.close_remote_window_if_desktop();
         self.emit_snapshot();
@@ -1183,11 +1219,11 @@ impl AppState {
         if !self.ctrl_input_enabled.load(Ordering::Acquire) {
             return Err("remote input blocked in read-only or inactive session".to_string());
         }
-        let seq = self.ctrl_input_seq.fetch_add(1, Ordering::Relaxed);
-        let pkt = InputPacket { seq, event };
         if let Ok(tx_guard) = self.active_input_tx.lock() {
             if let Some(tx) = tx_guard.as_ref() {
-                tx.send(pkt)
+                // Allocate sequence inside the mutex so concurrent IPC calls never enqueue out of order.
+                let seq = self.ctrl_input_seq.fetch_add(1, Ordering::Relaxed);
+                tx.send(InputPacket { seq, event })
                     .map_err(|_| "session input channel closed".to_string())?;
                 return Ok(());
             }
@@ -1209,14 +1245,13 @@ impl AppState {
         if !is_ctrl {
             return Ok(());
         }
-        let seq = self.ctrl_input_seq.fetch_add(1, Ordering::Relaxed);
-        let pkt = InputPacket {
-            seq,
-            event: RemoteInputEvent::ReleaseAll,
-        };
         if let Ok(tx_guard) = self.active_input_tx.lock() {
             if let Some(tx) = tx_guard.as_ref() {
-                let _ = tx.send(pkt);
+                let seq = self.ctrl_input_seq.fetch_add(1, Ordering::Relaxed);
+                let _ = tx.send(InputPacket {
+                    seq,
+                    event: RemoteInputEvent::ReleaseAll,
+                });
             }
         }
         Ok(())
@@ -1527,9 +1562,7 @@ impl AppState {
                 let _ = reply.send(Err("No active session".to_string()));
             }
             EngineCommand::EndSession { reason: _, reply } => {
-                if let Ok(s) = self.reset_session_sync() {
-                    let _ = reply.send(Ok(s));
-                }
+                let _ = reply.send(self.reset_session_sync());
             }
             EngineCommand::Reconnect | EngineCommand::ChannelEnded { .. } => {}
         }
@@ -1549,7 +1582,8 @@ impl AppState {
         let mut pending_host: Option<PendingHostGrant> = None;
         let mut pending_ctrl: Option<PendingControllerGrant> = None;
         let mut active: Option<ActiveSessionHandles> = None;
-        let mut password_failures: Vec<Instant> = Vec::new();
+        let mut password_failures: std::collections::HashMap<String, Vec<Instant>> =
+            std::collections::HashMap::new();
         let mut check: Option<PendingCheck> = None;
         let mut previous_status: Option<(String, String)> = None;
         let mut desktop = Desktop::Unknown;
@@ -1637,7 +1671,16 @@ impl AppState {
                                 desktop = Desktop::probe().await;
                                 let (admission, revision, restore_path) = {
                                     let Ok(mut guard) = self.inner.lock() else { continue };
-                                    let result = guard.admit_on_desktop(desktop, &req, scope, &mut password_failures);
+                                    if password_failures.len() > 256 {
+                                        password_failures.retain(|_, v| {
+                                            v.retain(|t| t.elapsed() < Duration::from_secs(60));
+                                            !v.is_empty()
+                                        });
+                                    }
+                                    let entry = password_failures
+                                        .entry(req.caller_device_id.clone())
+                                        .or_default();
+                                    let result = guard.admit_on_desktop(desktop, &req, scope, entry);
                                     (result, guard.auth_revision, guard.restore_store_path.clone())
                                 };
                                 let admission = match admission {
@@ -1786,12 +1829,57 @@ impl AppState {
                                 }
                                 let granted = match novadesk_protocol::from_pb_scope(resp.granted_scope) {
                                     Ok(s) => s,
-                                    Err(_) => continue,
+                                    Err(_) => {
+                                        let sid = pending.session_id.clone();
+                                        let peer = pending.peer_id.clone();
+                                        pending_ctrl = None;
+                                        let _ = sig.send_session_end(&sid, EndReason::ProtocolError, "invalid_granted_scope").await;
+                                        if let Ok(mut guard) = self.inner.lock() {
+                                            guard.session = SessionState::Ended {
+                                                session_id: sid,
+                                                peer_id: peer,
+                                                reason: EndReason::ProtocolError,
+                                            };
+                                            guard.connection = ConnectionStatus::disconnected();
+                                        }
+                                        self.emit_snapshot();
+                                        continue;
+                                    }
                                 };
-                                if resp.callee_public_key.len() != 32 {
-                                    self.logs.push("CallResponse missing callee public key".to_string());
-                                    let _ = sig.send_session_end(&pending.session_id, EndReason::ProtocolError, "missing_callee_public_key").await;
+                                if pending.requested_scope == SessionScope::ViewOnly
+                                    && granted == SessionScope::Control
+                                {
+                                    let sid = pending.session_id.clone();
+                                    let peer = pending.peer_id.clone();
                                     pending_ctrl = None;
+                                    self.logs.push("Rejected unexpected scope escalation from peer".to_string());
+                                    let _ = sig.send_session_end(&sid, EndReason::ProtocolError, "scope_escalation").await;
+                                    if let Ok(mut guard) = self.inner.lock() {
+                                        guard.session = SessionState::Ended {
+                                            session_id: sid,
+                                            peer_id: peer,
+                                            reason: EndReason::ProtocolError,
+                                        };
+                                        guard.connection = ConnectionStatus::disconnected();
+                                    }
+                                    self.emit_snapshot();
+                                    continue;
+                                }
+                                if resp.callee_public_key.len() != 32 {
+                                    let sid = pending.session_id.clone();
+                                    let peer = pending.peer_id.clone();
+                                    self.logs.push("CallResponse missing callee public key".to_string());
+                                    let _ = sig.send_session_end(&sid, EndReason::ProtocolError, "missing_callee_public_key").await;
+                                    pending_ctrl = None;
+                                    if let Ok(mut guard) = self.inner.lock() {
+                                        guard.session = SessionState::Ended {
+                                            session_id: sid,
+                                            peer_id: peer,
+                                            reason: EndReason::ProtocolError,
+                                        };
+                                        guard.connection = ConnectionStatus::disconnected();
+                                    }
+                                    self.emit_snapshot();
                                     continue;
                                 }
                                 pending.peer_pubkey = Some(resp.callee_public_key);
@@ -1949,7 +2037,13 @@ impl AppState {
                     };
                     match cmd {
                         EngineCommand::Reconnect => {
-                            if let Some(a) = active.take() { self.teardown_active(a).await; }
+                            if let Some(a) = active.take() {
+                                let sid = a.session_id.clone();
+                                #[cfg(desktop)]
+                                self.clear_share();
+                                self.teardown_active(a).await;
+                                let _ = sig.send_session_end(&sid, EndReason::UserEnded, "reconnect").await;
+                            }
                             if let Some(mut p) = pending_host.take() { p.runtime.stop(); }
                             let _ = (pending_incoming, pending_ctrl);
                             break;
@@ -2131,6 +2225,7 @@ impl AppState {
         *pending_ctrl = Some(PendingControllerGrant {
             session_id: sid.clone(),
             peer_id: peer.clone(),
+            requested_scope: scope,
             peer_pubkey: None,
             granted_scope: None,
         });
@@ -2231,6 +2326,15 @@ impl AppState {
         {
             let mut rt = runtime;
             rt.stop();
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.session = SessionState::Ended {
+                    session_id: inc.session_id,
+                    peer_id: inc.caller_id,
+                    reason: EndReason::Timeout,
+                };
+                guard.connection = ConnectionStatus::disconnected();
+            }
+            self.emit_snapshot();
             return Err(err.to_string());
         }
 
@@ -2435,14 +2539,34 @@ impl AppState {
         ));
         self.emit_snapshot();
 
+        self.clipboard_sync_enabled.store(false, Ordering::Release);
+        #[cfg(desktop)]
+        if let Ok(mut h) = self.clipboard_last_hash.lock() {
+            *h = None;
+        }
         let (mut capture, injector) = pending.runtime.split();
         let capture_stop = capture.stop_handle();
-        let capture_wake = Arc::new((Mutex::new(0u64), std::sync::Condvar::new()));
+        let capture_wake: Arc<(Mutex<(u64, bool)>, std::sync::Condvar)> =
+            Arc::new((Mutex::new((0u64, false)), std::sync::Condvar::new()));
         let injector_arc = Arc::new(AsyncMutex::new(Some(injector)));
-        let host_ctrl = HostRuntimeControl {
+        // Single-slot latest-frame mailbox with Condvar backpressure so the capture thread
+        // waits for the writer to pick up the previous frame instead of evicting unsent
+        // H.264 P-frames / NDVT tile diffs and triggering 500ms encoder restarts.
+        let latest_video: Arc<(
+            Mutex<Option<crate::host_runtime::EncodedPacket>>,
+            std::sync::Condvar,
+            Notify,
+        )> = Arc::new((Mutex::new(None), std::sync::Condvar::new(), Notify::new()));
+        let latest_video_writer = Arc::clone(&latest_video);
+        let host_force_keyframe = Arc::new(AtomicBool::new(false));
+        let host_force_kf_cap = Arc::clone(&host_force_keyframe);
+        let host_force_kf_reader = Arc::clone(&host_force_keyframe);
+        let mut host_ctrl = HostRuntimeControl {
             injector: Arc::clone(&injector_arc),
             capture_stop: capture_stop.clone(),
             capture_wake: Arc::clone(&capture_wake),
+            latest_video_wake: Arc::clone(&latest_video),
+            capture_thread: None,
             granted_scope: Arc::new(Mutex::new(pending.granted_scope)),
             input_enabled: Arc::new(AtomicBool::new(
                 pending.granted_scope == SessionScope::Control,
@@ -2468,24 +2592,23 @@ impl AppState {
                 *slot = Some(link);
             }
         }
-        // Single-slot latest-frame mailbox with Condvar backpressure so the capture thread
-        // waits for the writer to pick up the previous frame instead of evicting unsent
-        // H.264 P-frames / NDVT tile diffs and triggering 500ms encoder restarts.
-        let latest_video: Arc<(
-            Mutex<Option<crate::host_runtime::EncodedPacket>>,
-            std::sync::Condvar,
-            Notify,
-        )> = Arc::new((Mutex::new(None), std::sync::Condvar::new(), Notify::new()));
-        let latest_video_writer = Arc::clone(&latest_video);
-        let host_force_keyframe = Arc::new(AtomicBool::new(false));
-        let host_force_kf_cap = Arc::clone(&host_force_keyframe);
-        let host_force_kf_reader = Arc::clone(&host_force_keyframe);
 
-        // Writer task: prioritizes Control/Probe/Audio packets via express lane, pops freshest Video
+        // Writer task: prioritizes Control/Probe/Audio via express lane, then Video, then FileChunks
+        // so active file transfers never starve interactive remote desktop frames.
         let sid_writer = pending.session_id.clone();
         let engine_writer = Arc::clone(self);
         let writer_task = tokio::spawn(async move {
+            #[cfg(desktop)]
+            let mut deferred_chunks: VecDeque<(
+                E2EPacket,
+                tokio::sync::OwnedSemaphorePermit,
+            )> = VecDeque::new();
             loop {
+                #[cfg(desktop)]
+                let has_chunk = !deferred_chunks.is_empty();
+                #[cfg(not(desktop))]
+                let has_chunk = false;
+
                 tokio::select! {
                     biased;
                     maybe_ctrl = ctrl_rx.recv() => {
@@ -2500,11 +2623,8 @@ impl AppState {
                                 }
                             }
                             #[cfg(desktop)]
-                            Some(OutgoingControl::FileChunk(pkt,_permit)) => {
-                                if tx.send_packet(&pkt).await.is_err() {
-                                    engine_writer.notify_channel_ended(&sid_writer,EndReason::Timeout,"transfer_send_failed");
-                                    break;
-                                }
+                            Some(OutgoingControl::FileChunk(pkt, permit)) => {
+                                deferred_chunks.push_back((pkt, permit));
                             }
                             Some(OutgoingControl::Packet(pkt)) => {
                                 if tx.send_packet_priority(&pkt).await.is_err() {
@@ -2533,6 +2653,15 @@ impl AppState {
                             }
                         }
                     }
+                    _ = tokio::task::yield_now(), if has_chunk => {
+                        #[cfg(desktop)]
+                        if let Some((pkt, _permit)) = deferred_chunks.pop_front() {
+                            if tx.send_packet(&pkt).await.is_err() {
+                                engine_writer.notify_channel_ended(&sid_writer, EndReason::Timeout, "transfer_send_failed");
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             if let Ok(mut g) = latest_video_writer.0.lock() {
@@ -2552,7 +2681,7 @@ impl AppState {
         let capture_wake_thread = Arc::clone(&capture_wake);
         let topo_tx = ctrl_tx.clone();
         let topo_injector = Arc::clone(&injector_arc);
-        std::thread::spawn(move || {
+        let capture_handle = std::thread::spawn(move || {
             #[cfg(target_os = "windows")]
             let _timer_guard = novadesk_platform_windows::HighResTimerGuard::new();
             let mut frames_in_sec = 0u32;
@@ -2669,21 +2798,26 @@ impl AppState {
                 if elapsed < frame_interval && !capture.should_stop() {
                     let wait = frame_interval - elapsed;
                     if let Ok(guard) = capture_wake_thread.0.lock() {
-                        let (guard, _) = capture_wake_thread
+                        let (mut guard, _) = capture_wake_thread
                             .1
-                            .wait_timeout_while(guard, wait, |gen| {
-                                *gen == seen_wake_gen && !capture.should_stop()
+                            .wait_timeout_while(guard, wait, |state| {
+                                let (gen, urgent) = *state;
+                                let wake_allowed = urgent || profile.tier == 0;
+                                !(gen != seen_wake_gen && wake_allowed) && !capture.should_stop()
                             })
                             .unwrap_or_else(|e| e.into_inner());
-                        if *guard != seen_wake_gen {
-                            seen_wake_gen = *guard;
-                            // Avoid spinning CPU on burst input while still waking early.
-                            let floor = Duration::from_millis(4);
-                            if profile.tier == 0
-                                && tick_start.elapsed() < floor
-                                && !capture.should_stop()
-                            {
-                                std::thread::sleep(floor - tick_start.elapsed());
+                        let (gen, urgent) = *guard;
+                        if gen != seen_wake_gen {
+                            seen_wake_gen = gen;
+                            guard.1 = false;
+                            drop(guard);
+                            // Avoid spinning CPU on burst input while still waking early on healthy links.
+                            if !urgent && !capture.should_stop() {
+                                let floor = Duration::from_millis(4);
+                                let sleep_rem = floor.saturating_sub(tick_start.elapsed());
+                                if !sleep_rem.is_zero() {
+                                    std::thread::sleep(sleep_rem);
+                                }
                             }
                         }
                     } else {
@@ -2693,6 +2827,7 @@ impl AppState {
             }
             capture.stop();
         });
+        host_ctrl.capture_thread = Some(capture_handle);
 
         // Dedicated Input Injector worker: coalesces burst PointerMove events while keeping clicks/keys exact
         let (input_tx, mut input_rx) = mpsc::unbounded_channel::<RemoteInputEvent>();
@@ -2748,7 +2883,7 @@ impl AppState {
                     if inj.inject_input(&to_inject).await.is_ok() {
                         tracker_worker.record(&to_inject);
                         if let Ok(mut g) = wake_worker.0.lock() {
-                            *g = g.wrapping_add(1);
+                            g.0 = g.0.wrapping_add(1);
                             wake_worker.1.notify_one();
                         }
                     }
@@ -2774,6 +2909,8 @@ impl AppState {
             let mut rx = rx;
             let mut last_request = None::<Instant>;
             let mut last_pli = None::<Instant>;
+            let mut pending_pli = false;
+            let mut last_profile: Option<stream::Profile> = None;
             let mut last_monitor_id = 1u32;
             let mut seen_modern_probe = false;
             loop {
@@ -2812,18 +2949,6 @@ impl AppState {
                         let Some(ans) = stream::answer_ext(&bytes, stream::now()) else {
                             continue;
                         };
-                        let pli_allowed = ans.pli
-                            && last_pli.is_none_or(|at| at.elapsed() >= Duration::from_millis(80));
-                        let monitor_changed = ans.monitor_id != last_monitor_id;
-                        if !pli_allowed
-                            && !monitor_changed
-                            && last_request
-                                .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
-                        {
-                            continue;
-                        }
-                        seen_modern_probe = true;
-                        last_request = Some(Instant::now());
                         let next_profile = if ans.is_v2 {
                             stream::Profile::new_v2(
                                 decode_quality(ans.mode),
@@ -2839,14 +2964,36 @@ impl AppState {
                                 Some((ans.h264, ans.tier)),
                             )
                         };
-                        if pli_allowed || monitor_changed {
-                            if pli_allowed {
+                        let profile_changed = last_profile != Some(next_profile);
+                        let monitor_changed = ans.monitor_id != last_monitor_id;
+                        if ans.pli {
+                            pending_pli = true;
+                        }
+                        let pli_ready = pending_pli
+                            && last_pli.is_none_or(|at| at.elapsed() >= Duration::from_millis(80));
+                        if !pli_ready
+                            && !monitor_changed
+                            && !profile_changed
+                            && last_request
+                                .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
+                        {
+                            continue;
+                        }
+                        seen_modern_probe = true;
+                        last_request = Some(Instant::now());
+                        last_profile = Some(next_profile);
+                        if pli_ready || monitor_changed || profile_changed {
+                            if pli_ready {
                                 last_pli = Some(Instant::now());
+                                pending_pli = false;
                             }
                             last_monitor_id = ans.monitor_id;
-                            host_force_kf_reader.store(true, Ordering::Release);
+                            if pli_ready || monitor_changed {
+                                host_force_kf_reader.store(true, Ordering::Release);
+                            }
                             if let Ok(mut g) = wake_reader.0.lock() {
-                                *g = g.wrapping_add(1);
+                                g.0 = g.0.wrapping_add(1);
+                                g.1 = true;
                                 wake_reader.1.notify_one();
                             }
                         }
@@ -3087,6 +3234,30 @@ impl AppState {
                 }
                 tokio::select! {
                     biased;
+                    _ = profile_notify.notified() => {
+                        let req = build_probe(probe_seq);
+                        probe_seq = probe_seq.wrapping_add(1);
+                        if tx.send_packet_priority(&req).await.is_err() {
+                            engine_writer.notify_channel_ended(
+                                &sid_writer,
+                                EndReason::Timeout,
+                                "controller_send_failed",
+                            );
+                            break;
+                        }
+                    }
+                    _ = probe.tick() => {
+                        let req = build_probe(probe_seq);
+                        probe_seq = probe_seq.wrapping_add(1);
+                        if tx.send_packet_priority(&req).await.is_err() {
+                            engine_writer.notify_channel_ended(
+                                &sid_writer,
+                                EndReason::Timeout,
+                                "controller_send_failed",
+                            );
+                            break;
+                        }
+                    }
                     maybe_inp = input_rx.recv() => {
                         let Some(mut inp) = maybe_inp else { break };
                         if matches!(inp.event, RemoteInputEvent::PointerMove { .. }) {
@@ -3100,18 +3271,6 @@ impl AppState {
                             }
                         }
                         if tx.send_packet_priority(&E2EPacket::Input(inp)).await.is_err() {
-                            engine_writer.notify_channel_ended(
-                                &sid_writer,
-                                EndReason::Timeout,
-                                "controller_send_failed",
-                            );
-                            break;
-                        }
-                    }
-                    _ = profile_notify.notified() => {
-                        let req = build_probe(probe_seq);
-                        probe_seq = probe_seq.wrapping_add(1);
-                        if tx.send_packet_priority(&req).await.is_err() {
                             engine_writer.notify_channel_ended(
                                 &sid_writer,
                                 EndReason::Timeout,
@@ -3151,18 +3310,6 @@ impl AppState {
                             }
                         }
                     }
-                    _ = probe.tick() => {
-                        let req = build_probe(probe_seq);
-                        probe_seq = probe_seq.wrapping_add(1);
-                        if tx.send_packet_priority(&req).await.is_err() {
-                            engine_writer.notify_channel_ended(
-                                &sid_writer,
-                                EndReason::Timeout,
-                                "controller_send_failed",
-                            );
-                            break;
-                        }
-                    }
                 }
             }
         });
@@ -3181,8 +3328,8 @@ impl AppState {
             let mut network = stream::Network::default();
             let mut frames_in_sec = 0u32;
             let mut sec_started = Instant::now();
-            let mut last_cached_at = Instant::now() - Duration::from_secs(1);
-            let mut last_snapshot_at = Instant::now() - Duration::from_secs(5);
+            let mut last_cached_at: Option<Instant> = None;
+            let mut last_snapshot_at: Option<Instant> = None;
             let mut last_emitted = (0u32, 0u32, 0u32, None::<u32>);
             let mut latest_rtt: Option<u32> = None;
             loop {
@@ -3198,7 +3345,9 @@ impl AppState {
                         engine_reader.audio_frame(&sid_reader, &frame);
                     }
                     #[cfg(desktop)]
-                    Ok(E2EPacket::Video(frame)) if frame.starts_with(share::MAGIC) => {
+                    Ok(E2EPacket::Video(frame))
+                        if frame.starts_with(share::MAGIC) && !stream::is_video_packet(&frame) =>
+                    {
                         engine_reader.receive_share(&sid_reader, &frame);
                     }
                     Ok(E2EPacket::Video(mut pkt)) => {
@@ -3230,18 +3379,21 @@ impl AppState {
                         res_h_atomic.store(height, Ordering::Relaxed);
                         let is_independent = is_independent_video_frame(&payload);
                         let mut pending_cache = Some(payload);
-                        if let Ok(ch_guard) = video_ch_arc.lock() {
+                        if let Ok(mut ch_guard) = video_ch_arc.lock() {
                             if let Some(ch) = ch_guard.as_ref() {
                                 if let Some(frame) = pending_cache.take() {
-                                    if is_independent
-                                        && last_cached_at.elapsed() >= Duration::from_millis(500)
-                                    {
+                                    let cache_due = last_cached_at
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+                                    if is_independent && cache_due {
                                         if let Ok(mut last_guard) = last_video_arc.lock() {
                                             *last_guard = Some(frame.clone());
-                                            last_cached_at = Instant::now();
+                                            last_cached_at = Some(Instant::now());
                                         }
                                     }
-                                    let _ = ch.send(InvokeResponseBody::Raw(frame));
+                                    if ch.send(InvokeResponseBody::Raw(frame)).is_err() {
+                                        // Clear closed channel so future keyframes populate cache cleanly.
+                                        *ch_guard = None;
+                                    }
                                 }
                             }
                         }
@@ -3249,7 +3401,7 @@ impl AppState {
                             if is_independent {
                                 if let Ok(mut last_guard) = last_video_arc.lock() {
                                     *last_guard = Some(frame);
-                                    last_cached_at = Instant::now();
+                                    last_cached_at = Some(Instant::now());
                                 }
                             }
                         }
@@ -3268,10 +3420,11 @@ impl AppState {
                                 || cur.0.abs_diff(last_emitted.0) >= 3;
                             if dims_changed
                                 || ((rtt_changed || fps_changed)
-                                    && last_snapshot_at.elapsed() >= Duration::from_millis(1800))
+                                    && last_snapshot_at
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(1800)))
                             {
                                 last_emitted = cur;
-                                last_snapshot_at = Instant::now();
+                                last_snapshot_at = Some(Instant::now());
                                 engine_reader.emit_snapshot();
                             }
                         }
@@ -3324,18 +3477,29 @@ impl AppState {
                             engine_reader.emit_snapshot();
                         }
                         ControlPacket::DisplayTopology(topo) => {
-                            if let Some(m) = topo.primary() {
+                            let cur_display =
+                                engine_reader.active_display_id.load(Ordering::Relaxed);
+                            let selected = topo.monitor(cur_display).or_else(|| topo.primary());
+                            if let Some(m) = selected {
                                 res_w_atomic.store(m.width, Ordering::Relaxed);
                                 res_h_atomic.store(m.height, Ordering::Relaxed);
-                                if let Ok(mut guard) = engine_reader.inner.lock() {
-                                    if matches!(&guard.session, SessionState::Active{session_id,..} if session_id==&sid_reader)
-                                    {
-                                        guard.displays =
-                                            topo.monitors.into_iter().take(65).collect();
+                            }
+                            let display_removed =
+                                cur_display != 1 && topo.monitor(cur_display).is_none();
+                            if display_removed {
+                                engine_reader.active_display_id.store(1, Ordering::Relaxed);
+                                engine_reader.request_keyframe();
+                            }
+                            if let Ok(mut guard) = engine_reader.inner.lock() {
+                                if matches!(&guard.session, SessionState::Active{session_id,..} if session_id==&sid_reader)
+                                {
+                                    guard.displays = topo.monitors.into_iter().take(65).collect();
+                                    if display_removed {
+                                        guard.active_display_id = 1;
                                     }
                                 }
-                                engine_reader.emit_snapshot();
                             }
+                            engine_reader.emit_snapshot();
                         }
                     },
                     Ok(_) => {}
@@ -3367,11 +3531,16 @@ impl AppState {
     fn handle_clipboard_frame(&self, frame: &[u8]) {
         if frame == crate::clipboard::ENABLE {
             self.clipboard_sync_enabled.store(true, Ordering::Release);
-            if let Some(cur) = crate::clipboard::read_text() {
-                if let Ok(mut h) = self.clipboard_last_hash.lock() {
-                    *h = Some(crate::clipboard::text_hash(&cur));
+            let last_hash = Arc::clone(&self.clipboard_last_hash);
+            let io_lock = Arc::clone(&self.clipboard_io_lock);
+            tauri::async_runtime::spawn_blocking(move || {
+                let _io = io_lock.lock();
+                if let Some(cur) = crate::clipboard::read_text() {
+                    if let Ok(mut h) = last_hash.lock() {
+                        *h = Some(crate::clipboard::text_hash(&cur));
+                    }
                 }
-            }
+            });
             self.emit_snapshot();
             return;
         }
@@ -3387,15 +3556,23 @@ impl AppState {
             return;
         };
         let hash = crate::clipboard::text_hash(text);
-        if let Ok(mut h) = self.clipboard_last_hash.lock() {
-            if *h == Some(hash) {
-                return;
-            }
-            *h = Some(hash);
+        if self
+            .clipboard_last_hash
+            .lock()
+            .is_ok_and(|h| *h == Some(hash))
+        {
+            return;
         }
         let owned = text.to_string();
+        let last_hash = Arc::clone(&self.clipboard_last_hash);
+        let io_lock = Arc::clone(&self.clipboard_io_lock);
         tauri::async_runtime::spawn_blocking(move || {
-            let _ = crate::clipboard::write_text(&owned);
+            let _io = io_lock.lock();
+            if crate::clipboard::write_text(&owned).is_ok() {
+                if let Ok(mut h) = last_hash.lock() {
+                    *h = Some(hash);
+                }
+            }
         });
     }
 
@@ -3407,6 +3584,7 @@ impl AppState {
     ) -> JoinHandle<()> {
         let sync_flag = Arc::clone(&self.clipboard_sync_enabled);
         let last_hash = Arc::clone(&self.clipboard_last_hash);
+        let io_lock = Arc::clone(&self.clipboard_io_lock);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(750));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3415,24 +3593,31 @@ impl AppState {
                 if !sync_flag.load(Ordering::Acquire) || !input_enabled.load(Ordering::Acquire) {
                     continue;
                 }
-                let Ok(Some(text)) = tokio::task::spawn_blocking(crate::clipboard::read_text).await
+                let lock = Arc::clone(&io_lock);
+                let hash_ref = Arc::clone(&last_hash);
+                let Ok(Some(pkt)) = tokio::task::spawn_blocking(move || {
+                    let _io = lock.lock();
+                    let text = crate::clipboard::read_text()?;
+                    let hash = crate::clipboard::text_hash(&text);
+                    let changed = hash_ref.lock().is_ok_and(|mut h| {
+                        if *h == Some(hash) {
+                            false
+                        } else {
+                            *h = Some(hash);
+                            true
+                        }
+                    });
+                    if changed {
+                        crate::clipboard::encode_packet(&text)
+                    } else {
+                        None
+                    }
+                })
+                .await
                 else {
                     continue;
                 };
-                let hash = crate::clipboard::text_hash(&text);
-                let changed = last_hash.lock().is_ok_and(|mut h| {
-                    if *h == Some(hash) {
-                        false
-                    } else {
-                        *h = Some(hash);
-                        true
-                    }
-                });
-                if changed {
-                    if let Some(pkt) = crate::clipboard::encode_packet(&text) {
-                        let _ = tx.send(OutgoingControl::Packet(E2EPacket::Video(pkt)));
-                    }
-                }
+                let _ = tx.send(OutgoingControl::Packet(E2EPacket::Video(pkt)));
             }
         })
     }
@@ -3453,24 +3638,31 @@ impl AppState {
                 {
                     continue;
                 }
-                let Ok(Some(text)) = tokio::task::spawn_blocking(crate::clipboard::read_text).await
+                let lock = Arc::clone(&engine.clipboard_io_lock);
+                let hash_ref = Arc::clone(&engine.clipboard_last_hash);
+                let Ok(Some(pkt)) = tokio::task::spawn_blocking(move || {
+                    let _io = lock.lock();
+                    let text = crate::clipboard::read_text()?;
+                    let hash = crate::clipboard::text_hash(&text);
+                    let changed = hash_ref.lock().is_ok_and(|mut h| {
+                        if *h == Some(hash) {
+                            false
+                        } else {
+                            *h = Some(hash);
+                            true
+                        }
+                    });
+                    if changed {
+                        crate::clipboard::encode_packet(&text)
+                    } else {
+                        None
+                    }
+                })
+                .await
                 else {
                     continue;
                 };
-                let hash = crate::clipboard::text_hash(&text);
-                let changed = engine.clipboard_last_hash.lock().is_ok_and(|mut h| {
-                    if *h == Some(hash) {
-                        false
-                    } else {
-                        *h = Some(hash);
-                        true
-                    }
-                });
-                if changed {
-                    if let Some(pkt) = crate::clipboard::encode_packet(&text) {
-                        let _ = tx.send(OutgoingControl::Packet(E2EPacket::Video(pkt)));
-                    }
-                }
+                let _ = tx.send(OutgoingControl::Packet(E2EPacket::Video(pkt)));
             }
         })
     }
@@ -3497,6 +3689,8 @@ impl AppState {
         }
         if let Ok(mut guard) = self.inner.lock() {
             guard.displays.clear();
+            guard.active_display_id = 1;
+            guard.controller_since = None;
             #[cfg(desktop)]
             {
                 guard.audio = audio::Audio::default();
@@ -3515,12 +3709,28 @@ impl AppState {
             *guard = None;
         }
         let _ = handles.ctrl_tx.send(OutgoingControl::Close);
-        if let Some(host_ctrl) = handles.host_ctrl {
+        // Allow writer task a brief window to emit the transport Close packet cleanly.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if let Some(mut host_ctrl) = handles.host_ctrl {
             host_ctrl.input_enabled.store(false, Ordering::SeqCst);
             host_ctrl.capture_stop.stop();
             if let Ok(mut g) = host_ctrl.capture_wake.0.lock() {
-                *g = g.wrapping_add(1);
+                g.0 = g.0.wrapping_add(1);
+                g.1 = true;
                 host_ctrl.capture_wake.1.notify_all();
+            }
+            if let Ok(mut slot) = host_ctrl.latest_video_wake.0.lock() {
+                *slot = None;
+                host_ctrl.latest_video_wake.1.notify_all();
+            }
+            if let Some(join) = host_ctrl.capture_thread.take() {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(400),
+                    tokio::task::spawn_blocking(move || {
+                        let _ = join.join();
+                    }),
+                )
+                .await;
             }
             let mut inj_opt = host_ctrl.injector.lock().await;
             let releases = host_ctrl.tracker.drain_releases();
@@ -3880,6 +4090,48 @@ mod tests {
         nds[4] = stream::CODEC_JPEG_TILES;
         assert!(!is_independent_video_frame(&nds));
         assert!(is_independent_video_frame(&[0u8; 24]));
+
+        // Verify share::MAGIC never collides with extended NDS1 video packets.
+        #[cfg(desktop)]
+        {
+            let prof = stream::Profile::new_v2(VideoQuality::Balanced, true, true, true, 0, 1);
+            let jpeg_pkt = stream::packet_ext(
+                prof,
+                stream::CODEC_JPEG,
+                false,
+                (1920, 1080),
+                1000,
+                100,
+                200,
+                &[0xFF, 0xD8, 0xFF, 0xD9],
+            );
+            assert!(stream::is_video_packet(&jpeg_pkt));
+            assert!(!jpeg_pkt.starts_with(share::MAGIC));
+            let h264_pkt = stream::packet_ext(
+                prof,
+                stream::CODEC_H264_KEY,
+                false,
+                (1920, 1080),
+                1000,
+                100,
+                200,
+                &[0, 0, 0, 1, 0x67, 0x42, 0x40, 0x2a],
+            );
+            assert!(stream::is_video_packet(&h264_pkt));
+            assert!(!h264_pkt.starts_with(share::MAGIC));
+            let tile_pkt = stream::packet_ext(
+                prof,
+                stream::CODEC_JPEG_TILES,
+                false,
+                (1920, 1080),
+                1000,
+                100,
+                200,
+                b"NDVT\x00\x05\xd0\x02\x01\x00",
+            );
+            assert!(stream::is_video_packet(&tile_pkt));
+            assert!(!tile_pkt.starts_with(share::MAGIC));
+        }
     }
 
     #[test]

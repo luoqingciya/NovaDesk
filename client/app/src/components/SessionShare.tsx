@@ -52,17 +52,22 @@ export function SessionShare({ sessionId, bridge, zh }: {
     if (busy) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
+    let consecutiveFailures = 0;
     async function poll() {
       const token = request.current;
       try {
         const next = await bridge.shareAction(sessionId, "status");
+        consecutiveFailures = 0;
         if (!stopped && token === request.current) {
           setStatus(prev => prev?.phase === next.phase && prev.id === next.id && prev.done === next.done &&
             prev.extended === next.extended && prev.queue?.length === next.queue?.length &&
             prev.history?.length === next.history?.length && prev.history?.[0]?.at === next.history?.[0]?.at ? prev : next);
         }
       } catch {
-        if (!stopped && token === request.current) setStatus(undefined);
+        consecutiveFailures += 1;
+        if (!stopped && token === request.current && consecutiveFailures >= 3) {
+          setStatus(undefined);
+        }
       }
       if (!stopped) timer = setTimeout(poll, 750);
     }
@@ -112,7 +117,7 @@ export function SessionShare({ sessionId, bridge, zh }: {
     {pending === "file" && <span role="status">{zh ? "正在选择或准备文件…" : "Selecting or preparing files…"}</span>}
     {pending === "save" && <span role="status">{zh ? "正在选择位置或保存文件…" : "Choosing a location or saving…"}</span>}
     {!busy && phase !== "idle" && <span role="status">{phase === "received" && copied === status.id
-      ? (zh ? "已复制" : "Copied") : messages[phase][i]}</span>}
+      ? (zh ? "已复制" : "Copied") : (messages[phase]?.[i] ?? "")}</span>}
     {active && <div className="share-content">
       <bdi>{status.name ?? (zh ? "纯文本" : "Plain text")}</bdi>
       <small>{status.done > 0 && phase !== "received" ? formatBytes(status.done) + " / " : ""}{formatBytes(status.size)}</small>
@@ -162,7 +167,7 @@ export function SessionShare({ sessionId, bridge, zh }: {
         <span>{entry.outgoing ? (zh ? "发送" : "Sent") : (zh ? "接收" : "Incoming")}</span>
         <bdi>{entry.name ?? (zh ? "纯文本" : "Plain text")}</bdi>
         <small>{formatBytes(entry.size)}</small>
-        <span>{entry.result === "received" ? (zh ? "已接收" : "Received") : messages[entry.result][i]}</span>
+        <span>{entry.result === "received" ? (zh ? "已接收" : "Received") : (messages[entry.result]?.[i] ?? "")}</span>
       </li>)}</ol>
       <button type="button" disabled={busy} onClick={() => void act("clear_history")}>
         {zh ? "清空记录" : "Clear history"}</button>

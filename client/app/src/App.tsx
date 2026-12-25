@@ -19,6 +19,7 @@ import { RemoteViewerWindow } from "./components/RemoteViewerWindow";
 import {
   detectInitialLocale,
   formatLogEntry,
+  LOCALE_STORAGE_KEY,
   MESSAGES,
   persistLocale,
   type Locale,
@@ -108,8 +109,8 @@ export function App({
   const [presenceStatus, setPresenceStatus] = useState<PresenceServiceStatus>("unavailable");
   const [waylandStatus, setWaylandStatus] = useState<WaylandPortalStatus | null>(null);
   const [policyDraft, setPolicyDraft] = useState<Unattended | null>(null);
-  const [otpEnabledDraft, setOtpEnabledDraft] = useState(true);
-  const [requirePwDraft, setRequirePwDraft] = useState(false);
+  const [otpEnabledDraft, setOtpEnabledDraft] = useState<boolean | null>(null);
+  const [requirePwDraft, setRequirePwDraft] = useState<boolean | null>(null);
   const [permanentPwInput, setPermanentPwInput] = useState("");
   const [showPermanentPwInput, setShowPermanentPwInput] = useState(false);
   const [scope, setScope] = useState<SessionScope>("control");
@@ -201,27 +202,45 @@ export function App({
   useEffect(() => {
     if (initialLocale) {
       void bridge.setLocale(initialLocale).catch(() => {});
+      return;
     }
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === LOCALE_STORAGE_KEY && (e.newValue === "zh-CN" || e.newValue === "en-US")) {
+        setLocale(e.newValue);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
   }, [bridge, initialLocale]);
+
+  const [loadAttempt, setLoadAttempt] = useState(0);
 
   useEffect(() => {
     let mounted = true;
+    let receivedPush = false;
     let unsubscribe: (() => void) | undefined;
+
+    const applySnapshotLocale = (snap: ClientSnapshot) => {
+      if (!initialLocale && (snap.locale === "zh-CN" || snap.locale === "en-US")) {
+        setLocale(snap.locale);
+      }
+    };
 
     bridge
       .getSnapshot()
       .then((snap) => {
         if (mounted) {
-          setSnapshot(snap);
+          if (!receivedPush) {
+            setSnapshot(snap);
+            applySnapshotLocale(snap);
+          }
           if (snap.capabilities.can_host) {
             void bridge.loginStartup().then(setStartup).catch((err) => setError(String(err)));
             void bridge.presenceServiceStatus().then(setPresenceStatus).catch(() => setPresenceStatus("unavailable"));
             void bridge.waylandPortalStatus().then(setWaylandStatus).catch(() => setWaylandStatus(null));
           }
-          setServerUrlInput(snap.signal_url);
-          setLocalIdInput(snap.local_device_id);
-          setOtpEnabledDraft(snap.host_auth.one_time_password_enabled);
-          setRequirePwDraft(snap.host_auth.require_password);
+          setServerUrlInput((prev) => prev || snap.signal_url);
+          setLocalIdInput((prev) => prev || snap.local_device_id);
         }
       })
       .catch((err: unknown) => {
@@ -233,7 +252,9 @@ export function App({
     bridge
       .subscribe((snap) => {
         if (mounted) {
+          receivedPush = true;
           setSnapshot(snap);
+          applySnapshotLocale(snap);
           const active = snap.session;
           if (active.kind === "active" && active.role === "controller" && active.granted_scope === "view_only") {
             setLastOutbound(prev => prev?.sessionId === active.session_id && prev.scope === "control"
@@ -242,7 +263,11 @@ export function App({
         }
       })
       .then((unsub) => {
-        unsubscribe = unsub;
+        if (mounted) {
+          unsubscribe = unsub;
+        } else {
+          unsub();
+        }
       })
       .catch(() => {});
 
@@ -250,7 +275,7 @@ export function App({
       mounted = false;
       unsubscribe?.();
     };
-  }, [bridge]);
+  }, [bridge, initialLocale, loadAttempt]);
 
   const sessionKind = snapshot?.session.kind ?? null;
   const sessionRole =
@@ -349,7 +374,23 @@ export function App({
   if (!snapshot) {
     return (
       <main className="uu-main">
-        <p>{t.loading}</p>
+        {error ? (
+          <div className="uu-error-boundary" role="alert">
+            <p>{error}</p>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => {
+                setError(null);
+                setLoadAttempt((n) => n + 1);
+              }}
+            >
+              {t.retry}
+            </button>
+          </div>
+        ) : (
+          <p>{t.loading}</p>
+        )}
       </main>
     );
   }
@@ -388,6 +429,8 @@ export function App({
         snapshot={snapshot}
         locale={locale}
         isPopupOverlay={false}
+        actionError={error}
+        onDismissError={() => setError(null)}
         onRunAction={runAction}
         onSendComboKey={sendComboKey}
         onEndSession={handleEndSession}
@@ -401,9 +444,11 @@ export function App({
     snapshot.last_reject_reason === "password_required";
   const networkDirty = serverUrlInput !== snapshot.signal_url || localIdInput !== snapshot.local_device_id;
   const policy = policyDraft ?? snapshot.host_auth.unattended;
+  const effectiveOtpEnabled = otpEnabledDraft ?? snapshot.host_auth.one_time_password_enabled;
+  const effectiveRequirePw = requirePwDraft ?? snapshot.host_auth.require_password;
   const securityDirty = policyDraft !== null ||
-    otpEnabledDraft !== snapshot.host_auth.one_time_password_enabled ||
-    requirePwDraft !== snapshot.host_auth.require_password || !!permanentPwInput;
+    effectiveOtpEnabled !== snapshot.host_auth.one_time_password_enabled ||
+    effectiveRequirePw !== snapshot.host_auth.require_password || !!permanentPwInput;
   const logs = activeTab === "logs" ? snapshot.activity_log.map(entry => ({
     level: classifyLogEntry(entry), text: formatLogEntry(entry, locale),
   })).filter(item => (!issuesOnly || item.level === "warn" || item.level === "error") &&
@@ -463,15 +508,15 @@ export function App({
     e.preventDefault();
     saveSettings(async () => {
       const next = await bridge.updateHostAuthConfig({
-        oneTimePasswordEnabled: otpEnabledDraft,
+        oneTimePasswordEnabled: effectiveOtpEnabled,
         unattended: policy,
-        requirePassword: requirePwDraft,
+        requirePassword: effectiveRequirePw,
         permanentPassword: permanentPwInput,
         clearPermanentPassword: false,
       });
       setPolicyDraft(null);
-      setOtpEnabledDraft(next.host_auth.one_time_password_enabled);
-      setRequirePwDraft(next.host_auth.require_password);
+      setOtpEnabledDraft(null);
+      setRequirePwDraft(null);
       setPermanentPwInput("");
       setShowPermanentPwInput(false);
       setConfirmClear(false);
@@ -601,9 +646,6 @@ export function App({
             </span>
             <span className="uu-controlling-desc">{t.controllingBannerDesc}</span>
           </div>
-          <button type="button" onClick={handleEndSession}>
-            {t.disconnectAllBtn}
-          </button>
         </div>
 
         <div className="uu-preview-card">
@@ -755,8 +797,8 @@ export function App({
           ))}
         </nav>
         <div className="uu-sidebar-footer">
-          <button className="collapse-nav icon-action" title={compact ? t.wideNav : t.narrowNav}
-            onClick={toggleCompact}>{compact ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}</button>
+          <button className="collapse-nav icon-action" aria-label={compact ? t.wideNav : t.narrowNav} title={compact ? t.wideNav : t.narrowNav}
+            onClick={toggleCompact}>{compact ? <PanelLeftOpen size={17} aria-hidden="true" /> : <PanelLeftClose size={17} aria-hidden="true" />}</button>
           <details className="device-details">
             <summary><Laptop size={18} />{t.platformBadge(capabilities.platform)}</summary>
             <div>{t.localDevice(snapshot.local_device_id)}</div>
@@ -867,12 +909,12 @@ export function App({
                     <div className="access-heading">
                       <h2 id="this-device-heading"><Monitor />{t.thisDeviceHeading}</h2>
                       {isDesktop && (
-                        <button type="button" className="icon-action" title={t.configureAuthBtn}
+                        <button type="button" className="icon-action" aria-label={t.configureAuthBtn} title={t.configureAuthBtn}
                           onClick={() => {
                             setSettingsSubTab("security");
                             navigateTab("settings");
                           }}>
-                          <ShieldCheck />
+                          <ShieldCheck aria-hidden="true" />
                         </button>
                       )}
                     </div>
@@ -880,9 +922,9 @@ export function App({
                       <span className="field-label">{t.localIdEditLabel}</span>
                       <div className="credential">
                         <strong className="tabular">{formatGroupedDeviceId(snapshot.local_device_id)}</strong>
-                        <button className="icon-action" title={copiedId ? t.copiedIdBtn : t.copyIdBtn}
+                        <button className="icon-action" aria-label={copiedId ? t.copiedIdBtn : t.copyIdBtn} title={copiedId ? t.copiedIdBtn : t.copyIdBtn}
                           onClick={() => void copyText(snapshot.local_device_id, setCopiedId)}>
-                          {copiedId ? <Check /> : <Copy />}
+                          {copiedId ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
                         </button>
                       </div>
                     </div>
@@ -895,15 +937,16 @@ export function App({
                               <>
                                 <code>{showHostOtp ? snapshot.host_auth.one_time_password : "••••••"}</code>
                                 <button className="icon-action" aria-pressed={showHostOtp}
+                                  aria-label={`${showHostOtp ? t.hidePasswordBtn : t.showPasswordBtn} ${t.otpLabel}`}
                                   title={`${showHostOtp ? t.hidePasswordBtn : t.showPasswordBtn} ${t.otpLabel}`}
                                   onClick={() => setShowHostOtp(v => !v)}>
-                                  {showHostOtp ? <EyeOff /> : <Eye />}
+                                  {showHostOtp ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
                                 </button>
-                                <button className="icon-action" title={copiedOtp ? t.copiedPasswordBtn : t.copyPasswordBtn}
+                                <button className="icon-action" aria-label={copiedOtp ? t.copiedPasswordBtn : t.copyPasswordBtn} title={copiedOtp ? t.copiedPasswordBtn : t.copyPasswordBtn}
                                   onClick={() => void copyText(snapshot.host_auth.one_time_password, setCopiedOtp)}>
-                                  {copiedOtp ? <Check /> : <Copy />}
+                                  {copiedOtp ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
                                 </button>
-                                <button className="icon-action" title={t.refreshOtpBtn}
+                                <button className="icon-action" aria-label={t.refreshOtpBtn} title={t.refreshOtpBtn}
                                   onClick={() => void runAction(async () => {
                                     const next = await bridge.refreshOneTimePassword();
                                     setCopiedOtp(false);
@@ -912,7 +955,7 @@ export function App({
                                     setTimeout(() => setRefreshed(false), 1500);
                                     return next;
                                   })}>
-                                  {refreshed ? <Check /> : <RefreshCw />}
+                                  {refreshed ? <Check aria-hidden="true" /> : <RefreshCw aria-hidden="true" />}
                                 </button>
                               </>
                             ) : t.otpDisabledLabel}
@@ -1437,10 +1480,10 @@ export function App({
                                 {presenceStatus === "not_installed" && (
                                   <span className="uu-device-sub">{t.presenceInstallHint}</span>
                                 )}
-                                {requirePwDraft && !snapshot.host_auth.has_permanent_password && !permanentPwInput.trim() && (
+                                {effectiveRequirePw && !snapshot.host_auth.has_permanent_password && !permanentPwInput.trim() && (
                                   <span className="uu-device-sub" role="alert">{t.unattendedRequirePwNoPermWarn}</span>
                                 )}
-                                {!requirePwDraft && !snapshot.host_auth.has_permanent_password && !permanentPwInput.trim() && Object.keys(policy.trusted).length === 0 && (
+                                {!effectiveRequirePw && !snapshot.host_auth.has_permanent_password && !permanentPwInput.trim() && Object.keys(policy.trusted).length === 0 && (
                                   <span className="uu-device-sub" role="alert">{t.unattendedNoCredentialWarn}</span>
                                 )}
                               </div>
@@ -1488,13 +1531,13 @@ export function App({
                           <div className="uu-setting-row">
                             <div className="uu-setting-row-label">
                               <strong className="uu-setting-title">{t.trustedPeers}</strong>
-                              <span className="uu-device-sub">{requirePwDraft ? t.trustDisabled : t.trustedHelp}</span>
+                              <span className="uu-device-sub">{effectiveRequirePw ? t.trustDisabled : t.trustedHelp}</span>
                               {Object.entries({ ...snapshot.host_auth.known_peers, ...policy.trusted }).map(([id, pin]) => {
                                 const alias = snapshot.saved_devices.find((d) => d.id === id)?.alias;
                                 return (
                                   <label key={id} title={pin}>
                                     <input type="checkbox" checked={policy.trusted[id] === pin}
-                                      disabled={saving || ((!policy.enabled || requirePwDraft) && !policy.trusted[id])}
+                                      disabled={saving || ((!policy.enabled || effectiveRequirePw) && !policy.trusted[id])}
                                       onChange={(e) => {
                                         const trusted = { ...policy.trusted };
                                         if (e.target.checked) trusted[id] = pin;
@@ -1525,13 +1568,13 @@ export function App({
                           </div>
                           <div className="uu-setting-control">
                             <span className="uu-switch-state" aria-hidden="true">
-                              {otpEnabledDraft ? t.switchOnText : t.switchOffText}
+                              {effectiveOtpEnabled ? t.switchOnText : t.switchOffText}
                             </span>
                             <input
                               id="otp-switch" disabled={saving}
                               type="checkbox"
                               className="uu-switch"
-                              checked={otpEnabledDraft}
+                              checked={effectiveOtpEnabled}
                               onChange={(e) => setOtpEnabledDraft(e.target.checked)}
                             />
                           </div>
@@ -1553,13 +1596,13 @@ export function App({
                           </div>
                           <div className="uu-setting-control">
                             <span className="uu-switch-state" aria-hidden="true">
-                              {requirePwDraft ? t.switchOnText : t.switchOffText}
+                              {effectiveRequirePw ? t.switchOnText : t.switchOffText}
                             </span>
                             <input
                               id="require-pw-switch" disabled={saving}
                               type="checkbox"
                               className="uu-switch"
-                              checked={requirePwDraft}
+                              checked={effectiveRequirePw}
                               onChange={(e) => setRequirePwDraft(e.target.checked)}
                             />
                           </div>
@@ -1610,8 +1653,8 @@ export function App({
                                     setPermanentPwInput("");
                                     setShowPermanentPwInput(false);
                                     setPolicyDraft(null);
-                                    setOtpEnabledDraft(snapshot.host_auth.one_time_password_enabled);
-                                    setRequirePwDraft(snapshot.host_auth.require_password);
+                                    setOtpEnabledDraft(null);
+                                    setRequirePwDraft(null);
                                   }}>{t.discard}</button>
                                 </>
                               )}

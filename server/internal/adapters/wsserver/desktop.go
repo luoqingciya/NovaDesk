@@ -25,16 +25,19 @@ func (t *desktopTicket) allow(session, peer string) {
 	t.next = time.Time{}
 }
 
-func (t *desktopTicket) begin(q *pb.DesktopQuery) string {
+func (t *desktopTicket) begin(q *pb.DesktopQuery) (string, string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
-	if t.session != q.SessionId || !now.Before(t.until) || now.Before(t.next) {
-		return ""
+	if t.session != q.SessionId || !now.Before(t.until) {
+		return "", "expired"
+	}
+	if now.Before(t.next) {
+		return "", "waiting"
 	}
 	t.probe = q.ProbeId
 	t.next = now.Add(2 * time.Second)
-	return t.peer
+	return t.peer, ""
 }
 
 func (t *desktopTicket) consume(session, probe, peer string) bool {
@@ -51,14 +54,14 @@ func (h *Hub) desktopQuery(ctx context.Context, c *clientConn, id string, q *pb.
 	if id == "" || h.connection(id) != c {
 		return
 	}
-	peer := c.desktop.begin(q)
+	peer, errState := c.desktop.begin(q)
 	answer := func(state string, key []byte) {
 		_ = c.sendEnvelope(h.newEnvelope(&pb.Envelope_DesktopReply{DesktopReply: &pb.DesktopReply{
 			SessionId: q.SessionId, ProbeId: q.ProbeId, State: state, PeerPublicKey: key,
 		}}))
 	}
 	if peer == "" {
-		answer("expired", nil)
+		answer(errState, nil)
 		return
 	}
 	caller, ok, err := h.svc.GetLease(ctx, id)

@@ -198,3 +198,56 @@ it("recovers from transient decoder errors via PLI and falls back after 3 consec
   expect(await avc.decode(new Uint8Array(8), true)).toBeNull();
   expect(fallback).toHaveBeenCalledTimes(1);
 });
+
+it("does not falsely stall on a single buffered frame over a static desktop and drops stale post-reset frames", async () => {
+  vi.useFakeTimers();
+  const fallback = vi.fn();
+  const emitted: string[] = [];
+  let emitCb!: (f: VideoFrame) => void;
+  const resetSpy = vi.fn();
+  vi.stubGlobal("VideoDecoder", class {
+    static isConfigSupported = vi.fn(async () => ({ supported: true }));
+    state = "configured";
+    constructor(init: { output: (f: VideoFrame) => void }) {
+      emitCb = init.output;
+    }
+    configure() {}
+    decode() {}
+    reset() {
+      resetSpy();
+    }
+    close() {
+      this.state = "closed";
+    }
+  });
+  vi.stubGlobal("EncodedVideoChunk", class {
+    timestamp: number;
+    constructor(init: { timestamp: number }) {
+      this.timestamp = init.timestamp;
+    }
+  });
+
+  const avc = new AvcDecoder<string>(fallback, vi.fn(), (frame, _ms, tag) => {
+    emitted.push(tag);
+    frame.close();
+  });
+  expect(await avc.available()).toBe(true);
+
+  // Initial keyframe emits normally -> hasEmitted becomes true.
+  expect(avc.submit(new Uint8Array(8), true, "k0")).toBe(true);
+  emitCb({ timestamp: 16667, close: vi.fn() } as unknown as VideoFrame);
+  expect(emitted).toEqual(["k0"]);
+
+  // A single buffered P-frame sitting on a static desktop for 5s must NOT trigger fallback.
+  expect(avc.submit(new Uint8Array(8), false, "p1")).toBe(true);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(fallback).not.toHaveBeenCalled();
+
+  // After resetStream, any late output from the previous epoch must be closed and discarded.
+  avc.resetStream();
+  expect(resetSpy).toHaveBeenCalledTimes(1);
+  const staleClose = vi.fn();
+  emitCb({ timestamp: 33334, close: staleClose } as unknown as VideoFrame);
+  expect(staleClose).toHaveBeenCalledTimes(1);
+  expect(emitted).toEqual(["k0"]);
+});

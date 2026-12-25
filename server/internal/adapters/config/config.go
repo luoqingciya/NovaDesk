@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -34,6 +35,7 @@ type Config struct {
 	MaxConnsPerIP         int
 	RateLimitPerSec       float64
 	AllowedOrigins        []string
+	TrustedProxies        []string
 	Version               string
 }
 
@@ -58,7 +60,22 @@ func LoadFromEnv(defaultAddr string) Config {
 		MaxConnsPerIP:         intEnvOrDefault("NOVADESK_MAX_CONNS_PER_IP", 64),
 		RateLimitPerSec:       float64EnvOrDefault("NOVADESK_RATE_LIMIT_PER_SEC", 30),
 		AllowedOrigins:        csvEnv("NOVADESK_ALLOWED_ORIGINS"),
-		Version:               envOrDefault("NOVADESK_VERSION", "0.1.0-Beta.4"),
+		TrustedProxies:        csvEnv("NOVADESK_TRUSTED_PROXIES"),
+		Version:               envOrDefault("NOVADESK_VERSION", "0.1.0-Beta.5"),
+	}
+}
+
+// ParseLogLevel maps NOVADESK_LOG_LEVEL strings to slog.Level (defaults to LevelInfo).
+func ParseLogLevel(raw string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
 	}
 }
 
@@ -95,14 +112,19 @@ func WriteKeypairFiles(dir string) (signingPath, verifyPath, fingerprint string,
 	return signingPath, verifyPath, KeyFingerprint(pub), nil
 }
 
-// LoadOrCreateSigningKey loads a 32-byte Ed25519 seed (hex) from env or file, or generates a fresh keypair.
+// LoadOrCreateSigningKey loads a 32-byte Ed25519 seed (hex) from env or file, or generates a fresh keypair
+// only when the configured file does not yet exist. Non-ENOENT read errors fail fast instead of overwriting keys.
 func LoadOrCreateSigningKey(hexVal, filePath string) (ed25519.PrivateKey, error) {
 	if raw := strings.TrimSpace(hexVal); raw != "" {
 		return parseSigningSeedHex(raw)
 	}
 	if filePath != "" {
-		if data, err := os.ReadFile(filePath); err == nil {
+		data, err := os.ReadFile(filePath)
+		if err == nil {
 			return parseSigningSeedHex(string(data))
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read voucher signing key %s: %w", filePath, err)
 		}
 	}
 	seed := make([]byte, ed25519.SeedSize)
