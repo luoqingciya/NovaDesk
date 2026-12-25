@@ -124,9 +124,6 @@ fn is_link_local_v6(ip: Ipv6Addr) -> bool {
 pub fn discover_local_lan_ips(extra_probe: Option<SocketAddr>) -> Vec<IpAddr> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-        return found;
-    };
     let mut targets: Vec<SocketAddr> = vec![
         "192.0.2.1:80".parse().unwrap(),
         "8.8.8.8:80".parse().unwrap(),
@@ -137,6 +134,9 @@ pub fn discover_local_lan_ips(extra_probe: Option<SocketAddr>) -> Vec<IpAddr> {
         }
     }
     for target in targets {
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
         if sock.connect(target).is_ok() {
             if let Ok(addr) = sock.local_addr() {
                 let ip = addr.ip();
@@ -159,9 +159,6 @@ pub fn discover_local_lan_ip() -> Option<IpAddr> {
 pub fn discover_local_ipv6_ips(extra_probe: Option<SocketAddr>) -> Vec<IpAddr> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-    let Ok(sock) = UdpSocket::bind("[::]:0") else {
-        return found;
-    };
 
     let mut targets: Vec<SocketAddr> = vec![
         "[2001:4860:4860::8888]:80".parse().unwrap(),
@@ -175,6 +172,9 @@ pub fn discover_local_ipv6_ips(extra_probe: Option<SocketAddr>) -> Vec<IpAddr> {
     }
 
     for target in targets {
+        let Ok(sock) = UdpSocket::bind("[::]:0") else {
+            continue;
+        };
         if sock.connect(target).is_ok() {
             if let Ok(local) = sock.local_addr() {
                 if let IpAddr::V6(v6) = local.ip() {
@@ -203,6 +203,37 @@ pub fn discover_local_ipv6_ips(extra_probe: Option<SocketAddr>) -> Vec<IpAddr> {
     found
 }
 
+fn bind_v6_only_tcp_listener(addr: SocketAddr) -> Option<(TcpListener, SocketAddr)> {
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .ok()?;
+    let _ = sock.set_only_v6(true);
+    sock.set_nonblocking(true).ok()?;
+    sock.bind(&addr.into()).ok()?;
+    sock.listen(128).ok()?;
+    let std_ln: std::net::TcpListener = sock.into();
+    let tokio_ln = TcpListener::from_std(std_ln).ok()?;
+    let local_addr = tokio_ln.local_addr().ok()?;
+    Some((tokio_ln, local_addr))
+}
+
+pub(crate) fn bind_v6_only_udp_socket(addr: SocketAddr) -> Option<tokio::net::UdpSocket> {
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .ok()?;
+    let _ = sock.set_only_v6(true);
+    sock.set_nonblocking(true).ok()?;
+    sock.bind(&addr.into()).ok()?;
+    let std_udp: UdpSocket = sock.into();
+    tokio::net::UdpSocket::from_std(std_udp).ok()
+}
+
 pub struct DirectListener {
     listener: TcpListener,
     local_addr: SocketAddr,
@@ -219,13 +250,7 @@ impl DirectListener {
             .map_err(|e| TransportError::DirectFailed(format!("local_addr failed: {e}")))?;
 
         let secondary_v6 = if addr.ip().is_unspecified() && addr.is_ipv4() {
-            match TcpListener::bind("[::]:0").await {
-                Ok(v6_ln) => match v6_ln.local_addr() {
-                    Ok(v6_addr) => Some((v6_ln, v6_addr)),
-                    Err(_) => None,
-                },
-                Err(_) => None,
-            }
+            bind_v6_only_tcp_listener(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
         } else {
             None
         };

@@ -20,7 +20,14 @@ impl LinuxHostProbe {
                 "/usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service",
             )
             .exists();
-        let x11_socket_present = Path::new("/tmp/.X11-unix").exists();
+        let x11_socket_present = std::fs::read_dir("/tmp/.X11-unix").ok().is_some_and(|rd| {
+            rd.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with('X') && name.len() > 1)
+            })
+        });
 
         let env = ProbeEnv {
             xdg_session_type: std::env::var("XDG_SESSION_TYPE").ok(),

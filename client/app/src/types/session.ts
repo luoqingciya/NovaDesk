@@ -112,6 +112,7 @@ export interface HostAuthState {
 
 export interface ClientSnapshot {
   displays?: { id: number; x: number; y: number; width: number; height: number; primary: boolean; scale_factor: number }[];
+  active_display_id?: number;
   audio_state?: "off" | "requested" | "live" | "failed";
   local_device_id: string;
   device_fingerprint: string;

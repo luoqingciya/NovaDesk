@@ -26,8 +26,62 @@ pub fn write_text(text: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn read_text() -> Option<String> {
+fn run_bounded_read(bin: &str, args: &[&str]) -> Option<Result<Vec<u8>, ()>> {
+    use std::io::Read;
     use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::with_capacity(4096);
+        let mut limited = (&mut stdout).take((MAX_TEXT_BYTES + 1) as u64);
+        let res = limited.read_to_end(&mut buf);
+        let _ = tx.send(res.map(|_| buf));
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(450);
+    let data = match rx.recv_timeout(Duration::from_millis(450)) {
+        Ok(Ok(buf)) => buf,
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Some(Err(()));
+        }
+    };
+    // Wait briefly for exit; if oversized (still writing), kill & reap cleanly.
+    if data.len() > MAX_TEXT_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Some(Err(()));
+    }
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Some(if status.success() { Ok(data) } else { Err(()) });
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(Err(()));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_text() -> Option<String> {
     let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     let attempts: &[(&str, &[&str])] = if is_wayland {
         &[
@@ -43,18 +97,15 @@ pub fn read_text() -> Option<String> {
         ]
     };
     for &(bin, args) in attempts {
-        let Ok(out) = Command::new(bin)
-            .args(args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        else {
-            continue;
-        };
-        if out.status.success() && !out.stdout.is_empty() && out.stdout.len() <= MAX_TEXT_BYTES {
-            if let Ok(text) = String::from_utf8(out.stdout) {
-                return Some(text);
+        match run_bounded_read(bin, args) {
+            None => continue, // Binary missing
+            Some(Ok(bytes)) => {
+                if bytes.is_empty() || bytes.len() > MAX_TEXT_BYTES {
+                    return None;
+                }
+                return String::from_utf8(bytes).ok();
             }
+            Some(Err(())) => continue,
         }
     }
     None
@@ -64,6 +115,8 @@ pub fn read_text() -> Option<String> {
 pub fn write_text(text: &str) -> Result<(), String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
     if text.len() > MAX_TEXT_BYTES {
         return Err("clipboard text too large".to_string());
     }
@@ -91,13 +144,39 @@ pub fn write_text(text: &str) -> Result<(), String> {
         else {
             continue;
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        // wl-copy forks/stays alive to serve clipboard; xclip -i forks unless closed; wait only briefly
-        if bin == "xsel" {
+        let write_ok = child
+            .stdin
+            .take()
+            .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+        if !write_ok {
+            let _ = child.kill();
             let _ = child.wait();
+            continue;
         }
+        // Check quickly if the helper failed immediately (e.g. missing display/socket).
+        // wl-copy / xclip stay alive or double-fork to own the clipboard; spawn a reaper
+        // thread so their exited children never accumulate as zombies (<defunct>).
+        let check_until = Instant::now() + Duration::from_millis(60);
+        let mut exited_status = None;
+        while Instant::now() < check_until {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exited_status = Some(status);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+        if let Some(status) = exited_status {
+            if status.success() {
+                return Ok(());
+            }
+            continue;
+        }
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
         return Ok(());
     }
     Err("no clipboard utility available (install wl-clipboard, xclip, or xsel)".to_string())

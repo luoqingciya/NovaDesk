@@ -51,8 +51,9 @@ export function DesktopWait({ initial, sessionId, bridge, zh, onReady }: {
         ready.current();
         return;
       }
-      setStatus(state);
-      if (["waiting", "locked", "busy", "offline"].includes(state)) {
+      const nextStatus: keyof typeof messages = state in messages ? state : "error";
+      setStatus(nextStatus);
+      if (["waiting", "locked", "busy", "offline"].includes(nextStatus)) {
         timer = setTimeout(poll, 5000);
       } else stop();
     }
@@ -67,7 +68,7 @@ export function DesktopWait({ initial, sessionId, bridge, zh, onReady }: {
       {!status && <p role="alert">{initial}</p>}
       <p>{zh ? "在此页最多等待 5 分钟。可信设备可免密重连一次。" :
         "Stay here for up to 5 minutes. Trusted devices can reconnect once without a password."}</p>
-      {status && <p role="status">{messages[status][zh ? 0 : 1]}</p>}
+      {status && <p role="status">{messages[status]?.[zh ? 0 : 1] ?? ""}</p>}
       {running
         ? <button type="button" onClick={() => { cancel.current?.(); setStatus(null); }}>
           {zh ? "取消等待" : "Cancel wait"}</button>

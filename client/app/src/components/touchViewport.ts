@@ -13,6 +13,8 @@ export class TouchViewport {
   private startedAt = 0;
   private dragging = false;
   private pair?: Point[];
+  private scrollAccX = 0;
+  private scrollAccY = 0;
   zoom?: number;
 
   position(rect: Rect) {
@@ -25,6 +27,8 @@ export class TouchViewport {
   cancel() {
     this.start = this.pair = this.zoom = undefined;
     this.dragging = false;
+    this.scrollAccX = 0;
+    this.scrollAccY = 0;
   }
 
   reset() {
@@ -53,16 +57,47 @@ export class TouchViewport {
       if (this.pair && type === "touchmove") {
         const [u, v] = this.pair;
         const current = this.zoom ?? zoom;
-        this.zoom = Math.min(5, Math.max(1, current * distance(a, b) / Math.max(1, distance(u, v))));
-        // Keep the same remote point under the moving midpoint.
-        const ratio = this.zoom / current;
-        this.x += (a.x + b.x) / 2 - dx - ((u.x + v.x) / 2 - dx) * ratio;
-        this.y += (a.y + b.y) / 2 - dy - ((u.y + v.y) / 2 - dy) * ratio;
+        const oldDist = Math.max(1, distance(u, v));
+        const newDist = distance(a, b);
+        const distDelta = Math.abs(newDist - oldDist);
+        const midDx = (a.x + b.x) / 2 - (u.x + v.x) / 2;
+        const midDy = (a.y + b.y) / 2 - (u.y + v.y) / 2;
+        if (current <= 1.05 && distDelta < 5 && (Math.abs(midDx) > 0 || Math.abs(midDy) > 0)) {
+          // Two-finger parallel swipe at 1x zoom acts as remote scroll wheel.
+          this.scrollAccX += midDx;
+          this.scrollAccY += midDy;
+          const STEP = 24;
+          let sx = 0;
+          let sy = 0;
+          if (Math.abs(this.scrollAccY) >= STEP) {
+            const steps = Math.trunc(this.scrollAccY / STEP);
+            this.scrollAccY -= steps * STEP;
+            sy = Math.max(-3, Math.min(3, steps));
+          }
+          if (Math.abs(this.scrollAccX) >= STEP) {
+            const steps = Math.trunc(this.scrollAccX / STEP);
+            this.scrollAccX -= steps * STEP;
+            sx = Math.max(-3, Math.min(3, -steps));
+          }
+          if (sx !== 0 || sy !== 0) {
+            send({ kind: "pointer_scroll", dx: sx, dy: sy });
+          }
+        } else {
+          this.scrollAccX = 0;
+          this.scrollAccY = 0;
+          this.zoom = Math.min(5, Math.max(1, current * newDist / oldDist));
+          // Keep the same remote point under the moving midpoint, accounting for centered dx/dy shift.
+          const ratio = this.zoom / current;
+          this.x += (a.x + b.x) / 2 - dx - ((u.x + v.x) / 2 - dx) * ratio + (dw * (ratio - 1)) / 2;
+          this.y += (a.y + b.y) / 2 - dy - ((u.y + v.y) / 2 - dy) * ratio + (dh * (ratio - 1)) / 2;
+        }
       }
       this.pair = points;
       return;
     }
     this.pair = undefined;
+    this.scrollAccX = 0;
+    this.scrollAccY = 0;
     if (type === "touchstart") {
       if (a.x >= dx && a.x <= dx + dw && a.y >= dy && a.y <= dy + dh) {
         this.start = a;

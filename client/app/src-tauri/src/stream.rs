@@ -39,8 +39,8 @@ impl Profile {
     /// and no artificial cap on a healthy link. Bound response time for a
     /// large isolated keyframe, even on the most constrained tier.
     pub fn interval(self, bytes: usize) -> std::time::Duration {
-        let fps_interval = 1.0 / f64::from(self.fps);
-        let mbps = [0, 12, 6, 2][self.tier as usize];
+        let fps_interval = 1.0 / f64::from(self.fps.max(1));
+        let mbps = [0, 12, 6, 2][self.tier.min(3) as usize];
         let byte_interval = if mbps == 0 {
             0.0
         } else {
@@ -249,18 +249,24 @@ impl Network {
         // At higher frame rates (>=4 frames/window), ignore a single isolated keyframe/GC
         // delivery outlier so adaptive quality doesn't oscillate and restart H.264 encoders.
         let delivery = if samples >= 4 { second_worst } else { worst };
-        if rtt >= 150 || delivery >= 100 {
+        let base_rtt = self.best.unwrap_or(rtt);
+        let excess_rtt = rtt.saturating_sub(base_rtt);
+        let base_one_way = u64::from(base_rtt) / 2;
+        let excess_delivery = delivery.saturating_sub(base_one_way);
+        // Drive congestion tier from excess queuing delay above baseline RTT so high-bandwidth
+        // WAN/relay links (e.g. 120-220ms stable RTT) aren't falsely pinned at Tier 3.
+        if excess_rtt >= 130 || excess_delivery >= 90 || rtt >= 450 {
             self.tier = (self.tier + 1).min(3);
             self.healthy = 0;
             self.jitter_streak = 0;
-        } else if rtt > self.best.unwrap_or(rtt) + 60 {
+        } else if excess_rtt > 60 {
             self.healthy = 0;
             self.jitter_streak = self.jitter_streak.saturating_add(1);
             if self.jitter_streak >= 2 {
                 self.tier = (self.tier + 1).min(3);
                 self.jitter_streak = 0;
             }
-        } else if rtt < 95 && delivery < 60 {
+        } else if excess_rtt < 40 && excess_delivery < 50 && rtt < 350 {
             self.jitter_streak = 0;
             self.healthy += 1;
             if self.healthy >= 6 {
@@ -308,12 +314,31 @@ pub fn dimensions(packet: &[u8]) -> Option<(u32, u32)> {
         || packet.len() > 8 * 1024 * 1024 + 40
         || !packet.starts_with(b"NDS1")
         || packet[4] > CODEC_JPEG_TILES
+        || packet[7] > 3
     {
         return None;
     }
     let width = u32::from_le_bytes(packet[8..12].try_into().ok()?);
     let height = u32::from_le_bytes(packet[12..16].try_into().ok()?);
     (width > 0 && height > 0 && width <= 32768 && height <= 32768).then_some((width, height))
+}
+
+/// Strictly identifies an extended `NDS1` video packet (JPEG, H.264, or `NDVT` tile-diff)
+/// so the controller demuxer never misroutes extended video frames to auxiliary extensions.
+pub fn is_video_packet(packet: &[u8]) -> bool {
+    if dimensions(packet).is_none() {
+        return false;
+    }
+    let body = &packet[40..];
+    match packet[4] {
+        CODEC_JPEG => body.len() >= 2 && body[0] == 0xFF && body[1] == 0xD8,
+        CODEC_H264_KEY | CODEC_H264_DELTA => {
+            (body.len() >= 4 && body[..3] == [0, 0, 1])
+                || (body.len() >= 5 && body[..4] == [0, 0, 0, 1])
+        }
+        CODEC_JPEG_TILES => body.len() >= 10 && body.starts_with(b"NDVT"),
+        _ => false,
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
@@ -474,5 +499,34 @@ mod tests {
         }
         assert_eq!(net.observe(&base, 1020), Some(20));
         assert_eq!(net.tier, 1);
+    }
+
+    #[test]
+    fn high_latency_stable_wan_link_stays_at_tier_zero() {
+        let mut net = Network::default();
+        // Stable 180ms RTT WAN link (90ms one-way) with ~15ms queuing delay
+        let (_, _, _, wan_base) = answer(&request(3, true, 0, 1000), 5090).unwrap();
+        assert_eq!(net.observe(&wan_base, 1180), Some(180));
+        assert_eq!(net.tier, 0);
+
+        let profile = Profile::new_v2(VideoQuality::Balanced, true, true, true, 0, 1);
+        for _ in 0..4 {
+            // Host started at 5100, captured+encoded in 8ms, received at local 1213 (~105ms total delivery = 90ms one-way + 15ms queue)
+            let mut pkt = packet(profile, (1920, 1080), 5100, 3000, 5000, &[0, 0, 0, 1, 0x65]);
+            assert!(is_video_packet(&pkt));
+            assert_eq!(net.receive(&mut pkt, 1213), Some((1920, 1080)));
+        }
+        let jpeg_profile = Profile::new_v2(VideoQuality::Balanced, false, false, false, 0, 1);
+        let jpeg_pkt = packet(
+            jpeg_profile,
+            (1920, 1080),
+            5100,
+            3000,
+            5000,
+            &[0xFF, 0xD8, 1, 2],
+        );
+        assert!(is_video_packet(&jpeg_pkt));
+        assert_eq!(net.observe(&wan_base, 1185), Some(185));
+        assert_eq!(net.tier, 0);
     }
 }

@@ -22,8 +22,11 @@ import (
 )
 
 const (
-	writeTimeout   = 5 * time.Second
-	maxMessageSize = 64 * 1024
+	writeTimeout       = 5 * time.Second
+	sweeperWriteTimout = 1 * time.Second
+	preRegisterTimeout = 10 * time.Second
+	maxCallTTL         = 60 * time.Second
+	maxMessageSize     = 64 * 1024
 )
 
 type clientConn struct {
@@ -34,13 +37,17 @@ type clientConn struct {
 }
 
 func (c *clientConn) sendEnvelope(env *protocolv1.Envelope) error {
+	return c.sendEnvelopeWithTimeout(env, writeTimeout)
+}
+
+func (c *clientConn) sendEnvelopeWithTimeout(env *protocolv1.Envelope, timeout time.Duration) error {
 	raw, err := protocol.EncodeEnvelope(env)
 	if err != nil {
 		return err
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	_ = c.ws.SetWriteDeadline(time.Now().Add(writeTimeout))
+	_ = c.ws.SetWriteDeadline(time.Now().Add(timeout))
 	return c.ws.WriteMessage(websocket.BinaryMessage, raw)
 }
 
@@ -152,8 +159,8 @@ func (h *Hub) StartSweeper(ctx context.Context, interval time.Duration) {
 							Detail:    "call request expired",
 						},
 					})
-					h.sendToDevice(rec.CallerID, endEnv)
-					h.sendToDevice(rec.CalleeID, endEnv)
+					h.sendToDeviceAsync(rec.CallerID, endEnv)
+					h.sendToDeviceAsync(rec.CalleeID, endEnv)
 				}
 			}
 		}
@@ -223,9 +230,13 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 
 	pongWait := max(h.svc.LeaseTTL()*2, 45*time.Second)
 	pingInterval := max(h.svc.LeaseTTL()/2, 15*time.Second)
-	_ = conn.ws.SetReadDeadline(time.Now().Add(pongWait))
+	// Enforce a strict pre-registration deadline so unauthenticated slowloris sockets cannot occupy slots.
+	_ = conn.ws.SetReadDeadline(time.Now().Add(preRegisterTimeout))
 	conn.ws.SetPongHandler(func(string) error {
-		return conn.ws.SetReadDeadline(time.Now().Add(pongWait))
+		if deviceID != "" {
+			return conn.ws.SetReadDeadline(time.Now().Add(pongWait))
+		}
+		return nil
 	})
 	done := make(chan struct{})
 	defer close(done)
@@ -250,7 +261,9 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 		if err != nil {
 			return
 		}
-		_ = conn.ws.SetReadDeadline(time.Now().Add(pongWait))
+		if deviceID != "" {
+			_ = conn.ws.SetReadDeadline(time.Now().Add(pongWait))
+		}
 		if msgType != websocket.BinaryMessage {
 			_ = conn.sendEnvelope(h.errorNotice("", "", "unsupported_frame", "binary protobuf frame required"))
 			continue
@@ -331,6 +344,7 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 				_ = conn.sendEnvelope(h.registerFail(mapDomainErrorCode(regErr)))
 				continue
 			}
+			_ = conn.ws.SetReadDeadline(time.Now().Add(pongWait))
 			_ = conn.sendEnvelope(h.newEnvelope(&protocolv1.Envelope_RegisterResponse{
 				RegisterResponse: &protocolv1.RegisterResponse{
 					Accepted:        true,
@@ -374,6 +388,9 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.CallRequest.SessionId, "unauthorized", "device must register first"))
 				continue
 			}
+			if h.connection(deviceID) != conn {
+				return
+			}
 			if dupErr := h.svc.CheckDuplicateMessage(ctx, deviceID, env.MessageId); dupErr != nil {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.CallRequest.SessionId, "duplicate_message", dupErr.Error()))
 				continue
@@ -399,6 +416,9 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 				if delta <= 0 {
 					_ = conn.sendEnvelope(h.errorNotice(env.MessageId, call.SessionId, "session_expired", "call expires_at_ms already elapsed"))
 					continue
+				}
+				if delta > maxCallTTL {
+					delta = maxCallTTL
 				}
 				ttl = delta
 			}
@@ -445,6 +465,9 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.CallResponse.SessionId, "unauthorized", "device must register first"))
 				continue
 			}
+			if h.connection(deviceID) != conn {
+				return
+			}
 			if dupErr := h.svc.CheckDuplicateMessage(ctx, deviceID, env.MessageId); dupErr != nil {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.CallResponse.SessionId, "duplicate_message", dupErr.Error()))
 				continue
@@ -477,6 +500,9 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 				},
 			})
 			if !h.sendToDevice(rec.CallerID, forwarded) {
+				if rec.Status == domain.StatusActive {
+					_, _ = h.svc.EndSession(ctx, rec.SessionID, "")
+				}
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, rec.SessionID, "device_offline", "caller disconnected"))
 				continue
 			}
@@ -489,14 +515,21 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.SessionEnd.SessionId, "unauthorized", "device must register first"))
 				continue
 			}
+			if h.connection(deviceID) != conn {
+				return
+			}
 			if dupErr := h.svc.CheckDuplicateMessage(ctx, deviceID, env.MessageId); dupErr != nil {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.SessionEnd.SessionId, "duplicate_message", dupErr.Error()))
 				continue
 			}
 			end := p.SessionEnd
+			prev, prevOk, _ := h.svc.GetSession(ctx, end.SessionId)
 			rec, endErr := h.svc.EndSession(ctx, end.SessionId, deviceID)
 			if endErr != nil {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, end.SessionId, mapDomainErrorCode(endErr), endErr.Error()))
+				continue
+			}
+			if prevOk && prev.Status == domain.StatusEnded {
 				continue
 			}
 			if deviceID == rec.CalleeID && (end.Detail == "desktop_unavailable" || end.Reason == protocolv1.EndReason_END_REASON_TIMEOUT) {
@@ -518,6 +551,9 @@ func (h *Hub) handleConnection(ctx context.Context, conn *clientConn) {
 			if deviceID == "" {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.CandidateOffer.SessionId, "unauthorized", "device must register first"))
 				continue
+			}
+			if h.connection(deviceID) != conn {
+				return
 			}
 			if dupErr := h.svc.CheckDuplicateMessage(ctx, deviceID, env.MessageId); dupErr != nil {
 				_ = conn.sendEnvelope(h.errorNotice(env.MessageId, p.CandidateOffer.SessionId, "duplicate_message", dupErr.Error()))
@@ -600,6 +636,31 @@ func (h *Hub) sendToDevice(deviceID string, env *protocolv1.Envelope) bool {
 		return false
 	}
 	return conn.sendEnvelope(env) == nil
+}
+
+// sendToDeviceAsync delivers best-effort sweeper notifications without letting a
+// stalled TCP peer freeze the pending-session expiration loop.
+func (h *Hub) sendToDeviceAsync(deviceID string, env *protocolv1.Envelope) {
+	conn := h.connection(deviceID)
+	if conn == nil {
+		return
+	}
+	go func() {
+		_ = conn.sendEnvelopeWithTimeout(env, sweeperWriteTimout)
+	}()
+}
+
+// CloseAll closes all active signaling WebSockets during graceful server shutdown.
+func (h *Hub) CloseAll() {
+	h.mu.Lock()
+	conns := make([]*clientConn, 0, len(h.conns))
+	for _, c := range h.conns {
+		conns = append(conns, c)
+	}
+	h.mu.Unlock()
+	for _, c := range conns {
+		_ = c.ws.Close()
+	}
 }
 
 func (h *Hub) newEnvelope(payload isEnvelopePayload) *protocolv1.Envelope {

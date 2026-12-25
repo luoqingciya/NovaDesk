@@ -50,10 +50,11 @@ func main() {
 		return
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: config.ParseLogLevel(cfg.LogLevel)}))
 	store := memory.NewStore()
 	svc := application.NewSignalService(store, store, cfg.LeaseTTL)
-	limiter := httpserver.NewIPLimiter(cfg.MaxConnsPerIP, cfg.RateLimitPerSec)
+	limiter := httpserver.NewIPLimiter(cfg.MaxConnsPerIP, cfg.RateLimitPerSec).
+		WithTrustedProxies(cfg.TrustedProxies)
 	hub := wsserver.NewHub(svc, cfg.Version, logger).
 		WithProtection(limiter, cfg.AllowedOrigins).
 		WithStoreCleanup(func(cleanCtx context.Context, now time.Time) {
@@ -80,9 +81,14 @@ func main() {
 	var stunSrv *stunserver.Server
 	if cfg.StunListenAddr != "" {
 		stunSrv = stunserver.New(cfg.StunListenAddr, logger)
+		pc, stunErr := stunSrv.Listen()
+		if stunErr != nil {
+			logger.Error("failed binding stun UDP responder", "addr", cfg.StunListenAddr, "error", stunErr)
+			os.Exit(1)
+		}
 		go func() {
-			if stunErr := stunSrv.Run(ctx); stunErr != nil {
-				logger.Error("stun responder exited with error", "error", stunErr)
+			if err := stunSrv.ServePacketConn(ctx, pc); err != nil {
+				logger.Error("stun responder exited with error", "error", err)
 			}
 		}()
 	}
@@ -116,7 +122,7 @@ func main() {
 				"# HELP novadesk_ws_connections_rejected_total Total rejected WebSocket connections.\n# TYPE novadesk_ws_connections_rejected_total counter\nnovadesk_ws_connections_rejected_total{service=\"signal\"} %d",
 			leases, sessions, store.RetiredSessionCount(), stunSrv.RequestsTotal(), hub.RejectedConnections(),
 		)
-	}).WithTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
+	}).WithTLS(cfg.TLSCertFile, cfg.TLSKeyFile).WithOnShutdown(hub.CloseAll)
 	srv.Handle("/ws/v1", hub)
 
 	if err := srv.Run(ctx, cfg.ShutdownTimeout); err != nil {

@@ -1,16 +1,17 @@
 use novadesk_domain::{
-    map_normalized_to_virtual_desktop, vk_to_x11_keysym, DisplayTopology, PointerButton,
-    RemoteInputEvent,
+    map_normalized_to_virtual_desktop, vk_to_evdev_keycode, vk_to_x11_keysym, DisplayTopology,
+    PointerButton, RemoteInputEvent,
 };
 use novadesk_host::HostInputInjector;
 use novadesk_media::codec::FrameSource;
 use novadesk_media::RawFrame;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::time::{SystemTime, UNIX_EPOCH};
 use x11rb::connection::Connection;
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::shm::{self, ConnectionExt as _};
+use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
 use x11rb::protocol::{xtest, Event};
 use x11rb::rust_connection::RustConnection;
@@ -57,7 +58,13 @@ impl ShmCapture {
             }
             return None;
         }
-        let seg = conn.generate_id().ok()?;
+        let Ok(seg) = conn.generate_id() else {
+            unsafe {
+                shmctl(shmid, IPC_RMID, std::ptr::null_mut());
+                shmdt(raw);
+            }
+            return None;
+        };
         let attach_ok = shm::attach(conn, seg, shmid as u32, false)
             .ok()
             .and_then(|cookie| cookie.check().ok())
@@ -101,7 +108,8 @@ impl Drop for ShmCapture {
 }
 
 /// Captures frames from the X11 root window via MIT-SHM `ShmGetImage` + `XDamage`
-/// event-driven dirty detection, falling back transparently to `GetImage` (`ZPixmap`).
+/// event-driven dirty detection + `XFixes` cursor compositing, falling back transparently
+/// to `GetImage` (`ZPixmap`).
 pub struct X11LiveCapture {
     conn: RustConnection,
     root: u32,
@@ -111,7 +119,10 @@ pub struct X11LiveCapture {
     shm: Option<ShmCapture>,
     damage: Option<u32>,
     damage_dirty: bool,
+    xfixes_supported: bool,
     last_crop: Option<(i16, i16, u16, u16)>,
+    last_desktop: Option<(u16, u16, Vec<u8>)>,
+    last_cursor_sig: Option<(i16, i16, u32)>,
     active: bool,
 }
 
@@ -129,6 +140,11 @@ impl X11LiveCapture {
         let height = screen.height_in_pixels;
         let shm_supported = conn
             .shm_query_version()
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some();
+        let xfixes_supported = conn
+            .xfixes_query_version(4, 0)
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some();
@@ -159,9 +175,80 @@ impl X11LiveCapture {
             shm: None,
             damage,
             damage_dirty: true,
+            xfixes_supported,
             last_crop: None,
+            last_desktop: None,
+            last_cursor_sig: None,
             active: true,
         })
+    }
+
+    fn composite_cursor(
+        &self,
+        data: &mut [u8],
+        rect: (i16, i16, u16, u16),
+    ) -> Option<(i16, i16, u32)> {
+        if !self.xfixes_supported {
+            return None;
+        }
+        let img = self
+            .conn
+            .xfixes_get_cursor_image()
+            .ok()
+            .and_then(|c| c.reply().ok())?;
+        let (rx, ry, rw, rh) = rect;
+        let sig = (img.x, img.y, img.cursor_serial);
+        let cx = i32::from(img.x) - i32::from(img.xhot) - i32::from(rx);
+        let cy = i32::from(img.y) - i32::from(img.yhot) - i32::from(ry);
+        let cw = usize::from(img.width);
+        let ch = usize::from(img.height);
+        if cw == 0 || ch == 0 || img.cursor_image.len() < cw * ch {
+            return Some(sig);
+        }
+        let fw = i32::from(rw);
+        let fh = i32::from(rh);
+        if cx + (cw as i32) <= 0 || cy + (ch as i32) <= 0 || cx >= fw || cy >= fh {
+            return None;
+        }
+        let stride = usize::from(rw) * 4;
+        for row in 0..ch {
+            let dy = cy + row as i32;
+            if dy < 0 || dy >= fh {
+                continue;
+            }
+            let src_row = &img.cursor_image[row * cw..(row + 1) * cw];
+            let dst_row_off = (dy as usize) * stride;
+            for (col, &px) in src_row.iter().enumerate() {
+                let dx = cx + col as i32;
+                if dx < 0 || dx >= fw {
+                    continue;
+                }
+                let sa = (px >> 24) & 0xFF;
+                if sa == 0 {
+                    continue;
+                }
+                let off = dst_row_off + (dx as usize) * 4;
+                let sr = ((px >> 16) & 0xFF) as u16;
+                let sg = ((px >> 8) & 0xFF) as u16;
+                let sb = (px & 0xFF) as u16;
+                if sa == 255 {
+                    data[off] = sb as u8;
+                    data[off + 1] = sg as u8;
+                    data[off + 2] = sr as u8;
+                    data[off + 3] = 255;
+                } else {
+                    // XFixes cursor_image uses premultiplied ARGB.
+                    let inv = (255 - sa) as u16;
+                    data[off] = (sb + (u16::from(data[off]) * inv + 127) / 255).min(255) as u8;
+                    data[off + 1] =
+                        (sg + (u16::from(data[off + 1]) * inv + 127) / 255).min(255) as u8;
+                    data[off + 2] =
+                        (sr + (u16::from(data[off + 2]) * inv + 127) / 255).min(255) as u8;
+                    data[off + 3] = 255;
+                }
+            }
+        }
+        Some(sig)
     }
 
     fn try_capture_shm_rect(&mut self, x: i16, y: i16, width: u16, height: u16) -> Option<Vec<u8>> {
@@ -177,10 +264,7 @@ impl X11LiveCapture {
                 old.detach(&self.conn);
             }
             self.shm = ShmCapture::create(&self.conn, width, height);
-            if self.shm.is_none() {
-                self.shm_supported = false;
-                return None;
-            }
+            self.shm.as_ref()?;
         }
         let seg = self.shm.as_ref()?;
         let reply = self
@@ -246,6 +330,38 @@ impl X11LiveCapture {
 
         let rect = clamp_x11_rect(self.width, self.height, crop);
         if self.damage.is_some() && !force && !self.damage_dirty && self.last_crop == Some(rect) {
+            if self.xfixes_supported {
+                if let Some((cw, ch, ref clean)) = self.last_desktop {
+                    if cw == rect.2 && ch == rect.3 {
+                        if let Ok(Ok(img)) = self.conn.xfixes_get_cursor_image().map(|c| c.reply())
+                        {
+                            let (rx, ry, rw, rh) = rect;
+                            let cx = i32::from(img.x) - i32::from(img.xhot) - i32::from(rx);
+                            let cy = i32::from(img.y) - i32::from(img.yhot) - i32::from(ry);
+                            let visible = cx + i32::from(img.width) > 0
+                                && cy + i32::from(img.height) > 0
+                                && cx < i32::from(rw)
+                                && cy < i32::from(rh);
+                            let cur_sig = visible.then_some((img.x, img.y, img.cursor_serial));
+                            if cur_sig != self.last_cursor_sig {
+                                let mut data = clean.clone();
+                                self.last_cursor_sig = self.composite_cursor(&mut data, rect);
+                                let pts_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis()
+                                    as u64;
+                                return Ok(Some(RawFrame {
+                                    width: u32::from(rw),
+                                    height: u32::from(rh),
+                                    pts_ms,
+                                    data,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
             return Ok(None);
         }
 
@@ -255,7 +371,7 @@ impl X11LiveCapture {
         }
 
         let (rx, ry, rw, rh) = rect;
-        let data = if let Some(shm_data) = self.try_capture_shm_rect(rx, ry, rw, rh) {
+        let clean = if let Some(shm_data) = self.try_capture_shm_rect(rx, ry, rw, rh) {
             shm_data
         } else {
             let reply = self
@@ -281,6 +397,15 @@ impl X11LiveCapture {
                 px[3] = 255;
             }
             data
+        };
+
+        let data = if self.xfixes_supported {
+            let mut composited = clean.clone();
+            self.last_desktop = Some((rw, rh, clean));
+            self.last_cursor_sig = self.composite_cursor(&mut composited, rect);
+            composited
+        } else {
+            clean
         };
 
         self.last_crop = Some(rect);
@@ -359,7 +484,11 @@ impl FrameSource for X11LiveCapture {
 pub struct X11LiveInjector {
     conn: RustConnection,
     root: u32,
+    min_keycode: u8,
+    max_keycode: u8,
     keysym_to_keycode: HashMap<u32, u8>,
+    held_keys: HashSet<u8>,
+    held_buttons: HashSet<u8>,
 }
 
 impl X11LiveInjector {
@@ -396,11 +525,15 @@ impl X11LiveInjector {
         Ok(Self {
             conn,
             root,
+            min_keycode,
+            max_keycode,
             keysym_to_keycode,
+            held_keys: HashSet::new(),
+            held_buttons: HashSet::new(),
         })
     }
 
-    fn fake_button(&self, detail: u8, pressed: bool) -> Result<(), String> {
+    fn queue_button(&self, detail: u8, pressed: bool) -> Result<(), String> {
         let ev_type = if pressed {
             x11rb::protocol::xproto::BUTTON_PRESS_EVENT
         } else {
@@ -417,13 +550,18 @@ impl X11LiveInjector {
             0,
         )
         .map_err(|e| format!("XTest fake button failed: {e}"))?;
+        Ok(())
+    }
+
+    fn fake_button(&self, detail: u8, pressed: bool) -> Result<(), String> {
+        self.queue_button(detail, pressed)?;
         self.conn
             .flush()
             .map_err(|e| format!("X11 flush failed: {e}"))?;
         Ok(())
     }
 
-    fn fake_key(&self, keycode: u8, pressed: bool) -> Result<(), String> {
+    fn queue_key(&self, keycode: u8, pressed: bool) -> Result<(), String> {
         let ev_type = if pressed {
             x11rb::protocol::xproto::KEY_PRESS_EVENT
         } else {
@@ -440,10 +578,52 @@ impl X11LiveInjector {
             0,
         )
         .map_err(|e| format!("XTest fake key failed: {e}"))?;
+        Ok(())
+    }
+
+    fn fake_key(&self, keycode: u8, pressed: bool) -> Result<(), String> {
+        self.queue_key(keycode, pressed)?;
         self.conn
             .flush()
             .map_err(|e| format!("X11 flush failed: {e}"))?;
         Ok(())
+    }
+
+    fn resolve_keycode(&self, vk: u32) -> Option<u8> {
+        if let Some(sym) = vk_to_x11_keysym(vk) {
+            if let Some(&kc) = self.keysym_to_keycode.get(&sym) {
+                return Some(kc);
+            }
+        }
+        // Fallback to standard Linux Xorg evdev+8 keycode mapping for keys missing
+        // from the active keysym layout (e.g. non-US layouts, Numpad, AltGr).
+        vk_to_evdev_keycode(vk)
+            .and_then(|ev| u8::try_from(ev + 8).ok())
+            .filter(|&kc| kc >= self.min_keycode && kc <= self.max_keycode)
+    }
+
+    fn release_all_held(&mut self) -> Result<(), String> {
+        let keys: Vec<u8> = self.held_keys.drain().collect();
+        let buttons: Vec<u8> = self.held_buttons.drain().collect();
+        if keys.is_empty() && buttons.is_empty() {
+            return Ok(());
+        }
+        for kc in keys {
+            let _ = self.queue_key(kc, false);
+        }
+        for btn in buttons {
+            let _ = self.queue_button(btn, false);
+        }
+        self.conn
+            .flush()
+            .map_err(|e| format!("X11 flush failed: {e}"))?;
+        Ok(())
+    }
+}
+
+impl Drop for X11LiveInjector {
+    fn drop(&mut self) {
+        let _ = self.release_all_held();
     }
 }
 
@@ -483,35 +663,53 @@ impl HostInputInjector for X11LiveInjector {
                     PointerButton::Middle => 2,
                     PointerButton::Right => 3,
                 };
+                if *pressed {
+                    self.held_buttons.insert(btn);
+                } else {
+                    self.held_buttons.remove(&btn);
+                }
                 self.fake_button(btn, *pressed)?;
             }
             RemoteInputEvent::PointerScroll { dx, dy } => {
                 // Positive dy = wheel up (X11 button 4), negative dy = wheel down (button 5).
                 let v_steps = dy.unsigned_abs().min(8);
+                let h_steps = dx.unsigned_abs().min(8);
+                if v_steps == 0 && h_steps == 0 {
+                    return Ok(());
+                }
                 if v_steps > 0 {
                     let btn = if *dy > 0 { 4 } else { 5 };
                     for _ in 0..v_steps {
-                        self.fake_button(btn, true)?;
-                        self.fake_button(btn, false)?;
+                        self.queue_button(btn, true)?;
+                        self.queue_button(btn, false)?;
                     }
                 }
-                let h_steps = dx.unsigned_abs().min(8);
                 if h_steps > 0 {
                     let btn = if *dx < 0 { 6 } else { 7 };
                     for _ in 0..h_steps {
-                        self.fake_button(btn, true)?;
-                        self.fake_button(btn, false)?;
+                        self.queue_button(btn, true)?;
+                        self.queue_button(btn, false)?;
                     }
                 }
+                self.conn
+                    .flush()
+                    .map_err(|e| format!("X11 flush failed: {e}"))?;
             }
             RemoteInputEvent::Key { code, pressed } => {
-                if let Some(sym) = vk_to_x11_keysym(*code) {
-                    if let Some(&kc) = self.keysym_to_keycode.get(&sym) {
-                        self.fake_key(kc, *pressed)?;
+                if let Some(kc) = self.resolve_keycode(*code) {
+                    if *pressed {
+                        if self.held_keys.len() < 64 {
+                            self.held_keys.insert(kc);
+                        }
+                    } else {
+                        self.held_keys.remove(&kc);
                     }
+                    self.fake_key(kc, *pressed)?;
                 }
             }
-            RemoteInputEvent::ReleaseAll => {}
+            RemoteInputEvent::ReleaseAll => {
+                self.release_all_held()?;
+            }
         }
         Ok(())
     }

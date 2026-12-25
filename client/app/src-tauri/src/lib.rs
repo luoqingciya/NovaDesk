@@ -182,6 +182,11 @@ fn attach_video_channel(
 }
 
 #[tauri::command]
+fn detach_video_channel(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.detach_video_channel_sync()
+}
+
+#[tauri::command]
 fn send_remote_input(
     state: State<'_, Arc<AppState>>,
     event: RemoteInputEvent,
@@ -334,7 +339,7 @@ fn hide_to_tray(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_remote_window(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+async fn open_remote_window(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     #[cfg(desktop)]
     {
         let (peer, locale) = state
@@ -377,9 +382,16 @@ fn close_remote_window(app: AppHandle, state: State<'_, Arc<AppState>>) -> Resul
 }
 
 #[tauri::command]
-fn quit_app(app: AppHandle, state: State<'_, Arc<AppState>>) {
+async fn quit_app(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     state.mark_quitting();
+    let _ = state.release_all_inputs_sync();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        state.end_session_async(EndReason::UserEnded),
+    )
+    .await;
     app.exit(0);
+    Ok(())
 }
 
 #[cfg(desktop)]
@@ -503,9 +515,21 @@ fn setup_system_tray(app: &tauri::App, initial_locale: &str) -> tauri::Result<()
             }
             "tray-quit" => {
                 if let Some(state) = app.try_state::<Arc<AppState>>() {
+                    let state = Arc::clone(&state);
+                    let app_clone = app.clone();
                     state.mark_quitting();
+                    let _ = state.release_all_inputs_sync();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(500),
+                            state.end_session_async(EndReason::UserEnded),
+                        )
+                        .await;
+                        app_clone.exit(0);
+                    });
+                } else {
+                    app.exit(0);
                 }
-                app.exit(0);
             }
             _ => {}
         })
@@ -647,6 +671,7 @@ pub fn run() {
             reset_session,
             set_audio,
             attach_video_channel,
+            detach_video_channel,
             set_decoder_available,
             set_active_display,
             request_keyframe,

@@ -1,6 +1,6 @@
 use crate::direct::{
-    connect_direct_candidates, discover_local_ipv6_ips, discover_local_lan_ips,
-    is_global_unicast_v6, DirectListener,
+    bind_v6_only_udp_socket, connect_direct_candidates, discover_local_ipv6_ips,
+    discover_local_lan_ips, is_global_unicast_v6, DirectListener,
 };
 use crate::e2e_channel::{EncryptedSessionChannel, PeerEndpoint, PeerIdentityStore};
 use crate::identity::DeviceKeypair;
@@ -76,7 +76,7 @@ async fn gather_udp_punch_bundle(
         None => None,
     };
     let v6_socket = match bind_v6 {
-        Some(addr) => UdpSocket::bind(addr).await.ok().map(Arc::new),
+        Some(addr) => bind_v6_only_udp_socket(addr).map(Arc::new),
         None => None,
     };
 
@@ -279,7 +279,7 @@ impl SessionConnector {
             let udp_enabled =
                 policy.hole_punch_enabled && (advertised_override.is_none() || override_has_udp);
 
-            let listener_opt = if policy.tcp_direct_enabled {
+            let mut listener_opt = if policy.tcp_direct_enabled {
                 match DirectListener::bind(bind_addr).await {
                     Ok(ln) => Some(ln),
                     Err(err) => {
@@ -327,6 +327,7 @@ impl SessionConnector {
                 if let Some(bundle) = &udp_bundle {
                     combined.extend(bundle.candidates.iter().cloned());
                 }
+                combined.sort_by_key(|c| std::cmp::Reverse(c.priority));
                 combined.truncate(16);
                 combined
             };
@@ -371,7 +372,10 @@ impl SessionConnector {
                                 });
                             }
                             Err(err) => {
-                                break Err(err.to_string());
+                                listener_opt = None;
+                                if !udp_enabled && ready_transports.is_empty() {
+                                    break Err(err.to_string());
+                                }
                             }
                         }
                     }
@@ -435,6 +439,10 @@ impl SessionConnector {
                             Err(TransportError::Closed) => {
                                 ready_transports.abort_all();
                                 return Err(TransportError::Closed);
+                            }
+                            Err(err @ TransportError::WebSocket(_)) => {
+                                ready_transports.abort_all();
+                                return Err(err);
                             }
                             Err(_) => continue,
                         }
@@ -608,6 +616,7 @@ impl SessionConnector {
                         },
                         Err(TransportError::Timeout) => break Ok(None),
                         Err(TransportError::Closed) => break Err(TransportError::Closed),
+                        Err(err @ TransportError::WebSocket(_)) => break Err(err),
                         Err(_) => continue,
                     }
                 }

@@ -124,6 +124,10 @@ impl FileRestoreTokenStore {
     }
 
     fn flush(&self) -> Result<(), String> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -136,13 +140,32 @@ impl FileRestoreTokenStore {
             })
             .collect();
         let json = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
-        std::fs::write(&self.path, format!("{json}\n")).map_err(|e| e.to_string())?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .path
+            .with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(&self.path, perms).map_err(|e| e.to_string())?;
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
+        let write_res = (|| -> std::io::Result<()> {
+            file.write_all(json.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()
+        })();
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        std::fs::rename(&tmp, &self.path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })?;
         Ok(())
     }
 }

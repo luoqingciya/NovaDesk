@@ -155,7 +155,7 @@ impl SignalingClient {
         )
         .await
         .map_err(|_| TransportError::Timeout)?
-        .map_err(|e| TransportError::WebSocket(e.to_string()))
+        .map_err(crate::e2e_channel::map_ws_error)
     }
 
     pub async fn heartbeat(&mut self) -> Result<pb::HeartbeatResponse, TransportError> {
@@ -369,7 +369,7 @@ impl SignalingClient {
 
     async fn read_frame(&mut self) -> Result<pb::Envelope, TransportError> {
         while let Some(item) = self.ws.next().await {
-            let msg = item.map_err(|e| TransportError::WebSocket(e.to_string()))?;
+            let msg = item.map_err(crate::e2e_channel::map_ws_error)?;
             match msg {
                 Message::Binary(data) => {
                     return decode_and_validate_envelope(&data).map_err(TransportError::from);
@@ -392,9 +392,12 @@ impl SignalingClient {
     }
 
     pub async fn close(mut self) -> Result<(), TransportError> {
-        WebSocketStream::close(&mut self.ws, None)
-            .await
-            .map_err(|e| TransportError::WebSocket(e.to_string()))
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            WebSocketStream::close(&mut self.ws, None),
+        )
+        .await;
+        Ok(())
     }
 }
 

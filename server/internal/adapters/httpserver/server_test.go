@@ -44,14 +44,14 @@ func TestHealthzReadyzAndInfo(t *testing.T) {
 }
 
 func TestWithTLSStoresCertPaths(t *testing.T) {
-	srv := New("relay", ":0", "0.1.0-Beta.4", nil, nil).WithTLS("/tmp/server.crt", "/tmp/server.key")
+	srv := New("relay", ":0", "0.1.0-Beta.5", nil, nil).WithTLS("/tmp/server.crt", "/tmp/server.key")
 	if srv.tlsCertFile != "/tmp/server.crt" || srv.tlsKeyFile != "/tmp/server.key" {
 		t.Fatalf("unexpected tls config: cert=%q key=%q", srv.tlsCertFile, srv.tlsKeyFile)
 	}
 }
 
 func TestMetricsEndpointAndIPLimiterAndOriginChecker(t *testing.T) {
-	srv := New("signal", ":0", "0.1.0-Beta.4", nil, nil).WithMetricsProvider(func(_ context.Context) string {
+	srv := New("signal", ":0", "0.1.0-Beta.5", nil, nil).WithMetricsProvider(func(_ context.Context) string {
 		return "novadesk_active_leases 3"
 	})
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)

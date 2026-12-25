@@ -3,15 +3,7 @@ ${NOVADESK_DOMAIN} {
         reverse_proxy signal:8080
     }
 
-    @signal path /ws/signal/* /signal/*
-    handle @signal {
-        uri strip_prefix /signal
-        reverse_proxy signal:8080
-    }
-
-    @relay path /ws/relay/* /relay/*
-    handle @relay {
-        uri strip_prefix /relay
+    handle /ws/relay/v1 {
         reverse_proxy relay:8080
     }
 

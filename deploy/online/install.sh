@@ -15,7 +15,7 @@ STUN_PORT="3478"
 PUBLIC_HOST=""
 RELAY_PUBLIC_URL_OVERRIDE=""
 BIND_IP="0.0.0.0"
-VERSION="v0.1.0-Beta.4"
+VERSION="v0.1.0-Beta.5"
 INSTALL_DIR="/opt/novadesk"
 REPO="luoqingciya/NovaDesk"
 REGISTRY=""
@@ -47,7 +47,7 @@ Usage: install.sh [OPTIONS]
   --public-host <host>           Public IP (IPv4/IPv6) or domain advertised in RelayGrant URL
   --relay-public-url <url>       Explicit ws:// or wss:// URL for RelayGrant (overrides host/port assembly)
   --bind-ip <ip>                 Bind IP for host ports (default: 0.0.0.0, or 127.0.0.1 for --tls auto)
-  --version <tag>                Release tag/version (default: v0.1.0-Beta.4)
+  --version <tag>                Release tag/version (default: v0.1.0-Beta.5)
   --install-dir <dir>            Installation directory (default: /opt/novadesk)
   --repo <owner/repo>            GitHub repository (default: luoqingciya/NovaDesk)
   --registry <prefix>            Container registry prefix (default: ghcr.io/<repo>)
@@ -162,6 +162,9 @@ if [[ "${RUNTIME}" == "docker" ]]; then
   KEYS_DIR="${INSTALL_DIR}/keys"
   mkdir -p "${KEYS_DIR}"
   chmod 0700 "${KEYS_DIR}"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    chown 10001:10001 "${KEYS_DIR}"
+  fi
 
   fetch_repo_file "deploy/docker/compose.prod.yaml" "${INSTALL_DIR}/compose.prod.yaml"
   SIGNAL_IMAGE="${REGISTRY}/signal"
@@ -190,17 +193,22 @@ if [[ "${RUNTIME}" == "docker" ]]; then
       -gen-keys /keys
     chmod 0600 "${KEYS_DIR}/voucher_signing.key"
     chmod 0644 "${KEYS_DIR}/voucher_verify.pub"
+    if [[ "$(id -u)" -eq 0 ]]; then
+      chown 10001:10001 "${KEYS_DIR}/voucher_signing.key" "${KEYS_DIR}/voucher_verify.pub"
+    fi
   fi
 
   TLS_COMPOSE_PATH=""
   CADDYFILE_PATH="${INSTALL_DIR}/Caddyfile"
   TLS_CERT_DEST=""
   TLS_KEY_DEST=""
+  TRUSTED_PROXIES=""
   if [[ "${TLS_MODE}" == "auto" ]]; then
     fetch_repo_file "deploy/docker/compose.tls.yaml" "${INSTALL_DIR}/compose.tls.yaml"
     fetch_repo_file "deploy/docker/Caddyfile.template" "${INSTALL_DIR}/Caddyfile.template"
     sed "s/\${NOVADESK_DOMAIN}/${DOMAIN}/g" "${INSTALL_DIR}/Caddyfile.template" > "${CADDYFILE_PATH}"
     TLS_COMPOSE_PATH="${INSTALL_DIR}/compose.tls.yaml"
+    TRUSTED_PROXIES="127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
   elif [[ "${TLS_MODE}" == "custom" ]]; then
     mkdir -p "${INSTALL_DIR}/certs"
     chmod 0700 "${INSTALL_DIR}/certs"
@@ -208,6 +216,9 @@ if [[ "${RUNTIME}" == "docker" ]]; then
     cp "${TLS_KEY}" "${INSTALL_DIR}/certs/server.key"
     chmod 0644 "${INSTALL_DIR}/certs/server.crt"
     chmod 0600 "${INSTALL_DIR}/certs/server.key"
+    if [[ "$(id -u)" -eq 0 ]]; then
+      chown -R 10001:10001 "${INSTALL_DIR}/certs"
+    fi
     TLS_CERT_DEST="${INSTALL_DIR}/certs/server.crt"
     TLS_KEY_DEST="${INSTALL_DIR}/certs/server.key"
     fetch_repo_file "deploy/docker/compose.tls-custom.yaml" "${INSTALL_DIR}/compose.tls-custom.yaml"
@@ -230,6 +241,8 @@ NOVADESK_RELAY_PUBLIC_URL=${RELAY_PUBLIC_URL}
 NOVADESK_STUN_LISTEN_ADDR=${STUN_LISTEN_ADDR}
 NOVADESK_KEYS_DIR=${KEYS_DIR}
 NOVADESK_BIND_IP=${BIND_IP}
+NOVADESK_STUN_BIND_IP=0.0.0.0
+NOVADESK_TRUSTED_PROXIES=${TRUSTED_PROXIES}
 SIGNAL_HOST_PORT=${SIGNAL_PORT}
 RELAY_HOST_PORT=${RELAY_PORT}
 STUN_HOST_PORT=${STUN_PORT}

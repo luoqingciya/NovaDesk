@@ -10,6 +10,7 @@ use novadesk_host::HostInputInjector;
 use novadesk_media::codec::{FrameSource, TestPatternFrameSource};
 use novadesk_media::RawFrame;
 use serde::Serialize;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WindowsHostCapabilities {
@@ -64,7 +65,26 @@ fn ensure_dpi_aware() {
     use std::sync::Once;
     static DPI_ONCE: Once = Once::new();
     DPI_ONCE.call_once(|| unsafe {
-        let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
+        // Prefer Per-Monitor V2 DPI awareness (-4isize) via dynamic lookup so older
+        // Windows 10/Server builds cleanly fall back to SetProcessDPIAware().
+        let user32 = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
+            c"user32.dll".as_ptr().cast::<u8>(),
+        );
+        let mut ok = false;
+        if user32 != 0 {
+            if let Some(proc) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                user32,
+                c"SetProcessDpiAwarenessContext".as_ptr().cast::<u8>(),
+            ) {
+                let set_ctx: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(proc);
+                if set_ctx(-4isize) != 0 {
+                    ok = true;
+                }
+            }
+        }
+        if !ok {
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
+        }
     });
 }
 
@@ -342,13 +362,16 @@ impl WindowsScreenCapture {
                                 return Ok(Some(frame));
                             }
                             dxgi::DxgiOutcome::Unchanged => return Ok(None),
+                            dxgi::DxgiOutcome::NeedInitialFrame => {
+                                // Keep DXGI alive for subsequent frames; serve one GDI bootstrap frame.
+                            }
                             dxgi::DxgiOutcome::Fallback => {
                                 self.dxgi = None;
                                 self.dxgi_failures = self.dxgi_failures.saturating_add(1);
                                 let backoff_secs = match self.dxgi_failures {
-                                    1 => 5,
-                                    2 => 15,
-                                    _ => 60,
+                                    1 => 1,
+                                    2 => 2,
+                                    _ => 5,
                                 };
                                 self.dxgi_retry_after = Some(
                                     std::time::Instant::now()
@@ -393,11 +416,48 @@ impl FrameSource for WindowsScreenCapture {
 #[derive(Default)]
 pub struct WindowsInputInjector {
     injected_count: usize,
+    held_keys: HashSet<u32>,
+    held_buttons: HashSet<PointerButton>,
 }
 
 impl WindowsInputInjector {
     pub fn injected_count(&self) -> usize {
         self.injected_count
+    }
+
+    fn release_all_held(&mut self) {
+        let keys: Vec<u32> = self.held_keys.drain().collect();
+        let buttons: Vec<PointerButton> = self.held_buttons.drain().collect();
+        #[cfg(target_os = "windows")]
+        {
+            let dummy = DisplayTopology { monitors: vec![] };
+            for code in keys {
+                let _ = send_windows_input(
+                    &RemoteInputEvent::Key {
+                        code,
+                        pressed: false,
+                    },
+                    &dummy,
+                );
+            }
+            for button in buttons {
+                let _ = send_windows_input(
+                    &RemoteInputEvent::PointerButton {
+                        button,
+                        pressed: false,
+                    },
+                    &dummy,
+                );
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = (keys, buttons);
+    }
+}
+
+impl Drop for WindowsInputInjector {
+    fn drop(&mut self) {
+        self.release_all_held();
     }
 }
 
@@ -407,6 +467,30 @@ impl HostInputInjector for WindowsInputInjector {
         event: &RemoteInputEvent,
         topology: &DisplayTopology,
     ) -> Result<(), String> {
+        match event {
+            RemoteInputEvent::ReleaseAll => {
+                self.release_all_held();
+                self.injected_count += 1;
+                return Ok(());
+            }
+            RemoteInputEvent::Key { code, pressed } => {
+                if *pressed {
+                    if (1..=0xFE).contains(code) && self.held_keys.len() < 64 {
+                        self.held_keys.insert(*code);
+                    }
+                } else {
+                    self.held_keys.remove(code);
+                }
+            }
+            RemoteInputEvent::PointerButton { button, pressed } => {
+                if *pressed {
+                    self.held_buttons.insert(*button);
+                } else {
+                    self.held_buttons.remove(button);
+                }
+            }
+            _ => {}
+        }
         #[cfg(target_os = "windows")]
         {
             send_windows_input(event, topology)?;
@@ -425,11 +509,11 @@ impl HostInputInjector for WindowsInputInjector {
 fn send_windows_input(event: &RemoteInputEvent, topology: &DisplayTopology) -> Result<(), String> {
     ensure_dpi_aware();
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-        KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-        MOUSEINPUT,
+        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+        MOUSEEVENTF_WHEEL, MOUSEINPUT,
     };
 
     let build_mouse = |mi: MOUSEINPUT| INPUT {
@@ -441,7 +525,8 @@ fn send_windows_input(event: &RemoteInputEvent, topology: &DisplayTopology) -> R
         Anonymous: INPUT_0 { ki },
     };
 
-    let input = match event {
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(2);
+    match event {
         RemoteInputEvent::PointerMove {
             norm_x,
             norm_y,
@@ -450,21 +535,21 @@ fn send_windows_input(event: &RemoteInputEvent, topology: &DisplayTopology) -> R
             let (vx, vy, vw, vh) = topology.virtual_bounds().unwrap_or((0, 0, 1280, 720));
             let (px, py) =
                 map_normalized_to_virtual_desktop(topology, *monitor_id, *norm_x, *norm_y)
-                    .unwrap_or((0, 0));
+                    .unwrap_or((vx, vy));
             let abs_x = (((px - vx) as f64 / (vw.max(2) - 1) as f64) * 65535.0)
                 .clamp(0.0, 65535.0)
                 .round() as i32;
             let abs_y = (((py - vy) as f64 / (vh.max(2) - 1) as f64) * 65535.0)
                 .clamp(0.0, 65535.0)
                 .round() as i32;
-            build_mouse(MOUSEINPUT {
+            inputs.push(build_mouse(MOUSEINPUT {
                 dx: abs_x,
                 dy: abs_y,
                 mouseData: 0,
                 dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 time: 0,
                 dwExtraInfo: 0,
-            })
+            }));
         }
         RemoteInputEvent::PointerButton { button, pressed } => {
             let flag = match (button, pressed) {
@@ -475,50 +560,81 @@ fn send_windows_input(event: &RemoteInputEvent, topology: &DisplayTopology) -> R
                 (PointerButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
                 (PointerButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
             };
-            build_mouse(MOUSEINPUT {
+            inputs.push(build_mouse(MOUSEINPUT {
                 dx: 0,
                 dy: 0,
                 mouseData: 0,
                 dwFlags: flag,
                 time: 0,
                 dwExtraInfo: 0,
-            })
+            }));
         }
         RemoteInputEvent::PointerScroll { dx, dy } => {
-            let (flag, delta) = if *dy != 0 {
-                (MOUSEEVENTF_WHEEL, dy.saturating_mul(120) as u32)
-            } else {
-                (MOUSEEVENTF_HWHEEL, dx.saturating_mul(120) as u32)
-            };
-            build_mouse(MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: delta,
-                dwFlags: flag,
-                time: 0,
-                dwExtraInfo: 0,
-            })
+            if *dy != 0 {
+                inputs.push(build_mouse(MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: dy.saturating_mul(120) as u32,
+                    dwFlags: MOUSEEVENTF_WHEEL,
+                    time: 0,
+                    dwExtraInfo: 0,
+                }));
+            }
+            if *dx != 0 {
+                inputs.push(build_mouse(MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: dx.saturating_mul(120) as u32,
+                    dwFlags: MOUSEEVENTF_HWHEEL,
+                    time: 0,
+                    dwExtraInfo: 0,
+                }));
+            }
+            if inputs.is_empty() {
+                return Ok(());
+            }
         }
         RemoteInputEvent::Key { code, pressed } => {
-            let is_extended =
-                matches!(*code, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0xA3 | 0xA5);
+            const MAPVK_VK_TO_VSC_EX: u32 = 4;
+            let vsc = unsafe { MapVirtualKeyW(*code, MAPVK_VK_TO_VSC_EX) };
+            let scan = (vsc & 0xFF) as u16;
+            let is_extended = ((vsc & 0xFF00) == 0xE000)
+                || matches!(
+                    *code,
+                    0x21..=0x28
+                        | 0x2C
+                        | 0x2D
+                        | 0x2E
+                        | 0x5B
+                        | 0x5C
+                        | 0x5D
+                        | 0x6F
+                        | 0x90
+                        | 0xA3
+                        | 0xA5
+                        | 0xA6..=0xB7
+                );
             let mut flags = if *pressed { 0 } else { KEYEVENTF_KEYUP };
             if is_extended {
                 flags |= KEYEVENTF_EXTENDEDKEY;
             }
-            build_key(KEYBDINPUT {
+            inputs.push(build_key(KEYBDINPUT {
                 wVk: *code as u16,
-                wScan: 0,
+                wScan: scan,
                 dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
-            })
+            }));
         }
         RemoteInputEvent::ReleaseAll => return Ok(()),
-    };
+    }
 
     unsafe {
-        let sent = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        let sent = SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
         if sent == 0 {
             // In headless Session 0 CI, SendInput may return 0 due to no interactive desktop.
             return Ok(());
@@ -567,23 +683,61 @@ fn resolve_windows_capture_rect(
 }
 
 #[cfg(target_os = "windows")]
-fn query_cursor_pos(origin_x: i32, origin_y: i32) -> Option<(i32, i32, isize)> {
-    use windows_sys::Win32::Graphics::Gdi::DeleteObject;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, ICONINFO,
-    };
-    unsafe {
-        let mut ci: CURSORINFO = std::mem::zeroed();
-        ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
-        if GetCursorInfo(&mut ci) == 0 || (ci.flags & CURSOR_SHOWING) == 0 || ci.hCursor == 0 {
-            return None;
+#[derive(Clone, Copy)]
+struct CachedCursorMetrics {
+    hcursor: isize,
+    hot_x: i32,
+    hot_y: i32,
+    patch: i32,
+}
+
+#[cfg(target_os = "windows")]
+fn cursor_metrics(hcursor: isize) -> (i32, i32, i32) {
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+
+    static CACHE: OnceLock<Mutex<Option<CachedCursorMetrics>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some(m) = *guard {
+            if m.hcursor == hcursor {
+                return (m.hot_x, m.hot_y, m.patch);
+            }
         }
-        let mut hot_x = 0i32;
-        let mut hot_y = 0i32;
+    }
+
+    let mut hot_x = 0i32;
+    let mut hot_y = 0i32;
+    let mut patch = 96i32;
+    unsafe {
         let mut info: ICONINFO = std::mem::zeroed();
-        if GetIconInfo(ci.hCursor, &mut info) != 0 {
+        if GetIconInfo(hcursor, &mut info) != 0 {
             hot_x = info.xHotspot as i32;
             hot_y = info.yHotspot as i32;
+            let probe_bmp = if info.hbmColor != 0 {
+                info.hbmColor
+            } else {
+                info.hbmMask
+            };
+            if probe_bmp != 0 {
+                let mut bm: BITMAP = std::mem::zeroed();
+                if GetObjectW(
+                    probe_bmp,
+                    std::mem::size_of::<BITMAP>() as i32,
+                    (&mut bm as *mut BITMAP).cast(),
+                ) != 0
+                {
+                    let bw = bm.bmWidth.abs();
+                    // Monochrome mask bitmaps pack AND+XOR vertically (2x height).
+                    let bh = if info.hbmColor != 0 {
+                        bm.bmHeight.abs()
+                    } else {
+                        (bm.bmHeight.abs() / 2).max(1)
+                    };
+                    patch = bw.max(bh).clamp(32, 128);
+                }
+            }
             if info.hbmMask != 0 {
                 DeleteObject(info.hbmMask);
             }
@@ -591,21 +745,54 @@ fn query_cursor_pos(origin_x: i32, origin_y: i32) -> Option<(i32, i32, isize)> {
                 DeleteObject(info.hbmColor);
             }
         }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedCursorMetrics {
+            hcursor,
+            hot_x,
+            hot_y,
+            patch,
+        });
+    }
+    (hot_x, hot_y, patch)
+}
+
+#[cfg(target_os = "windows")]
+fn query_cursor_pos(origin_x: i32, origin_y: i32) -> Option<(i32, i32, isize, i32)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
+    unsafe {
+        let mut ci: CURSORINFO = std::mem::zeroed();
+        ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut ci) == 0 || (ci.flags & CURSOR_SHOWING) == 0 || ci.hCursor == 0 {
+            return None;
+        }
+        let (hot_x, hot_y, patch) = cursor_metrics(ci.hCursor);
         let cx = ci.ptScreenPos.x - origin_x - hot_x;
         let cy = ci.ptScreenPos.y - origin_y - hot_y;
-        Some((cx, cy, ci.hCursor))
+        Some((cx, cy, ci.hCursor, patch))
     }
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn current_cursor_sig(origin_x: i32, origin_y: i32) -> Option<(i32, i32, isize)> {
-    query_cursor_pos(origin_x, origin_y)
+pub(crate) fn current_cursor_sig(
+    origin_x: i32,
+    origin_y: i32,
+    width: u32,
+    height: u32,
+) -> Option<(i32, i32, isize)> {
+    let (cx, cy, hcursor, patch) = query_cursor_pos(origin_x, origin_y)?;
+    let w = width as i32;
+    let h = height as i32;
+    if cx + patch <= 0 || cy + patch <= 0 || cx >= w || cy >= h {
+        return None;
+    }
+    Some((cx, cy, hcursor))
 }
 
 #[cfg(target_os = "windows")]
 fn draw_cursor_on_dc(mem_dc: windows_sys::Win32::Graphics::Gdi::HDC, origin_x: i32, origin_y: i32) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
-    if let Some((cx, cy, hcursor)) = query_cursor_pos(origin_x, origin_y) {
+    if let Some((cx, cy, hcursor, _)) = query_cursor_pos(origin_x, origin_y) {
         unsafe {
             let _ = DrawIconEx(mem_dc, cx, cy, hcursor, 0, 0, 0, 0, DI_NORMAL);
         }
@@ -621,31 +808,32 @@ pub(crate) fn composite_cursor_on_bgra(
     origin_y: i32,
     scratch: &mut Option<GdiSurface>,
 ) -> Option<(i32, i32, isize)> {
-    use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+    use windows_sys::Win32::Graphics::Gdi::{GdiFlush, GetDC, ReleaseDC};
     use windows_sys::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
 
-    const PATCH: i32 = 96;
-    let sig @ (cx, cy, hcursor) = query_cursor_pos(origin_x, origin_y)?;
+    let (cx, cy, hcursor, patch) = query_cursor_pos(origin_x, origin_y)?;
     let w = width as i32;
     let h = height as i32;
     let x0 = cx.clamp(0, w);
     let y0 = cy.clamp(0, h);
-    let x1 = (cx + PATCH).clamp(0, w);
-    let y1 = (cy + PATCH).clamp(0, h);
+    let x1 = (cx + patch).clamp(0, w);
+    let y1 = (cy + patch).clamp(0, h);
     let pw = x1 - x0;
     let ph = y1 - y0;
     if pw <= 0 || ph <= 0 {
-        return Some(sig);
+        return None;
     }
+    let sig = (cx, cy, hcursor);
 
     unsafe {
         if scratch
             .as_ref()
-            .is_none_or(|s| s.width != PATCH || s.height != PATCH)
+            .is_none_or(|s| s.width < patch || s.height < patch)
         {
+            let alloc = patch.max(96);
             let screen_dc = GetDC(0);
             if screen_dc != 0 {
-                *scratch = GdiSurface::create(screen_dc, PATCH, PATCH);
+                *scratch = GdiSurface::create(screen_dc, alloc, alloc);
                 ReleaseDC(0, screen_dc);
             }
         }
@@ -653,10 +841,12 @@ pub(crate) fn composite_cursor_on_bgra(
             return Some(sig);
         };
         let frame_stride = (width as usize) * 4;
-        let patch_stride = (PATCH as usize) * 4;
+        let patch_stride = (surf.width as usize) * 4;
         let row_bytes = (pw as usize) * 4;
-        let surf_slice =
-            std::slice::from_raw_parts_mut(surf.bits_ptr, (PATCH as usize) * (PATCH as usize) * 4);
+        let surf_slice = std::slice::from_raw_parts_mut(
+            surf.bits_ptr,
+            (surf.width as usize) * (surf.height as usize) * 4,
+        );
         for row in 0..(ph as usize) {
             let src_off = ((y0 as usize) + row) * frame_stride + (x0 as usize) * 4;
             let dst_off = row * patch_stride;
@@ -674,6 +864,7 @@ pub(crate) fn composite_cursor_on_bgra(
             0,
             DI_NORMAL,
         );
+        let _ = GdiFlush();
         for row in 0..(ph as usize) {
             let src_off = row * patch_stride;
             let dst_off = ((y0 as usize) + row) * frame_stride + (x0 as usize) * 4;
@@ -700,7 +891,9 @@ fn try_capture_gdi_rect(
         return None;
     }
     use std::time::{SystemTime, UNIX_EPOCH};
-    use windows_sys::Win32::Graphics::Gdi::{BitBlt, GetDC, ReleaseDC, SRCCOPY};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, GdiFlush, GetDC, ReleaseDC, CAPTUREBLT, SRCCOPY,
+    };
 
     unsafe {
         let screen_dc = GetDC(0);
@@ -725,10 +918,11 @@ fn try_capture_gdi_rect(
                 screen_dc,
                 vx,
                 vy,
-                SRCCOPY,
+                SRCCOPY | CAPTUREBLT,
             );
             if blt_ok != 0 {
                 draw_cursor_on_dc(surface.mem_dc, vx, vy);
+                let _ = GdiFlush();
                 let byte_len = (width as usize) * (height as usize) * 4;
                 let mut data = std::slice::from_raw_parts(surface.bits_ptr, byte_len).to_vec();
                 let (pixels, _) = data.as_chunks_mut::<4>();
@@ -752,18 +946,30 @@ fn try_capture_gdi_rect(
     }
 }
 
+#[cfg(target_os = "windows")]
+fn open_clipboard_with_retry() -> bool {
+    use windows_sys::Win32::System::DataExchange::OpenClipboard;
+    for attempt in 0..5 {
+        if unsafe { OpenClipboard(0) } != 0 {
+            return true;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    false
+}
+
 /// Reads plain UTF-8 text (up to 64 KiB) from the Windows system clipboard.
 #[cfg(target_os = "windows")]
 pub fn read_clipboard_text() -> Option<String> {
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard,
-    };
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData};
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     const CF_UNICODETEXT: u32 = 13;
     const MAX_UTF8_BYTES: usize = 64 * 1024;
 
     unsafe {
-        if OpenClipboard(0) == 0 {
+        if !open_clipboard_with_retry() {
             return None;
         }
         let result = (|| -> Option<String> {
@@ -800,7 +1006,7 @@ pub fn read_clipboard_text() -> Option<String> {
 pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
@@ -813,7 +1019,7 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let byte_len = wide.len() * 2;
     unsafe {
-        if OpenClipboard(0) == 0 {
+        if !open_clipboard_with_retry() {
             return Err("OpenClipboard failed".to_string());
         }
         let res = (|| -> Result<(), String> {

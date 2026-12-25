@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/luoqingciya/NovaDesk/server/internal/domain"
@@ -40,11 +41,12 @@ type VoucherStore interface {
 }
 
 type SignalService struct {
-	leases   LeaseStore
-	sessions SessionStore
-	dedup    MessageDedupStore
-	leaseTTL time.Duration
-	now      func() time.Time
+	leases    LeaseStore
+	sessions  SessionStore
+	dedup     MessageDedupStore
+	leaseTTL  time.Duration
+	now       func() time.Time
+	sessionMu sync.Mutex
 }
 
 func NewSignalService(leases LeaseStore, sessions SessionStore, leaseTTL time.Duration) *SignalService {
@@ -198,6 +200,8 @@ func (s *SignalService) ForwardCall(ctx context.Context, sessionID, callerID, ca
 }
 
 func (s *SignalService) RespondCall(ctx context.Context, sessionID, actorID string, decision domain.CallDecision, granted domain.SessionScope) (domain.SessionRecord, error) {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
 	rec, ok, err := s.sessions.GetSession(ctx, sessionID)
 	if err != nil {
 		return domain.SessionRecord{}, err
@@ -222,6 +226,8 @@ func (s *SignalService) RespondCall(ctx context.Context, sessionID, actorID stri
 }
 
 func (s *SignalService) EndSession(ctx context.Context, sessionID, actorID string) (domain.SessionRecord, error) {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
 	rec, ok, err := s.sessions.GetSession(ctx, sessionID)
 	if err != nil {
 		return domain.SessionRecord{}, err
@@ -240,6 +246,8 @@ func (s *SignalService) EndSession(ctx context.Context, sessionID, actorID strin
 }
 
 func (s *SignalService) ExpirePendingSessions(ctx context.Context) ([]domain.SessionRecord, error) {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
 	return s.sessions.ExpirePendingSessions(ctx, s.now())
 }
 

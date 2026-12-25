@@ -31,6 +31,7 @@ type Server struct {
 	tlsCertFile     string
 	tlsKeyFile      string
 	metricsProvider MetricsProvider
+	onShutdown      func()
 }
 
 func New(role, addr, version string, logger *slog.Logger, infoProvider InfoProvider) *Server {
@@ -67,6 +68,11 @@ func New(role, addr, version string, logger *slog.Logger, infoProvider InfoProvi
 		Addr:              addr,
 		Handler:           s.mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+		TLSConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
 	}
 	return s
 }
@@ -96,11 +102,20 @@ func (s *Server) WithMetricsProvider(provider MetricsProvider) *Server {
 	return s
 }
 
+// WithOnShutdown registers a callback invoked on graceful shutdown to drain hijacked WebSockets.
+func (s *Server) WithOnShutdown(fn func()) *Server {
+	s.onShutdown = fn
+	return s
+}
+
 func (s *Server) SetReady(ready bool) {
 	s.ready.Store(ready)
 }
 
 func (s *Server) Run(ctx context.Context, shutdownTimeout time.Duration) error {
+	if (s.tlsCertFile != "") != (s.tlsKeyFile != "") {
+		return errors.New("both NOVADESK_TLS_CERT_FILE and NOVADESK_TLS_KEY_FILE must be set together")
+	}
 	ln, err := net.Listen("tcp", s.httpSrv.Addr)
 	if err != nil {
 		return err
@@ -128,6 +143,9 @@ func (s *Server) Run(ctx context.Context, shutdownTimeout time.Duration) error {
 	case <-ctx.Done():
 		s.SetReady(false)
 		s.logger.Info("shutting down service", "role", s.role)
+		if s.onShutdown != nil {
+			s.onShutdown()
+		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		if err := s.httpSrv.Shutdown(shutdownCtx); err != nil {

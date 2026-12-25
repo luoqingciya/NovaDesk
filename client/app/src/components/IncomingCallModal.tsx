@@ -81,13 +81,13 @@ export function IncomingCallModal({
   onReject,
 }: IncomingCallModalProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const isBusy = busy || submitting;
+  const [submittingAction, setSubmittingAction] = useState<"accept" | "reject" | null>(null);
+  const isBusy = busy || submittingAction !== null;
   const t = MESSAGES[locale];
   const body = t.incomingDialogBody(requestedScope);
 
   useEffect(() => {
-    setSubmitting(false);
+    setSubmittingAction(null);
   }, [open, sessionId]);
 
   useEffect(() => {
@@ -105,13 +105,13 @@ export function IncomingCallModal({
     }
   }, [open]);
 
-  const triggerAction = (action: () => void | Promise<unknown>) => {
+  const triggerAction = (kind: "accept" | "reject", action: () => void | Promise<unknown>) => {
     if (isBusy) {
       return;
     }
-    setSubmitting(true);
+    setSubmittingAction(kind);
     Promise.resolve(action()).finally(() => {
-      setSubmitting(false);
+      setSubmittingAction(null);
     });
   };
 
@@ -124,14 +124,14 @@ export function IncomingCallModal({
     dialog.returnValue = "";
     dialog.removeAttribute("data-closing");
     if (open && !isBusy && (rv === "" || rv === "reject")) {
-      triggerAction(() => onReject(sessionId));
+      triggerAction("reject", () => onReject(sessionId));
     }
   };
 
   const handleCancel = (e: SyntheticEvent<HTMLDialogElement>) => {
     e.preventDefault();
     if (!isBusy) {
-      triggerAction(() => onReject(sessionId));
+      triggerAction("reject", () => onReject(sessionId));
     }
   };
 
@@ -175,7 +175,7 @@ export function IncomingCallModal({
         <code>{sessionId}</code>
         {body.closing}
       </p>
-      {submitting && (
+      {submittingAction === "accept" && (
         <p className="uu-device-sub" role="status">
           {t.authorizingShareText}
         </p>
@@ -186,14 +186,14 @@ export function IncomingCallModal({
           className="danger"
           autoFocus
           disabled={isBusy}
-          onClick={() => triggerAction(() => onReject(sessionId))}
+          onClick={() => triggerAction("reject", () => onReject(sessionId))}
         >
           {t.rejectBtn}
         </button>
         <button
           type="button"
           disabled={isBusy}
-          onClick={() => triggerAction(() => onAccept(sessionId, "view_only"))}
+          onClick={() => triggerAction("accept", () => onAccept(sessionId, "view_only"))}
         >
           {t.acceptViewOnlyBtn}
         </button>
@@ -201,7 +201,7 @@ export function IncomingCallModal({
           type="button"
           className="primary"
           disabled={isBusy || requestedScope !== "control"}
-          onClick={() => triggerAction(() => onAccept(sessionId, "control"))}
+          onClick={() => triggerAction("accept", () => onAccept(sessionId, "control"))}
         >
           {t.allowControlBtn}
         </button>

@@ -2,17 +2,20 @@ import { useEffect, useRef, useState } from "react";
 import { Volume2, VolumeX } from "lucide-react";
 import type { ClientBridge } from "../api/clientBridge";
 import type { ClientSnapshot } from "../types/session";
-import { playback } from "./pcm";
+import { playback, type PlaybackHandler } from "./pcm";
 
 export function SessionAudio({ bridge, sid, status = "off", host, zh }: {
   bridge: ClientBridge; sid: string; status: ClientSnapshot["audio_state"]; host?: boolean; zh: boolean;
 }) {
   const context = useRef<AudioContext | null>(null);
+  const player = useRef<PlaybackHandler | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const pending = status === "requested";
   const active = pending || status === "live";
   function close() {
+    player.current?.dispose();
+    player.current = null;
     void context.current?.close().catch(() => {});
     context.current = null;
   }
@@ -34,7 +37,11 @@ export function SessionAudio({ bridge, sid, status = "off", host, zh }: {
         const ctx = new AudioContext();
         context.current = ctx;
         await ctx.resume();
-        if (context.current === ctx) await bridge.setAudio(sid, true, playback(ctx));
+        if (context.current === ctx) {
+          const handler = playback(ctx);
+          player.current = handler;
+          await bridge.setAudio(sid, true, handler);
+        }
       } else {
         await bridge.setAudio(sid, enabled);
         close();

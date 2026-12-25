@@ -64,7 +64,7 @@ pub(super) fn prepare(paths: Vec<std::path::PathBuf>) -> Result<VecDeque<Selecte
         return Err("batch".into());
     }
     let mut queue = VecDeque::new();
-    let mut total = 0;
+    let mut total: usize = 0;
     let mut buf = vec![0; PREPARE_BUF];
     for path in paths {
         let name = path
@@ -77,8 +77,8 @@ pub(super) fn prepare(paths: Vec<std::path::PathBuf>) -> Result<VecDeque<Selecte
         if !meta.is_file() || meta.len() == 0 || meta.len() > LIMIT as u64 {
             return Err("size".into());
         }
-        let size = meta.len() as usize;
-        total += size;
+        let size = usize::try_from(meta.len()).map_err(|_| "size")?;
+        total = total.checked_add(size).ok_or("batch")?;
         if total > 2 * LIMIT {
             return Err("batch".into());
         }
@@ -92,6 +92,11 @@ pub(super) fn prepare(paths: Vec<std::path::PathBuf>) -> Result<VecDeque<Selecte
             hash.update(&*block);
             disk.file.write_all(block).map_err(|_| "io")?;
             left -= block.len();
+        }
+        // Reject files that grew concurrently while snapshotting so we never send truncated data.
+        let mut extra = [0u8; 1];
+        if input.read(&mut extra).map_err(|_| "io")? != 0 {
+            return Err("io".into());
         }
         disk.digest = hash.finalize().into();
         queue.push_back(Selected { name, size, disk });
@@ -203,7 +208,7 @@ impl Link {
             });
         }
         let weak = Arc::downgrade(&self.bulk.cache);
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             tokio::time::sleep(KEEP).await;
             if let Some(cache) = weak.upgrade() {
                 if let Ok(mut slot) = cache.lock() {

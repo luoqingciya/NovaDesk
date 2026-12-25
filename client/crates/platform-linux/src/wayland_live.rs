@@ -7,7 +7,7 @@ use novadesk_domain::{
     SessionScope,
 };
 use novadesk_media::codec::JpegVideoPacket;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd as StdOwnedFd};
 use std::os::unix::process::CommandExt;
@@ -36,6 +36,12 @@ pub struct CapturedJpegFrame {
     pub jpeg_bytes: Vec<u8>,
 }
 
+#[derive(Default)]
+struct WaylandHeldInputs {
+    keys: HashSet<i32>,
+    buttons: HashSet<i32>,
+}
+
 /// Lightweight D-Bus input injector handle cloned out of `WaylandLiveSession`
 /// so pointer/keyboard injection never contends with screen capture locks.
 #[derive(Clone)]
@@ -46,6 +52,7 @@ pub struct WaylandInputHandle {
     src_width: u32,
     src_height: u32,
     scope: SessionScope,
+    held: Arc<Mutex<WaylandHeldInputs>>,
 }
 
 impl WaylandInputHandle {
@@ -80,6 +87,13 @@ impl WaylandInputHandle {
                     PointerButton::Right => 273,
                     PointerButton::Middle => 274,
                 };
+                if let Ok(mut held) = self.held.lock() {
+                    if *pressed {
+                        held.buttons.insert(code);
+                    } else {
+                        held.buttons.remove(&code);
+                    }
+                }
                 let state: u32 = if *pressed { 1 } else { 0 };
                 self.conn
                     .call_method(
@@ -121,6 +135,16 @@ impl WaylandInputHandle {
             }
             RemoteInputEvent::Key { code, pressed } => {
                 if let Some(evdev) = vk_to_evdev_keycode(*code) {
+                    let ev_i32 = evdev as i32;
+                    if let Ok(mut held) = self.held.lock() {
+                        if *pressed {
+                            if held.keys.len() < 64 {
+                                held.keys.insert(ev_i32);
+                            }
+                        } else {
+                            held.keys.remove(&ev_i32);
+                        }
+                    }
                     let state: u32 = if *pressed { 1 } else { 0 };
                     self.conn
                         .call_method(
@@ -128,13 +152,46 @@ impl WaylandInputHandle {
                             PORTAL_PATH,
                             Some(IFACE_REMOTE_DESKTOP),
                             "NotifyKeyboardKeycode",
-                            &(&self.session_path, &empty_opts, evdev as i32, state),
+                            &(&self.session_path, &empty_opts, ev_i32, state),
                         )
                         .await
                         .map_err(|e| format!("Portal NotifyKeyboardKeycode failed: {e}"))?;
                 }
             }
-            RemoteInputEvent::ReleaseAll => {}
+            RemoteInputEvent::ReleaseAll => {
+                let (keys, buttons) = if let Ok(mut held) = self.held.lock() {
+                    (
+                        held.keys.drain().collect::<Vec<_>>(),
+                        held.buttons.drain().collect::<Vec<_>>(),
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                for ev in keys {
+                    let _ = self
+                        .conn
+                        .call_method(
+                            Some(PORTAL_BUS),
+                            PORTAL_PATH,
+                            Some(IFACE_REMOTE_DESKTOP),
+                            "NotifyKeyboardKeycode",
+                            &(&self.session_path, &empty_opts, ev, 0u32),
+                        )
+                        .await;
+                }
+                for btn in buttons {
+                    let _ = self
+                        .conn
+                        .call_method(
+                            Some(PORTAL_BUS),
+                            PORTAL_PATH,
+                            Some(IFACE_REMOTE_DESKTOP),
+                            "NotifyPointerButton",
+                            &(&self.session_path, &empty_opts, btn, 0u32),
+                        )
+                        .await;
+                }
+            }
         }
         Ok(())
     }
@@ -146,11 +203,13 @@ type RawSlot = Arc<(Mutex<Option<novadesk_media::RawFrame>>, Condvar)>;
 /// `gst-launch-1.0 pipewiresrc` for real screen streaming and input injection.
 pub struct WaylandLiveSession {
     conn: Connection,
+    rt_handle: Option<tokio::runtime::Handle>,
     session_path: OwnedObjectPath,
     node_id: u32,
     src_width: u32,
     src_height: u32,
     scope: SessionScope,
+    held_inputs: Arc<Mutex<WaylandHeldInputs>>,
     latest_frame: Arc<(Mutex<Option<CapturedJpegFrame>>, Condvar)>,
     last_emitted: Mutex<Option<(CapturedJpegFrame, Instant)>>,
     raw: RawSlot,
@@ -204,9 +263,15 @@ fn pipeline_args(
         "max-size-buffers=1".to_string(),
         "leaky=downstream".to_string(),
         "!".to_string(),
+        "videorate".to_string(),
+        "drop-only=true".to_string(),
+        "max-rate=60".to_string(),
+        "!".to_string(),
         "videoconvert".to_string(),
+        "n-threads=4".to_string(),
         "!".to_string(),
         "videoscale".to_string(),
+        "method=0".to_string(),
         "!".to_string(),
         format!("video/x-raw,format={format},width={w},height={h},pixel-aspect-ratio=1/1"),
         "!".to_string(),
@@ -387,22 +452,35 @@ impl WaylandLiveSession {
         .await
         {
             Ok(res) => res,
-            Err(err) => {
-                if err.to_ascii_lowercase().contains("invalidargument") {
-                    let retry_token = unique_token("nvdsrcr");
-                    let retry_opts =
-                        build_select_sources_opts(&retry_token, scope, false, false, None);
-                    portal_call_with_response(
-                        conn,
-                        IFACE_SCREEN_CAST,
-                        "SelectSources",
-                        &(&session_path, retry_opts),
-                    )
-                    .await?
-                } else {
-                    return Err(err);
+            Err(err) if err.to_ascii_lowercase().contains("invalidargument") => {
+                // First strip persist/restore_token while keeping embedded cursor_mode.
+                let retry_token = unique_token("nvdsrcp");
+                let retry_opts = build_select_sources_opts(&retry_token, scope, true, false, None);
+                match portal_call_with_response(
+                    conn,
+                    IFACE_SCREEN_CAST,
+                    "SelectSources",
+                    &(&session_path, retry_opts),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(err2) if err2.to_ascii_lowercase().contains("invalidargument") => {
+                        let retry_token2 = unique_token("nvdsrcr");
+                        let retry_opts2 =
+                            build_select_sources_opts(&retry_token2, scope, false, false, None);
+                        portal_call_with_response(
+                            conn,
+                            IFACE_SCREEN_CAST,
+                            "SelectSources",
+                            &(&session_path, retry_opts2),
+                        )
+                        .await?
+                    }
+                    Err(err2) => return Err(err2),
                 }
             }
+            Err(err) => return Err(err),
         };
         if src_code != 0 {
             return Err(format!("Portal SelectSources failed (code {src_code})"));
@@ -420,8 +498,12 @@ impl WaylandLiveSession {
         )
         .await?;
         if start_code != 0 {
-            if let Some(store) = &mut token_store {
-                let _ = store.remove(&restore_key);
+            // Code 1 = user explicitly cancelled the dialog; keep any saved token intact.
+            // Code 2 = portal/other error (e.g. stale restore token); purge token so next attempt re-prompts cleanly.
+            if start_code != 1 {
+                if let Some(store) = &mut token_store {
+                    let _ = store.remove(&restore_key);
+                }
             }
             return Err(format!(
                 "User cancelled or denied Wayland screen sharing (code {start_code})"
@@ -452,6 +534,19 @@ impl WaylandLiveSession {
 
         let (session_path, start_res, _) =
             Self::open_portal_session(&conn, scope, restore_store_path.as_deref()).await?;
+
+        // Clamp granted scope to ViewOnly if the compositor denied RemoteDesktop input devices.
+        let effective_scope = if scope == SessionScope::Control {
+            let granted_devices = start_res
+                .get("devices")
+                .and_then(|v| u32::try_from(v.clone()).ok());
+            match granted_devices {
+                Some(mask) if (mask & 3) == 0 => SessionScope::ViewOnly,
+                _ => SessionScope::Control,
+            }
+        } else {
+            SessionScope::ViewOnly
+        };
 
         let (node_id, stream_w, stream_h) = extract_stream_info(&start_res)
             .ok_or_else(|| "Portal Start returned no PipeWire streams".to_string())?;
@@ -590,11 +685,13 @@ impl WaylandLiveSession {
 
         Ok(Self {
             conn,
+            rt_handle: tokio::runtime::Handle::try_current().ok(),
             session_path,
             node_id,
             src_width,
             src_height,
-            scope,
+            scope: effective_scope,
+            held_inputs: Arc::new(Mutex::new(WaylandHeldInputs::default())),
             latest_frame,
             raw,
             last_emitted: Mutex::new(None),
@@ -713,6 +810,7 @@ impl WaylandLiveSession {
             src_width: self.src_width,
             src_height: self.src_height,
             scope: self.scope,
+            held: Arc::clone(&self.held_inputs),
         }
     }
 
@@ -721,10 +819,16 @@ impl WaylandLiveSession {
     }
 
     pub fn stop(&self) {
-        self.running.store(false, Ordering::SeqCst);
-        self.raw.1.notify_all();
-        let (_, cvar) = &*self.latest_frame;
-        cvar.notify_all();
+        {
+            let _g = self.raw.0.lock();
+            self.running.store(false, Ordering::SeqCst);
+            self.raw.1.notify_all();
+        }
+        {
+            let (lock, cvar) = &*self.latest_frame;
+            let _g = lock.lock();
+            cvar.notify_all();
+        }
         if let Ok(mut guard) = self.gst_child.lock() {
             if let Some(mut child) = guard.take() {
                 let _ = child.kill();
@@ -733,7 +837,11 @@ impl WaylandLiveSession {
         }
         let conn = self.conn.clone();
         let path = self.session_path.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let handle = self
+            .rt_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = handle {
             handle.spawn(async move {
                 let _ = conn
                     .call_method(
@@ -1063,7 +1171,7 @@ mod tests {
             "pipewiresrc fd=17 path=42 do-timestamp=true keepalive-time=1000 max-buffers=2"
         ));
         assert!(joined.contains(
-            "! video/x-raw ! queue max-size-buffers=1 leaky=downstream ! videoconvert ! videoscale !"
+            "! video/x-raw ! queue max-size-buffers=1 leaky=downstream ! videorate drop-only=true max-rate=60 ! videoconvert n-threads=4 ! videoscale method=0 !"
         ));
         assert!(
             joined.contains("video/x-raw,format=I420,width=1280,height=720,pixel-aspect-ratio=1/1")

@@ -99,6 +99,9 @@ rotate_keys() {
   local tmp_keys
   tmp_keys="$(mktemp -d)"
   trap 'rm -rf "${tmp_keys}"' RETURN
+  if [[ "${RUNTIME}" == "docker" && "$(id -u)" -eq 0 ]]; then
+    chown 10001:10001 "${tmp_keys}"
+  fi
 
   if [[ -x "${INSTALL_DIR}/bin/signal" ]]; then
     "${INSTALL_DIR}/bin/signal" -gen-keys "${tmp_keys}" >/dev/null
@@ -117,6 +120,8 @@ rotate_keys() {
   chmod 0644 "${keys_dir}/voucher_verify.pub"
   if id -u novadesk >/dev/null 2>&1 && [[ "${RUNTIME}" == "systemd" ]]; then
     chown novadesk:novadesk "${keys_dir}/voucher_signing.key" "${keys_dir}/voucher_verify.pub"
+  elif [[ "${RUNTIME}" == "docker" && "$(id -u)" -eq 0 ]]; then
+    chown 10001:10001 "${keys_dir}/voucher_signing.key" "${keys_dir}/voucher_verify.pub"
   fi
   echo "Rotated keys (previous keys backed up to ${backup_dir}). Restarting services..."
 }

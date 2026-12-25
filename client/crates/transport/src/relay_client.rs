@@ -38,7 +38,7 @@ impl RelayClient {
 
         let auth = pb::Envelope {
             protocol_version: PROTOCOL_VERSION_V1,
-            message_id: format!("rauth-{device_id}"),
+            message_id: format!("rauth-{session_id}-{device_id}"),
             timestamp_ms: now_ms,
             payload: Some(pb::envelope::Payload::RelayAuthRequest(
                 pb::RelayAuthRequest {
@@ -57,7 +57,7 @@ impl RelayClient {
         tokio::time::timeout(rem, ws.send(Message::Binary(raw.into())))
             .await
             .map_err(|_| TransportError::Timeout)?
-            .map_err(|e| TransportError::WebSocket(e.to_string()))?;
+            .map_err(crate::e2e_channel::map_ws_error)?;
 
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
@@ -65,7 +65,7 @@ impl RelayClient {
         }
         let resp_env = tokio::time::timeout(rem, async {
             while let Some(item) = ws.next().await {
-                let msg = item.map_err(|e| TransportError::WebSocket(e.to_string()))?;
+                let msg = item.map_err(crate::e2e_channel::map_ws_error)?;
                 match msg {
                     Message::Binary(data) => {
                         return decode_and_validate_envelope(&data).map_err(TransportError::from);

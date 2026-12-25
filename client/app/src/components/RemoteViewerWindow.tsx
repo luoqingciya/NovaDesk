@@ -3,7 +3,7 @@ import { displayRegion } from "./displayRegion";
 import { SessionShare } from "./SessionShare";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  PanelsTopLeft, ChevronDown, ZoomIn, ZoomOut, Activity, Copy, Gauge, Keyboard, Maximize, Minimize, Minus, Monitor,
+  Camera, PanelsTopLeft, ChevronDown, ZoomIn, ZoomOut, Activity, Copy, Gauge, Keyboard, Maximize, Minimize, Minus, Monitor,
   Pin, PinOff, RefreshCw, Signal, SlidersHorizontal, Square, X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -13,7 +13,7 @@ import { MESSAGES, type Locale } from "../i18n";
 import type { ClientSnapshot } from "../types/session";
 import { VK_CODES } from "../utils/keyMap";
 import { phoneLabels } from "./MobileDevices";
-import { RemoteCanvas } from "./RemoteCanvas";
+import { RemoteCanvas, type RemoteCanvasHandle } from "./RemoteCanvas";
 import { useViewerStats } from "./useViewerStats";
 import "../styles/viewer.css";
 
@@ -63,14 +63,18 @@ function ConnectedViewer({
   const peer = snapshot.saved_devices.find(d => d.id === session.peer_id)?.alias || session.peer_id;
   const root = useRef<HTMLDivElement>(null);
   const centerButton = useRef<HTMLButtonElement>(null);
+  const canvasHandle = useRef<RemoteCanvasHandle | null>(null);
+  const skipNextCanvasFocus = useRef(false);
   const [panel, setPanel] = useState(phone && initialTool === "panel");
   const [pinned, setPinned] = useState(false);
   const [stats, setStats] = useState(!phone);
   const [focusMode, setFocusMode] = useState(false);
   const [confirmEnd, setConfirmEnd] = useState(false);
+  const [viewerToast, setViewerToast] = useState("");
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const composing = useRef(false);
   const [typing, setTyping] = useState(phone && initialTool === "keyboard" && session.input_enabled);
-  const [displayId, setDisplayId] = useState(1);
+  const [displayId, setDisplayId] = useState(snapshot.active_display_id ?? 1);
   const displays = snapshot.displays ?? [];
   const region = displayRegion(displays, displayId);
   const zh = locale === "zh-CN";
@@ -82,29 +86,57 @@ function ConnectedViewer({
   const [full, setFull] = useState(false);
   const [windowError, setWindowError] = useState(false);
   const { sample, onFrame } = useViewerStats(snapshot.controller_elapsed_ms);
-  const lastFrame = useRef<Uint8Array | VideoFrame | null>(null);
-  const recordFrame = useCallback((frame: Parameters<typeof onFrame>[0], ms: number, render: number, video?: VideoFrame) => {
-    if (phone) lastFrame.current = video ?? frame.encodedBytes;
-    onFrame(frame, ms, render);
-  }, [phone, onFrame]);
-  const minimize = () => {
-    const frame = lastFrame.current;
-    if (phone && frame instanceof Uint8Array) {
-      onPreview?.(new Blob([frame.slice()], { type: "image/jpeg" }));
-    } else if (phone && frame && "displayWidth" in frame) {
-      const canvas = document.createElement("canvas");
-      canvas.width = 480;
-      canvas.height = Math.max(1, Math.min(960, Math.round(480 * frame.displayHeight / frame.displayWidth)));
-      const context = canvas.getContext("2d");
-      if (context) {
-        context.drawImage(frame, 0, 0, canvas.width, canvas.height);
-        const url = canvas.toDataURL("image/jpeg", 0.75);
-        const bytes = Uint8Array.from(atob(url.split(",")[1]), c => c.charCodeAt(0));
-        onPreview?.(new Blob([bytes], { type: "image/jpeg" }));
+
+  const showToast = useCallback((msg: string) => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    setViewerToast(msg);
+    toastTimer.current = setTimeout(() => setViewerToast(""), 2600);
+  }, []);
+  useEffect(() => () => { if (toastTimer.current) clearTimeout(toastTimer.current); }, []);
+
+  useEffect(() => {
+    if (typeof snapshot.active_display_id === "number" && snapshot.active_display_id >= 1) {
+      setDisplayId(snapshot.active_display_id);
+    }
+  }, [snapshot.active_display_id]);
+
+  useEffect(() => {
+    if (!phone && session.input_enabled && !panel) {
+      if (skipNextCanvasFocus.current) {
+        skipNextCanvasFocus.current = false;
+        return;
       }
+      canvasHandle.current?.focus();
+    }
+  }, [phone, session.input_enabled, panel]);
+
+  const recordFrame = useCallback((frame: Parameters<typeof onFrame>[0], ms: number, render: number) => {
+    onFrame(frame, ms, render);
+  }, [onFrame]);
+
+  const minimize = () => {
+    if (phone && onPreview) {
+      void canvasHandle.current?.captureBlob("image/jpeg", 0.75).then((blob) => {
+        if (blob) onPreview(blob);
+      });
     }
     onMinimizePopup?.();
   };
+
+  const saveScreenshot = useCallback(async () => {
+    const blob = await canvasHandle.current?.captureBlob("image/png");
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    a.href = url;
+    a.download = `novadesk-${session.peer_id}-${stamp}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(zh ? "已保存远程桌面截图" : "Saved remote desktop screenshot");
+  }, [session.peer_id, showToast, zh]);
   const path = t.pathBadge(connection.path, connection.endpoint);
   const resolution = sample.width ? `${sample.width} × ${sample.height}` : "";
   const rtt = connection.rtt_ms;
@@ -157,15 +189,19 @@ function ConnectedViewer({
       } else if (action === "drag") {
         if (native && !full) await getCurrentWindow().startDragging();
       } else if (action === "full" || full || (!native && !isPopupOverlay)) {
+        const entering = !full;
         if (native) {
-          await getCurrentWindow().setFullscreen(!full);
-          setFull(!full);
+          await getCurrentWindow().setFullscreen(entering);
+          setFull(entering);
         } else if (document.fullscreenElement) {
           await document.exitFullscreen();
         } else {
           await root.current?.requestFullscreen();
         }
-        closePanel();
+        if (entering && !phone) {
+          showToast(zh ? "全屏模式 · 移至顶部显示工具栏 · Ctrl+Alt+F 退出" : "Fullscreen · Hover top for toolbar · Ctrl+Alt+F to exit");
+        }
+        closePanel(false);
       } else if (native) {
         const win = getCurrentWindow();
         await win.toggleMaximize();
@@ -178,10 +214,15 @@ function ConnectedViewer({
     }
   };
 
-  const closePanel = () => {
+  const closePanel = (focusCanvas = true) => {
+    skipNextCanvasFocus.current = !focusCanvas;
     setConfirmEnd(false);
     setPanel(false);
-    centerButton.current?.focus();
+    if (focusCanvas && !phone && session.input_enabled) {
+      canvasHandle.current?.focus();
+    } else {
+      centerButton.current?.focus();
+    }
   };
   useEffect(() => {
     if (!phone) return;
@@ -229,18 +270,44 @@ function ConnectedViewer({
     };
     if (phone) window.addEventListener("popstate", pop);
     // Title-bar actions may leave focus on the document body after a popup closes.
-    const handleEscape = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || (!phone && !panel && !full)) return;
+    const handleShortcuts = (e: KeyboardEvent) => {
+      if (!phone && e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey) {
+        if (e.code === "KeyF") {
+          e.preventDefault();
+          e.stopPropagation();
+          void windowAction("full");
+          return;
+        }
+        if (e.code === "KeyO") {
+          e.preventDefault();
+          e.stopPropagation();
+          setStats(v => !v);
+          return;
+        }
+        if (e.code === "KeyS") {
+          e.preventDefault();
+          e.stopPropagation();
+          void saveScreenshot();
+          return;
+        }
+      }
+      // Never intercept modified Escape (e.g. Ctrl+Shift+Esc Task Manager or Alt+Esc).
+      if (e.key !== "Escape" || e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return;
+      if (!phone && !panel && !full) return;
+      // In desktop fullscreen while actively controlling the remote canvas, forward Escape to the host.
+      if (!phone && !panel && full && session.input_enabled && e.target instanceof HTMLCanvasElement) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       if (phone) back();
       else if (panel) closePanel();
       else void windowAction("full");
     };
-    document.addEventListener("keydown", handleEscape, true);
+    document.addEventListener("keydown", handleShortcuts, true);
     return () => {
       window.removeEventListener("popstate", pop);
-      document.removeEventListener("keydown", handleEscape, true);
+      document.removeEventListener("keydown", handleShortcuts, true);
     };
   });
 
@@ -273,17 +340,17 @@ function ConnectedViewer({
     <div ref={root} className={`viewer-shell ${phone ? "mobile-viewer" : isPopupOverlay ? "popup" : ""} ${maximized ? "maximized" : ""}`}
       role={isPopupOverlay ? "dialog" : "region"} aria-modal={isPopupOverlay || undefined}
       aria-label={t.remoteWindowTitle(session.peer_id)}>
-      <div className={phone && focusMode ? "viewer immersive" : "viewer"}>
+      <div className={`viewer${phone && focusMode ? " immersive" : ""}${!phone && full ? " is-fullscreen" : ""}${panel ? " panel-open" : ""}`}>
         {phone ? !focusMode && (
           <header className="phone-bar" inert={panel}>
-            <button aria-label={t.minimizeRemoteWindowBtn} onClick={minimize}><ChevronDown /></button>
+            <button aria-label={t.minimizeRemoteWindowBtn} onClick={minimize}><ChevronDown aria-hidden="true" /></button>
             <strong>{peer}</strong>
             {!session.input_enabled && <span className="phone-readonly">{t.requestViewOnlyBtn}</span>}
             <button aria-label={t.performance} aria-pressed={stats} onClick={() => setStats(v => !v)}>
-              <Signal size={17} className={quality} /><time aria-label={t.elapsed}>{sample.time}</time>
+              <Signal size={17} className={quality} aria-hidden="true" /><time aria-label={t.elapsed}>{sample.time}</time>
             </button>
             <button ref={centerButton} aria-label={t.controlCenter} aria-expanded={panel}
-              onClick={() => { setTyping(false); setPanel(true); }}><SlidersHorizontal size={20} /></button>
+              onClick={() => { setTyping(false); setPanel(true); }}><SlidersHorizontal size={20} aria-hidden="true" /></button>
           </header>
         ) : (
         <header className="viewer-bar" onMouseDown={e => {
@@ -298,20 +365,21 @@ function ConnectedViewer({
             <button
               type="button"
               className="viewer-display is-switchable"
+              aria-label={`${screenName(region?.id ?? 1)} · ${zh ? "切换显示器" : "Switch display"}`}
               title={`${zh ? "点击切换显示器" : "Click to switch display"}${resolution ? ` · ${resolution}` : ""}`}
               onClick={cycleDisplay}
             >
-              <Monitor size={16} /><span>{screenName(region?.id ?? 1)}</span>
+              <Monitor size={16} aria-hidden="true" /><span>{screenName(region?.id ?? 1)}</span>
             </button>
           ) : (
             <div className="viewer-display" title={resolution || t.primaryDisplay}>
-              <Monitor size={16} /><span>{t.primaryDisplay}</span>
+              <Monitor size={16} aria-hidden="true" /><span>{t.primaryDisplay}</span>
             </div>
           )}
           {!phone && <SessionAudio bridge={bridge} sid={session.session_id} status={snapshot.audio_state} zh={zh} />}
           <button className="viewer-signal" title={rtt === null ? path : `${path} · ${t.metricRtt(rtt)}`}
             aria-label={t.performance} aria-pressed={stats} onClick={() => setStats(v => !v)}>
-            <Signal size={17} className={quality} />
+            <Signal size={17} className={quality} aria-hidden="true" />
             {rtt !== null && <span className="viewer-rtt">{rtt}ms</span>}
             <time aria-label={t.elapsed}>{sample.time}</time>
           </button>
@@ -319,32 +387,37 @@ function ConnectedViewer({
           <div className="viewer-drag" />
           <button ref={centerButton} className="center-trigger" aria-label={t.controlCenter}
             aria-expanded={panel} onClick={() => setPanel(v => !v)}>
-            <SlidersHorizontal size={16} /><span>{t.controlCenter}</span>
+            <SlidersHorizontal size={16} aria-hidden="true" /><span>{t.controlCenter}</span>
           </button>
           {(native || onMinimizePopup) && (
-            <button className="window-btn" title={t.minimizeRemoteWindowBtn}
-              onClick={() => void windowAction("min")}><Minus size={15} /></button>
+            <button className="window-btn" aria-label={t.minimizeRemoteWindowBtn} title={t.minimizeRemoteWindowBtn}
+              onClick={() => void windowAction("min")}><Minus size={15} aria-hidden="true" /></button>
           )}
-          <button className="window-btn" title={full || maximized ? t.restore : t.maximize}
+          <button className="window-btn" aria-label={full || maximized ? t.restore : t.maximize} title={full || maximized ? t.restore : t.maximize}
             onClick={() => void windowAction("max")}>
-            {full || maximized ? <Copy size={13} /> : <Square size={12} />}
+            {full || maximized ? <Copy size={13} aria-hidden="true" /> : <Square size={12} aria-hidden="true" />}
           </button>
-          <button className="window-btn end" title={native || onMinimizePopup ? t.closeWindow : t.endSessionBtn} onClick={() => {
+          <button className="window-btn end" aria-label={native || onMinimizePopup ? t.closeWindow : t.endSessionBtn} title={native || onMinimizePopup ? t.closeWindow : t.endSessionBtn} onClick={() => {
             if (native) void bridge.closeRemoteWindow().catch(() => setWindowError(true));
             else if (onMinimizePopup) onMinimizePopup();
             else onEndSession();
-          }}><X size={16} /></button>
+          }}><X size={16} aria-hidden="true" /></button>
         </header>
         )}
 
         <div className="viewer-screen" inert={phone && panel}>
           {phone && focusMode && <button className="restore-tools" aria-label={t.exitFocus}
-            onClick={() => setFocusMode(false)}><SlidersHorizontal size={20} /></button>}
-          <RemoteCanvas region={region} embedded onTouchZoom={phone ? changeZoom : undefined} resetView={reset} bridge={bridge} inputEnabled={session.input_enabled}
+            onClick={() => setFocusMode(false)}><SlidersHorizontal size={20} aria-hidden="true" /></button>}
+          <RemoteCanvas region={region} embedded handleRef={canvasHandle} onTouchZoom={phone ? changeZoom : undefined} resetView={reset} bridge={bridge} inputEnabled={session.input_enabled}
             scaleMode={snapshot.scale_mode} zoom={mobile.zoom} onDecodedFrame={recordFrame}
-            waitingText={t.canvasWaitingFrame} readOnlyHint={t.canvasReadOnlyHint}
+            waitingText={t.canvasWaitingFrame}
+            stalledText={zh ? "画面暂未更新 · 点击刷新" : "Stream paused · Click to refresh"}
+            readOnlyHint={t.canvasReadOnlyHint}
             controlHint={t.canvasControlHint} fullscreenBtnLabel={t.fullscreenBtn}
             exitFullscreenBtnLabel={t.exitFullscreenBtn} />
+          {viewerToast && (
+            <div className="viewer-toast" role="status">{viewerToast}</div>
+          )}
           {stats && (
             <div className={panel ? "viewer-hud shifted" : "viewer-hud"} aria-label={t.performance}>
               <span>{sample.time}</span>
@@ -353,12 +426,12 @@ function ConnectedViewer({
                 <span>{sample.codec} · {sample.fps}{sample.target ? ` / ${sample.target}` : ""} FPS</span>
                 {sample.tier > 0 && <span>{t.adaptive} −{sample.tier}</span>}
                 <span>{sample.kbps} Kbps</span>
-                {sample.fps > 0 && <>
+                {sample.hasTiming && <div className={sample.stale ? "viewer-hud-timing is-stale" : "viewer-hud-timing"}>
                   {sample.target > 0 && <span>{t.capture} {sample.capture} · {t.encode} {sample.encode} ms</span>}
                   {sample.delivery !== null && <span>{t.delivery} ≈ {sample.delivery} ms</span>}
                   <span>{t.frameTime} {sample.decode} · {t.render} {sample.render} ms</span>
                   {sample.total !== null && <span>{t.total} ≈ {sample.total} ms</span>}
-                </>}
+                </div>}
               </>}
               {rtt !== null && <span>{t.metricRtt(rtt)}</span>}
               {resolution && <span>{resolution}</span>}
@@ -370,8 +443,8 @@ function ConnectedViewer({
             </div>
           )}
           {windowError && <button className="viewer-error" onClick={() => setWindowError(false)}>{t.windowFailed} ×</button>}
-          {phone && !panel && actionError && <button className="viewer-error" onClick={onDismissError}>{actionError} ×</button>}
-          {!phone && panel && !pinned && <div className="viewer-dismiss" onPointerDown={closePanel} />}
+          {!panel && actionError && <button className="viewer-error" onClick={onDismissError}>{actionError} ×</button>}
+          {!phone && panel && !pinned && <div className="viewer-dismiss" onPointerDown={() => closePanel()} />}
         </div>
 
         {phone && !focusMode && !typing && (
@@ -397,15 +470,15 @@ function ConnectedViewer({
             </>}
           </footer>
         )}
-        {phone && panel && <div className="viewer-dismiss" onClick={closePanel} />}
+        {phone && panel && <div className="viewer-dismiss" onClick={() => closePanel()} />}
         {panel && (
           <aside className="viewer-center" aria-label={t.controlCenter}>
-            {phone && actionError && <button className="viewer-error" onClick={onDismissError}>{actionError} ×</button>}
+            {actionError && <button className="viewer-error" onClick={onDismissError}>{actionError} ×</button>}
             <div className="center-title">
               <strong>{t.controlCenter}</strong>
-              {!phone && <button title={pinned ? t.viewerUnpin : t.viewerPin} aria-pressed={pinned}
-                onClick={() => setPinned(v => !v)}>{pinned ? <PinOff size={16} /> : <Pin size={16} />}</button>}
-              <button autoFocus={phone} title={t.closePanel} onClick={closePanel}><X size={17} /></button>
+              {!phone && <button aria-label={pinned ? t.viewerUnpin : t.viewerPin} title={pinned ? t.viewerUnpin : t.viewerPin} aria-pressed={pinned}
+                onClick={() => setPinned(v => !v)}>{pinned ? <PinOff size={16} aria-hidden="true" /> : <Pin size={16} aria-hidden="true" />}</button>}
+              <button autoFocus={phone} aria-label={t.closePanel} title={t.closePanel} onClick={() => closePanel()}><X size={17} aria-hidden="true" /></button>
             </div>
             {confirmEnd ? (
               <div className="center-content">
@@ -426,15 +499,15 @@ function ConnectedViewer({
                 {connection.short_auth_code && <span>{t.metricSas(connection.short_auth_code)}</span>}
                 {connection.fallback_reason && <span>{t.fallbackReasonBanner(connection.fallback_reason)}</span>}
               </div>
-              <div className="center-row">
+              <div className="center-row" style={{ flexWrap: "wrap" }}>
                 {phone ? <button onClick={() => { closePanel(); setFocusMode(true); }}>
-                  <Maximize size={16} />{t.focusMode}
+                  <Maximize size={16} aria-hidden="true" />{t.focusMode}
                 </button> : <button onClick={() => void windowAction("full")}>
-                  {full ? <Minimize size={16} /> : <Maximize size={16} />}
+                  {full ? <Minimize size={16} aria-hidden="true" /> : <Maximize size={16} aria-hidden="true" />}
                   {full ? t.exitFullscreenBtn : t.fullscreenBtn}
                 </button>}
                 <button aria-pressed={stats} onClick={() => setStats(v => !v)}>
-                  <Activity size={16} />{t.performance}
+                  <Activity size={16} aria-hidden="true" />{t.performance}
                 </button>
                 {bridge.requestKeyframe && (
                   <button
@@ -442,7 +515,16 @@ function ConnectedViewer({
                     title={zh ? "立即请求完整关键帧刷新画面" : "Request a fresh full keyframe"}
                     onClick={() => void bridge.requestKeyframe?.().catch(() => {})}
                   >
-                    <RefreshCw size={15} />{zh ? "刷新画面" : "Refresh"}
+                    <RefreshCw size={15} aria-hidden="true" />{zh ? "刷新画面" : "Refresh"}
+                  </button>
+                )}
+                {!phone && (
+                  <button
+                    type="button"
+                    title={zh ? "保存当前画面截图 (Ctrl+Alt+S)" : "Save screenshot (Ctrl+Alt+S)"}
+                    onClick={() => void saveScreenshot()}
+                  >
+                    <Camera size={15} aria-hidden="true" />{zh ? "截图" : "Screenshot"}
                   </button>
                 )}
               </div>

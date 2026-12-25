@@ -18,7 +18,7 @@
 
 | 变量 | 作用 | 默认值 / 说明 |
 | --- | --- | --- |
-| `NOVADESK_VERSION` | `/info` 返回的服务版本标签 | `0.1.0-Beta.4` |
+| `NOVADESK_VERSION` | `/info` 返回的服务版本标签 | `0.1.0-Beta.5` |
 | `SIGNAL_HOST_PORT` | `signal` 宿主机映射端口 | `18081` |
 | `RELAY_HOST_PORT` | `relay` 宿主机映射端口 | `18082` |
 | `STUN_HOST_PORT` | `signal` 内置 STUN 宿主机 UDP 端口 | `3478` |

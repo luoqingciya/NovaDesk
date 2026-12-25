@@ -219,8 +219,8 @@ export function normalizeTestSignalUrl(raw: string): string {
     scheme = isIpOrLocal || auth.endsWith(":18081") ? "ws" : "wss";
     if (isIpOrLocal && !auth.includes(":") && !auth.startsWith("[")) {
       rest = `${auth}:18081${slashIdx >= 0 ? trimmed.slice(slashIdx) : "/ws/v1"}`;
-    } else if (auth.includes(":") && !auth.startsWith("[") && /^\d/.test(auth) && auth.split(":").length > 2) {
-      rest = `[${trimmed}]:18081/ws/v1`;
+    } else if (auth.includes(":") && !auth.startsWith("[") && /^[0-9a-fA-F:]+$/.test(auth) && auth.split(":").length > 2) {
+      rest = `[${auth}]:18081${slashIdx >= 0 ? trimmed.slice(slashIdx) : "/ws/v1"}`;
     } else {
       rest = trimmed;
     }
@@ -245,6 +245,7 @@ export function isValidDeviceId(id: string): boolean {
 export function createTestBridge(initialCanHost = true): TestBridgeHandle {
   let seq = 1;
   let state: ClientSnapshot = {
+    active_display_id: 1,
     local_device_id: initialCanHost ? "482910374" : "719283645",
     device_fingerprint: "0102-0304-0506-0708",
     signal_url: "ws://127.0.0.1:18081/ws/v1",
@@ -622,7 +623,10 @@ export function createTestBridge(initialCanHost = true): TestBridgeHandle {
       state.start_minimized = state.capabilities.platform === "android" ? false : enabled;
       return emit(`Start minimized -> ${state.start_minimized}`);
     },
-    async setActiveDisplay() {},
+    async setActiveDisplay(monitorId) {
+      state.active_display_id = monitorId;
+      emit(`Active display -> ${monitorId}`);
+    },
     async requestKeyframe() {},
     async setClipboardSync(enabled) {
       state.clipboard_sync = state.capabilities.platform === "android" ? false : enabled;
@@ -808,10 +812,12 @@ export function createClientBridge(): ClientBridge {
     resetSession: () => invoke<ClientSnapshot>("reset_session"),
     async setAudio(sessionId, enabled, onBlock) {
       const channel = new Channel<unknown>();
-      channel.onmessage = raw => {
-        const bytes = toContiguousBytes(raw);
-        if (bytes) onBlock?.(bytes);
-      };
+      channel.onmessage = enabled && onBlock
+        ? raw => {
+            const bytes = toContiguousBytes(raw);
+            if (bytes) onBlock(bytes);
+          }
+        : () => {};
       await invoke<void>("set_audio", { sessionId, enabled, channel });
     },
     async attachVideoChannel(onFrame) {
@@ -828,7 +834,10 @@ export function createClientBridge(): ClientBridge {
       };
       await invoke<void>("attach_video_channel", { channel });
       return () => {
+        if (disposed) return;
         disposed = true;
+        channel.onmessage = () => {};
+        void invoke<void>("detach_video_channel").catch(() => {});
       };
     },
     sendRemoteInput: (event) => invoke<void>("send_remote_input", { event }),

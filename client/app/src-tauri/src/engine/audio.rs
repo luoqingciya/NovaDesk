@@ -25,7 +25,9 @@ const IMA_STEP_TABLE: [i32; 89] = [
 
 /// Encodes a 20ms mono s16le PCM block into a self-contained 4:1 IMA-ADPCM block:
 /// `[i16 initial_sample (LE), u8 initial_index, packed 4-bit nibbles...]`.
-pub(crate) fn encode_ima_adpcm(pcm_le: &[u8]) -> Vec<u8> {
+/// Carrying `step_index` across consecutive blocks avoids 50 Hz slope-overload distortion
+/// while keeping every packet independently decodable after packet loss.
+pub(crate) fn encode_ima_adpcm_with_index(pcm_le: &[u8], step_index: &mut u8) -> Vec<u8> {
     let samples = pcm_le.len() / 2;
     if samples == 0 {
         return Vec::new();
@@ -35,7 +37,7 @@ pub(crate) fn encode_ima_adpcm(pcm_le: &[u8]) -> Vec<u8> {
     let nibble_bytes = remaining.div_ceil(2);
     let mut out = Vec::with_capacity(3 + nibble_bytes);
     out.extend_from_slice(&first.to_le_bytes());
-    let mut index: i32 = 0;
+    let mut index: i32 = i32::from((*step_index).min(88));
     let mut predictor: i32 = i32::from(first);
     out.push(index as u8);
 
@@ -83,6 +85,7 @@ pub(crate) fn encode_ima_adpcm(pcm_le: &[u8]) -> Vec<u8> {
     if remaining % 2 == 1 {
         out.push(cur_byte);
     }
+    *step_index = index as u8;
     out
 }
 
@@ -99,6 +102,7 @@ pub(super) struct Audio {
 struct Capture {
     token: Arc<()>,
     task: tokio::task::AbortHandle,
+    use_adpcm: Arc<AtomicBool>,
 }
 
 impl Drop for Capture {
@@ -127,15 +131,18 @@ struct Output {
     tx: mpsc::UnboundedSender<OutgoingControl>,
     slots: Arc<Semaphore>,
     token: Weak<()>,
-    use_adpcm: bool,
+    use_adpcm: Arc<AtomicBool>,
+    adpcm_index: AtomicU8,
 }
 impl Output {
     fn push(&self, rate: u32, pcm: &[u8]) {
         let Ok(slot) = self.slots.clone().try_acquire_owned() else {
             return;
         };
-        let bytes = if self.use_adpcm {
-            let adpcm = encode_ima_adpcm(pcm);
+        let bytes = if self.use_adpcm.load(Ordering::Relaxed) {
+            let mut idx = self.adpcm_index.load(Ordering::Relaxed);
+            let adpcm = encode_ima_adpcm_with_index(pcm, &mut idx);
+            self.adpcm_index.store(idx, Ordering::Relaxed);
             let mut buf = Vec::with_capacity(9 + adpcm.len());
             buf.extend_from_slice(ADPCM);
             buf.extend_from_slice(&rate.to_le_bytes());
@@ -201,11 +208,14 @@ impl Audio {
         let old = self.state();
         match role {
             SessionRole::Host => {
-                if bytes == LISTEN && self.state() != "requested" {
+                if bytes == LISTEN && !matches!(self.state(), "requested" | "live") {
                     self.stop();
                     self.status = Some("requested");
-                } else if bytes == ADPCM_CAP && self.state() == "requested" {
+                } else if bytes == ADPCM_CAP && matches!(self.state(), "requested" | "live") {
                     self.use_adpcm = true;
+                    if let Some(cap) = &self.capture {
+                        cap.use_adpcm.store(true, Ordering::Relaxed);
+                    }
                 }
                 if bytes == OFF {
                     self.stop();
@@ -338,11 +348,13 @@ impl AppState {
             }
             let token = Arc::new(());
             let weak = Arc::downgrade(&token);
+            let use_adpcm = Arc::new(AtomicBool::new(audio.use_adpcm));
             let output = Output {
                 tx: audio.sender.clone().unwrap(),
                 slots: Arc::new(Semaphore::new(4)),
                 token: weak.clone(),
-                use_adpcm: audio.use_adpcm,
+                use_adpcm: Arc::clone(&use_adpcm),
+                adpcm_index: AtomicU8::new(0),
             };
             let app = Arc::downgrade(self);
             let task = tauri::async_runtime::spawn(async move {
@@ -366,6 +378,7 @@ impl AppState {
             audio.capture = Some(Capture {
                 token,
                 task: task.inner().abort_handle(),
+                use_adpcm,
             });
             audio.status = Some("live");
             audio.notify(LIVE);
@@ -419,34 +432,73 @@ async fn capture(out: Output) {
         };
         let rate = config.sample_rate().0;
         let channels = config.channels() as usize;
-        if channels == 0
-            || !(8000..=96000).contains(&rate)
-            || config.sample_format() != cpal::SampleFormat::F32
-        {
+        if channels == 0 || !(8000..=96000).contains(&rate) {
             return;
         }
         let token = out.token.clone();
         let (failed, rx) = std::sync::mpsc::sync_channel(1);
         let len = 2 * (rate as usize / 50);
         let mut block = Vec::with_capacity(len);
-        // CPAL's WASAPI backend requests loopback on a render device.
-        let Ok(stream) = device.build_input_stream(
-            &config.config(),
-            move |data: &[f32], _| {
-                for frame in data.chunks_exact(channels) {
-                    let mono = frame.iter().sum::<f32>() / channels as f32;
-                    block.extend_from_slice(&((mono.clamp(-1., 1.) * 32767.) as i16).to_le_bytes());
-                    if block.len() == len {
-                        out.push(rate, &block);
-                        block.clear();
+        // CPAL's WASAPI backend requests loopback on a render device; support F32, I16, and I32.
+        let stream_res = match config.sample_format() {
+            cpal::SampleFormat::F32 => device.build_input_stream(
+                &config.config(),
+                move |data: &[f32], _| {
+                    for frame in data.chunks_exact(channels) {
+                        let mono = frame.iter().sum::<f32>() / channels as f32;
+                        block.extend_from_slice(
+                            &((mono.clamp(-1., 1.) * 32767.) as i16).to_le_bytes(),
+                        );
+                        if block.len() == len {
+                            out.push(rate, &block);
+                            block.clear();
+                        }
                     }
-                }
-            },
-            move |_| {
-                let _ = failed.try_send(());
-            },
-            None,
-        ) else {
+                },
+                move |_| {
+                    let _ = failed.try_send(());
+                },
+                None,
+            ),
+            cpal::SampleFormat::I16 => device.build_input_stream(
+                &config.config(),
+                move |data: &[i16], _| {
+                    for frame in data.chunks_exact(channels) {
+                        let sum: i64 = frame.iter().map(|&s| i64::from(s)).sum();
+                        let mono = (sum / channels as i64).clamp(-32768, 32767) as i16;
+                        block.extend_from_slice(&mono.to_le_bytes());
+                        if block.len() == len {
+                            out.push(rate, &block);
+                            block.clear();
+                        }
+                    }
+                },
+                move |_| {
+                    let _ = failed.try_send(());
+                },
+                None,
+            ),
+            cpal::SampleFormat::I32 => device.build_input_stream(
+                &config.config(),
+                move |data: &[i32], _| {
+                    for frame in data.chunks_exact(channels) {
+                        let sum: i64 = frame.iter().map(|&s| i64::from(s >> 16)).sum();
+                        let mono = (sum / channels as i64).clamp(-32768, 32767) as i16;
+                        block.extend_from_slice(&mono.to_le_bytes());
+                        if block.len() == len {
+                            out.push(rate, &block);
+                            block.clear();
+                        }
+                    }
+                },
+                move |_| {
+                    let _ = failed.try_send(());
+                },
+                None,
+            ),
+            _ => return,
+        };
+        let Ok(stream) = stream_res else {
             return;
         };
         if stream.play().is_err() {
@@ -504,7 +556,8 @@ mod tests {
             tx,
             slots: Arc::new(Semaphore::new(2)),
             token: Arc::downgrade(&token),
-            use_adpcm: false,
+            use_adpcm: Arc::new(AtomicBool::new(false)),
+            adpcm_index: AtomicU8::new(0),
         };
         for _ in 0..3 {
             out.push(48000, &[0; 1920]);
@@ -537,7 +590,8 @@ mod tests {
             tx,
             slots: Arc::new(Semaphore::new(2)),
             token: Arc::downgrade(&token),
-            use_adpcm: true,
+            use_adpcm: Arc::new(AtomicBool::new(true)),
+            adpcm_index: AtomicU8::new(0),
         };
         let mut pcm = Vec::with_capacity(1920);
         for i in 0..960 {

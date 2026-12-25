@@ -14,7 +14,7 @@ import type {
 export type Locale = "zh-CN" | "en-US";
 
 export const LOCALE_STORAGE_KEY = "novadesk.locale";
-const APP_VERSION_LABEL = `v${typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.1.0-Beta.4"}`;
+const APP_VERSION_LABEL = `v${typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.1.0-Beta.5"}`;
 
 export function detectInitialLocale(explicit?: Locale): Locale {
   if (explicit === "zh-CN" || explicit === "en-US") {
@@ -561,7 +561,7 @@ export function formatLogEntry(entry: string, locale: Locale): string {
     return entry;
   }
 
-  const trust = /^Trusted device (added|removed): (\d+)$/.exec(entry);
+  const trust = /^Trusted device (added|removed): (\S+)$/.exec(entry);
   if (trust) return (trust[1] === "added" ? "已添加可信设备 " : "已移除可信设备 ") + trust[2];
   const wait = /^Desktop wait (.+) -> (\w+)$/.exec(entry);
   if (wait) {
@@ -639,6 +639,12 @@ export function formatLogEntry(entry: string, locale: Locale): string {
   }
   if ((m = entry.match(/^Start minimized -> (true|false)$/))) {
     return `启动时最小化到托盘：${m[1] === "true" ? "开启" : "关闭"}`;
+  }
+  if ((m = entry.match(/^Clipboard sync -> (true|false)$/))) {
+    return `剪贴板自动同步：${m[1] === "true" ? "开启" : "关闭"}`;
+  }
+  if ((m = entry.match(/^Active display -> (\d+)$/))) {
+    return `活动显示器已切换：${m[1] === "1" ? "全部屏幕" : `屏幕 ${Number(m[1]) - 1}`}`;
   }
   if ((m = entry.match(/^Pre-authorized Wayland portal \(([^)]+)\)$/))) {
     return `已预授权 Wayland 屏幕共享（${translateLogToken(m[1], LOG_SCOPE_ZH)}）`;
