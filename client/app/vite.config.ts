@@ -11,7 +11,7 @@ export default defineConfig({
   plugins: [react()],
   define: {
     __APP_VERSION__: JSON.stringify(
-      process.env.NOVADESK_APP_VERSION || pkg.version || "0.1.0-Beta.5",
+      process.env.NOVADESK_APP_VERSION || pkg.version || "0.1.0-Beta.6",
     ),
   },
   clearScreen: false,

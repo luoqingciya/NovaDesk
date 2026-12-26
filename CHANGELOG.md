@@ -4,6 +4,18 @@
 
 ## [未发布]
 
+## [v0.1.0-Beta.6] - 2026-12-26
+
+### 修复
+
+- **修复输入正确密码仍强行弹本机确认框的问题**。被控端校验通过「一次性访问密码」或「长期访问密码」后直接自动接听并按请求的权限（完整控制 / 仅观看）建立远控，不再要求额外开启「无人值守访问」与「允许无人值守远程控制」两个隐藏开关，也不再因系统会话状态返回 `Desktop::Unknown` 而误回退本机弹窗；一次性密码用后继续立即轮换，输错仍触发 5 次/分钟限流，明确锁屏（`Desktop::Unavailable`）时仍安全拒绝且不消耗一次性密码；无密码「信任设备免密」继续受「无人值守」开关与权限上限控制。
+- **修复 Windows 10/11 `WTS_SESSIONSTATE_UNKNOWN` 导致的锁屏状态误判**。在 `WTSQuerySessionInformationW` 返回 `WTS_SESSIONSTATE_UNKNOWN` 时补充使用 Win32 `OpenInputDesktop` + `GetUserObjectInformationW(UOI_NAME)` 检查当前活动桌面名称（`"Default"` 判定已解锁，`"Winlogon"`/`"Screen-saver"` 或 `ERROR_ACCESS_DENIED` 判定锁屏），同步修复信任设备免密接入与「等待桌面就绪」状态误判。
+- **常驻展示 Linux Wayland 屏幕共享预授权入口**。将安全设置中的「Wayland 屏幕共享预授权」移出“无人值守”折叠条件，使用密码直连 Linux Wayland 主机时也可直接一键预授权保存令牌，避免远控时系统反复弹出录屏授权框；同步明确中英文安全策略说明。
+
+### 升级说明
+
+- 本版本仅修复客户端鉴权与平台状态探测，与 `v0.1.0-Beta.5` 服务端完全兼容，已升级至 `Beta.5` 的服务端无需重复部署，直接升级各端客户端即可；常驻在线服务可参阅[在线服务升级指南](https://github.com/luoqingciya/NovaDesk/blob/v0.1.0-Beta.6/docs/presence.md)。
+
 ## [v0.1.0-Beta.5] - 2026-12-26
 
 ### 修复

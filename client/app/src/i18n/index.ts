@@ -14,7 +14,7 @@ import type {
 export type Locale = "zh-CN" | "en-US";
 
 export const LOCALE_STORAGE_KEY = "novadesk.locale";
-const APP_VERSION_LABEL = `v${typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.1.0-Beta.5"}`;
+const APP_VERSION_LABEL = `v${typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.1.0-Beta.6"}`;
 
 export function detectInitialLocale(explicit?: Locale): Locale {
   if (explicit === "zh-CN" || explicit === "en-US") {
@@ -984,8 +984,8 @@ export const MESSAGES: Record<Locale, Messages> = {
     hostAuthHeading: "访问密码与安全策略",
     loginStartup: "登录系统后自动启动 NovaDesk",
     startMinimized: "启动时最小化到系统托盘",
-    unattended: "无人值守访问",
-    unattendedHelp: "密码验证通过或信任设备免密连接时自动接听。关闭后每次都需本机确认。",
+    unattended: "无人值守访问（信任设备免密）",
+    unattendedHelp: "允许已勾选的信任设备免密自动接听；输入正确的一次性/长期密码默认即可直连控制，无需本机确认。",
     autoControl: "允许无人值守远程控制（关闭时仅查看）",
     trustedPeers: "信任设备免密访问",
     trustedHelp: "仅勾选已核对身份的设备。成功连接后设备会出现在这里。取消勾选并保存即可撤销。",
@@ -1019,7 +1019,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     trustThisDeviceBtn: "设为信任设备",
     untrustThisDeviceBtn: "取消信任",
     trustedBadge: "已信任",
-    hostAuthDesc: "一次性密码每次用后自动轮换；长期密码仅本地派生保存。",
+    hostAuthDesc: "输对一次性密码或长期密码将直接连接并授予权限（无需本机点确认）；一次性密码用后自动轮换，长期密码仅本地派生保存。",
     enableOtpLabel: "启用 6 位一次性密码",
     requirePwLabel: "仅允许密码连接",
     permanentPwInputLabel: "设置或更新长期访问密码",
@@ -1304,7 +1304,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     loginStartup: "Start NovaDesk at sign-in",
     startMinimized: "Start minimized to system tray",
     unattended: "Unattended access",
-    unattendedHelp: "Automatically accept valid passwords or trusted devices. When off, every call needs local approval.",
+    unattendedHelp: "Automatically accept trusted devices without a password. Valid OTP or permanent passwords connect directly without a local prompt.",
     autoControl: "Allow unattended control (otherwise view only)",
     trustedPeers: "Passwordless access for trusted devices",
     trustedHelp: "Only select devices you verified. Devices appear after a successful connection. Uncheck and save to revoke.",
@@ -1338,7 +1338,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     trustThisDeviceBtn: "Trust this device",
     untrustThisDeviceBtn: "Remove trust",
     trustedBadge: "Trusted",
-    hostAuthDesc: "OTP rotates per use; permanent passwords store only a derived key.",
+    hostAuthDesc: "Valid OTP or permanent passwords connect directly without local confirmation; OTP rotates per use and permanent passwords store only a derived key.",
     enableOtpLabel: "Enable 6-character one-time password",
     requirePwLabel: "Require password for incoming connections (block promptless calls)",
     permanentPwInputLabel: "Set or Update Permanent Password",
