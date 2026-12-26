@@ -1494,38 +1494,38 @@ export function App({
                                 }}>{t.presenceRefreshBtn}</button>
                               </div>
                             </div>
-                            {waylandStatus?.is_wayland && (
-                              <div className="uu-setting-row uu-setting-row-stackable">
-                                <div className="uu-setting-row-label">
-                                  <strong className="uu-setting-title">{t.waylandPortalTitle}</strong>
-                                  <span className="uu-device-sub">
-                                    {t.controlMode}: {waylandStatus.control_token_saved ? t.waylandTokenReady : t.waylandTokenMissing}
-                                    {" · "}
-                                    {t.requestViewOnlyBtn}: {waylandStatus.view_token_saved ? t.waylandTokenReady : t.waylandTokenMissing}
-                                  </span>
-                                </div>
-                                <div className="actions">
-                                  <button type="button" disabled={saving} onClick={() => {
-                                    setSaving(true);
-                                    void bridge.preauthorizeWayland("control").then(setWaylandStatus)
-                                      .catch((err) => setError(String(err))).finally(() => setSaving(false));
-                                  }}>{t.waylandPreauthControlBtn}</button>
-                                  <button type="button" disabled={saving} onClick={() => {
-                                    setSaving(true);
-                                    void bridge.preauthorizeWayland("view_only").then(setWaylandStatus)
-                                      .catch((err) => setError(String(err))).finally(() => setSaving(false));
-                                  }}>{t.waylandPreauthViewBtn}</button>
-                                  {(waylandStatus.control_token_saved || waylandStatus.view_token_saved) && (
-                                    <button type="button" disabled={saving} onClick={() => {
-                                      setSaving(true);
-                                      void bridge.clearWaylandTokens().then(setWaylandStatus)
-                                        .catch((err) => setError(String(err))).finally(() => setSaving(false));
-                                    }}>{t.waylandClearTokensBtn}</button>
-                                  )}
-                                </div>
-                              </div>
-                            )}
                           </>
+                        )}
+                        {waylandStatus?.is_wayland && (
+                          <div className="uu-setting-row uu-setting-row-stackable">
+                            <div className="uu-setting-row-label">
+                              <strong className="uu-setting-title">{t.waylandPortalTitle}</strong>
+                              <span className="uu-device-sub">
+                                {t.controlMode}: {waylandStatus.control_token_saved ? t.waylandTokenReady : t.waylandTokenMissing}
+                                {" · "}
+                                {t.requestViewOnlyBtn}: {waylandStatus.view_token_saved ? t.waylandTokenReady : t.waylandTokenMissing}
+                              </span>
+                            </div>
+                            <div className="actions">
+                              <button type="button" disabled={saving} onClick={() => {
+                                setSaving(true);
+                                void bridge.preauthorizeWayland("control").then(setWaylandStatus)
+                                  .catch((err) => setError(String(err))).finally(() => setSaving(false));
+                              }}>{t.waylandPreauthControlBtn}</button>
+                              <button type="button" disabled={saving} onClick={() => {
+                                setSaving(true);
+                                void bridge.preauthorizeWayland("view_only").then(setWaylandStatus)
+                                  .catch((err) => setError(String(err))).finally(() => setSaving(false));
+                              }}>{t.waylandPreauthViewBtn}</button>
+                              {(waylandStatus.control_token_saved || waylandStatus.view_token_saved) && (
+                                <button type="button" disabled={saving} onClick={() => {
+                                  setSaving(true);
+                                  void bridge.clearWaylandTokens().then(setWaylandStatus)
+                                    .catch((err) => setError(String(err))).finally(() => setSaving(false));
+                                }}>{t.waylandClearTokensBtn}</button>
+                              )}
+                            </div>
+                          </div>
                         )}
                         {(policy.enabled || Object.keys(policy.trusted).length > 0) && (
                           <div className="uu-setting-row">

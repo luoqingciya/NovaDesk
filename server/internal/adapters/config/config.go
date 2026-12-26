@@ -61,7 +61,7 @@ func LoadFromEnv(defaultAddr string) Config {
 		RateLimitPerSec:       float64EnvOrDefault("NOVADESK_RATE_LIMIT_PER_SEC", 30),
 		AllowedOrigins:        csvEnv("NOVADESK_ALLOWED_ORIGINS"),
 		TrustedProxies:        csvEnv("NOVADESK_TRUSTED_PROXIES"),
-		Version:               envOrDefault("NOVADESK_VERSION", "0.1.0-Beta.5"),
+		Version:               envOrDefault("NOVADESK_VERSION", "0.1.0-Beta.6"),
 	}
 }
 

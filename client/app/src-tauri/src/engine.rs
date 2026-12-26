@@ -199,11 +199,16 @@ impl MutableState {
             return Err("desktop_unavailable");
         }
         let admission = self.admit(req, scope, failures)?;
-        Ok(if desktop == Desktop::Ready {
-            admission
-        } else {
-            Admission::Prompt
-        })
+        // Password-authenticated callers (valid OTP or permanent password) carry explicit
+        // host credentials and auto-accept even when the OS session monitor reports
+        // Desktop::Unknown; passwordless trusted peers still require Desktop::Ready.
+        Ok(
+            if desktop == Desktop::Ready || !req.access_password_proof.is_empty() {
+                admission
+            } else {
+                Admission::Prompt
+            },
+        )
     }
 
     fn admit(
@@ -213,48 +218,49 @@ impl MutableState {
         failures: &mut Vec<Instant>,
     ) -> Result<Admission, &'static str> {
         let cfg = &self.config;
-        let method = if req.access_password_proof.is_empty() {
+        if req.access_password_proof.is_empty() {
             if cfg.require_password {
                 return Err("password_required");
             }
             if !cfg.trusted_caller(&req.caller_device_id, &req.caller_public_key) {
                 return Ok(Admission::Prompt);
             }
-            "trusted device"
-        } else {
-            failures.retain(|t| t.elapsed() < Duration::from_secs(60));
-            if failures.len() >= 5 {
-                return Err("too_many_password_attempts");
-            }
-            let verify = |key: [u8; 32]| {
-                verify_session_password_proof(
-                    &req.access_password_proof,
-                    &key,
-                    &req.session_id,
-                    &cfg.device_id,
-                )
-            };
-            let otp = &self.one_time_password;
-            let method = if cfg.one_time_password_enabled
-                && !otp.is_empty()
-                && (verify(derive_password_key(otp))
-                    || verify(derive_password_key(&otp.to_ascii_lowercase())))
-            {
-                self.one_time_password = generate_one_time_password();
-                "one-time password (OTP rotated)"
-            } else if cfg.permanent_password_key().is_some_and(verify) {
-                "permanent password"
-            } else {
-                failures.push(Instant::now());
-                return Err("invalid_password");
-            };
-            failures.clear();
-            method
+            return Ok(match cfg.automatic_scope(scope) {
+                Some(granted) => Admission::Automatic(granted, "trusted device"),
+                None => Admission::Prompt,
+            });
+        }
+
+        failures.retain(|t| t.elapsed() < Duration::from_secs(60));
+        if failures.len() >= 5 {
+            return Err("too_many_password_attempts");
+        }
+        let verify = |key: [u8; 32]| {
+            verify_session_password_proof(
+                &req.access_password_proof,
+                &key,
+                &req.session_id,
+                &cfg.device_id,
+            )
         };
-        Ok(match cfg.automatic_scope(scope) {
-            Some(granted) => Admission::Automatic(granted, method),
-            None => Admission::Prompt,
-        })
+        let otp = &self.one_time_password;
+        let method = if cfg.one_time_password_enabled
+            && !otp.is_empty()
+            && (verify(derive_password_key(otp))
+                || verify(derive_password_key(&otp.to_ascii_lowercase())))
+        {
+            self.one_time_password = generate_one_time_password();
+            "one-time password (OTP rotated)"
+        } else if cfg.permanent_password_key().is_some_and(verify) {
+            "permanent password"
+        } else {
+            failures.push(Instant::now());
+            return Err("invalid_password");
+        };
+        failures.clear();
+        // Valid OTP or permanent password explicitly authorizes direct access with the
+        // requested scope without requiring an extra local confirmation prompt.
+        Ok(Admission::Automatic(scope, method))
     }
 
     fn snapshot(&self, logs: &LogSink, clipboard_sync: bool) -> ClientSnapshot {
@@ -4217,13 +4223,15 @@ mod tests {
     }
 
     #[test]
-    fn unattended_password_requires_opt_in_and_caps_scope() {
+    fn valid_passwords_auto_accept_directly_while_trusted_peers_respect_unattended_policy() {
         use SessionScope::{Control, ViewOnly};
         let app = AppState::new();
         let mut state = app.inner.lock().unwrap();
         let mut failures = Vec::new();
         let mut req = pb::CallRequest {
             session_id: "test".into(),
+            caller_device_id: "123456789".into(),
+            caller_public_key: vec![7; 32],
             ..Default::default()
         };
         let key = derive_password_key("example-password");
@@ -4232,24 +4240,24 @@ mod tests {
         state.config.one_time_password_enabled = false;
         req.access_password_proof =
             compute_session_password_proof(&key, "test", &state.config.device_id).to_vec();
+
+        // Valid permanent password connects directly even with unattended disabled
+        // and even when the OS session monitor reports Desktop::Unknown.
         assert_eq!(
-            state.admit(&req, Control, &mut failures),
-            Ok(Admission::Prompt)
-        );
-        state.config.unattended.enabled = true;
-        assert_eq!(
-            state.admit(&req, Control, &mut failures),
-            Ok(Admission::Automatic(ViewOnly, "permanent password"))
-        );
-        state.config.unattended.allow_control = true;
-        assert_eq!(
-            state.admit(&req, Control, &mut failures),
+            state.admit_on_desktop(Desktop::Unknown, &req, Control, &mut failures),
             Ok(Admission::Automatic(Control, "permanent password"))
         );
         assert_eq!(
-            state.admit(&req, ViewOnly, &mut failures),
+            state.admit_on_desktop(Desktop::Ready, &req, ViewOnly, &mut failures),
             Ok(Admission::Automatic(ViewOnly, "permanent password"))
         );
+        // Locked desktop still blocks password login cleanly.
+        assert_eq!(
+            state.admit_on_desktop(Desktop::Unavailable, &req, Control, &mut failures),
+            Err("desktop_unavailable")
+        );
+
+        // Wrong password triggers rate-limiting after 5 failures.
         req.session_id = "different".into();
         for _ in 0..5 {
             assert_eq!(
@@ -4262,6 +4270,8 @@ mod tests {
             Err("too_many_password_attempts")
         );
         failures.clear();
+
+        // Valid OTP auto-accepts directly without unattended enabled and rotates immediately.
         state.config.one_time_password_enabled = true;
         state.one_time_password = "ABCDEF".into();
         req.access_password_proof = compute_session_password_proof(
@@ -4271,12 +4281,40 @@ mod tests {
         )
         .to_vec();
         assert!(matches!(
-            state.admit(&req, Control, &mut failures),
+            state.admit_on_desktop(Desktop::Unknown, &req, Control, &mut failures),
             Ok(Admission::Automatic(Control, _))
         ));
         assert_eq!(
             state.admit(&req, Control, &mut failures),
             Err("invalid_password")
+        );
+
+        // Passwordless trusted device still requires explicit unattended opt-in and respects allow_control.
+        req.access_password_proof.clear();
+        state.config.require_password = false;
+        let pin = encode_hex(&req.caller_public_key);
+        state
+            .config
+            .pinned_peers
+            .insert(req.caller_device_id.clone(), pin.clone());
+        state
+            .config
+            .unattended
+            .trusted
+            .insert(req.caller_device_id.clone(), pin);
+        assert_eq!(
+            state.admit_on_desktop(Desktop::Ready, &req, Control, &mut failures),
+            Ok(Admission::Prompt)
+        );
+        state.config.unattended.enabled = true;
+        assert_eq!(
+            state.admit_on_desktop(Desktop::Ready, &req, Control, &mut failures),
+            Ok(Admission::Automatic(ViewOnly, "trusted device"))
+        );
+        state.config.unattended.allow_control = true;
+        assert_eq!(
+            state.admit_on_desktop(Desktop::Ready, &req, Control, &mut failures),
+            Ok(Admission::Automatic(Control, "trusted device"))
         );
     }
 
