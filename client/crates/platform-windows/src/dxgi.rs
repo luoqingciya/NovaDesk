@@ -1,6 +1,6 @@
 //! DXGI Desktop Duplication capture backend for Windows with HDR/format guard,
 //! pointer-only update tracking, cursor compositing, and clean GDI fallback.
-use crate::{composite_cursor_on_bgra, current_cursor_sig, GdiSurface};
+use crate::{composite_cursor_on_bgra, current_cursor_sig, set_opaque_alpha, GdiSurface};
 use novadesk_media::RawFrame;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::Interface;
@@ -35,7 +35,9 @@ pub(crate) struct DxgiOutputCapture {
     staging_format: DXGI_FORMAT,
     target_rect: (i32, i32, u32, u32),
     has_captured: bool,
-    last_desktop: Option<(u32, u32, Vec<u8>)>,
+    clean_buf: Vec<u8>,
+    clean_dims: (u32, u32),
+    recycled_buf: Option<Vec<u8>>,
     last_cursor: Option<(i32, i32, isize)>,
     cursor_scratch: Option<GdiSurface>,
 }
@@ -104,7 +106,9 @@ impl DxgiOutputCapture {
                         staging_format: DXGI_FORMAT_B8G8R8A8_UNORM,
                         target_rect: desired_rect,
                         has_captured: false,
-                        last_desktop: None,
+                        clean_buf: Vec::new(),
+                        clean_dims: (0, 0),
+                        recycled_buf: None,
                         last_cursor: None,
                         cursor_scratch: None,
                     });
@@ -118,19 +122,38 @@ impl DxgiOutputCapture {
         self.target_rect
     }
 
+    pub(crate) fn recycle_buffer(&mut self, buf: Vec<u8>) {
+        self.recycled_buf = Some(buf);
+    }
+
+    fn take_output_buf(&mut self, expected: usize) -> Vec<u8> {
+        if let Some(mut buf) = self.recycled_buf.take() {
+            if buf.len() == expected {
+                return buf;
+            }
+            if buf.capacity() >= expected {
+                buf.resize(expected, 0);
+                return buf;
+            }
+        }
+        vec![0u8; expected]
+    }
+
     fn emit_cached_with_cursor(&mut self, force: bool) -> DxgiOutcome {
-        let Some((width, height, ref clean)) = self.last_desktop else {
+        let (width, height) = self.clean_dims;
+        if width == 0 || height == 0 || self.clean_buf.is_empty() {
             return if force {
                 DxgiOutcome::NeedInitialFrame
             } else {
                 DxgiOutcome::Unchanged
             };
-        };
+        }
         let cur_sig = current_cursor_sig(self.target_rect.0, self.target_rect.1, width, height);
         if !force && cur_sig == self.last_cursor {
             return DxgiOutcome::Unchanged;
         }
-        let mut data = clean.clone();
+        let mut data = self.take_output_buf(self.clean_buf.len());
+        data.copy_from_slice(&self.clean_buf);
         self.last_cursor = composite_cursor_on_bgra(
             &mut data,
             width,
@@ -187,7 +210,7 @@ impl DxgiOutputCapture {
                 return self.emit_cached_with_cursor(force);
             }
 
-            let outcome = (|| -> Option<(u32, u32, Vec<u8>)> {
+            let outcome = (|| -> Option<(u32, u32)> {
                 let res = resource?;
                 let tex: ID3D11Texture2D = res.cast().ok()?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -238,28 +261,35 @@ impl DxgiOutputCapture {
                     .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .ok()?;
                 let row_bytes = (width as usize) * 4;
+                let total_bytes = row_bytes * (height as usize);
                 let pitch = mapped.RowPitch as usize;
-                let mut data = vec![0u8; row_bytes * (height as usize)];
+                if self.clean_buf.len() != total_bytes {
+                    self.clean_buf.resize(total_bytes, 0);
+                }
                 let src_base = mapped.pData.cast::<u8>();
-                for y in 0..(height as usize) {
-                    let src_row = std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
-                    data[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
+                if pitch == row_bytes {
+                    let src_all = std::slice::from_raw_parts(src_base, total_bytes);
+                    self.clean_buf.copy_from_slice(src_all);
+                } else {
+                    for y in 0..(height as usize) {
+                        let src_row =
+                            std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
+                        self.clean_buf[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
+                    }
                 }
                 self.context.Unmap(staging, 0);
-                let (pixels, _) = data.as_chunks_mut::<4>();
-                for px in pixels {
-                    px[3] = 255;
-                }
+                set_opaque_alpha(&mut self.clean_buf);
+                self.clean_dims = (width, height);
 
-                Some((width, height, data))
+                Some((width, height))
             })();
 
             let _ = self.dupl.ReleaseFrame();
             match outcome {
-                Some((width, height, clean)) => {
+                Some((width, height)) => {
                     self.has_captured = true;
-                    let mut data = clean.clone();
-                    self.last_desktop = Some((width, height, clean));
+                    let mut data = self.take_output_buf(self.clean_buf.len());
+                    data.copy_from_slice(&self.clean_buf);
                     self.last_cursor = composite_cursor_on_bgra(
                         &mut data,
                         width,

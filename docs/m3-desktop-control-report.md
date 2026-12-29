@@ -9,7 +9,7 @@
 
 1. **多屏坐标、缩放与有序输入信道**：
    - 在 [domain/src/input.rs](../client/crates/domain/src/input.rs) 实现 `MonitorGeometry`、`DisplayTopology`、`ScaleMode`（`fit` / `actual` / `stretch`）、`RemoteInputEvent`，支持负坐标偏移副屏与 HiDPI 缩放因子映射。
-   - 在 [e2e_channel.rs](../client/crates/transport/src/e2e_channel.rs) 在 ChaCha20-Poly1305 AEAD 通道内多路复用 `Video`、`InputPacket`（单调序号）与 `ControlPacket`（`DisplayTopology`、`ScopeChanged`、`RevokeControl`）。
+   - 在 [e2e_channel/mod.rs](../client/crates/transport/src/e2e_channel/mod.rs) 在 ChaCha20-Poly1305 AEAD 通道内多路复用 `Video`、`InputPacket`（单调序号）与 `ControlPacket`（`DisplayTopology`、`ScopeChanged`、`RevokeControl`）。
 2. **桌面被控端宿主编排器（`novadesk-host`）与只读/防卡键保障**：
    - 新增桌面专用 crate [novadesk-host](../client/crates/host/src/lib.rs)（Android 仅主控端构建矩阵不包含此 crate）。
    - `HostSessionController` 严格校验 `granted_scope == Control && input_enabled` 及单调递增 `InputPacket.seq`；`PressedInputTracker` 追踪所有按下的键鼠状态，在切换只读（`switch_to_view_only`）、撤权或断线（`revoke_or_disconnect`）时立即生成并注入全部按键/鼠标抬起事件，同时停止采集并清空帧队列。

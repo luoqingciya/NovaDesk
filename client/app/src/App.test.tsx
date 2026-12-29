@@ -911,4 +911,71 @@ describe("NovaDesk UI", () => {
       window.history.pushState({}, "", "/");
     }
   });
+
+  it("skips host-only probes in ?view=remote and keeps ResizeObserver stable across telemetry ticks", async () => {
+    window.history.pushState({}, "", "/?view=remote");
+    let observerCount = 0;
+    let disconnectCount = 0;
+    class TrackingResizeObserver {
+      constructor() {
+        observerCount += 1;
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {
+        disconnectCount += 1;
+      }
+    }
+    vi.stubGlobal("ResizeObserver", TrackingResizeObserver);
+    try {
+      const harness = createTestBridge(true);
+      const loginSpy = vi.spyOn(harness.bridge, "loginStartup");
+      const presenceSpy = vi.spyOn(harness.bridge, "presenceServiceStatus");
+      const portalSpy = vi.spyOn(harness.bridge, "waylandPortalStatus");
+      const sysLoginSpy = vi.spyOn(harness.bridge, "systemLoginStatus");
+      let pushSnap!: (s: Awaited<ReturnType<typeof harness.bridge.getSnapshot>>) => void;
+      const origSub = harness.bridge.subscribe.bind(harness.bridge);
+      vi.spyOn(harness.bridge, "subscribe").mockImplementation((cb) => {
+        pushSnap = cb;
+        return origSub(cb);
+      });
+
+      await harness.bridge.startCall("918273645", "control");
+      harness.pushRemoteAccept("control", "direct");
+      const snap = await harness.bridge.getSnapshot();
+      snap.displays = [
+        { id: 1, x: 0, y: 0, width: 3840, height: 1080, primary: true, scale_factor: 1 },
+        { id: 2, x: 0, y: 0, width: 1920, height: 1080, primary: true, scale_factor: 1 },
+        { id: 3, x: 1920, y: 0, width: 1920, height: 1080, primary: false, scale_factor: 1 },
+      ];
+      vi.spyOn(harness.bridge, "getSnapshot").mockResolvedValueOnce(structuredClone(snap));
+
+      render(<App bridge={harness.bridge} initialLocale="en-US" />);
+      expect(await screen.findByText("Path: Direct (LAN)")).toBeInTheDocument();
+
+      // Host-only settings probes must never fire in the dedicated remote viewer window.
+      expect(loginSpy).not.toHaveBeenCalled();
+      expect(presenceSpy).not.toHaveBeenCalled();
+      expect(portalSpy).not.toHaveBeenCalled();
+      expect(sysLoginSpy).not.toHaveBeenCalled();
+
+      expect(observerCount).toBe(1);
+      expect(disconnectCount).toBe(0);
+
+      // Push cloned multi-monitor snapshots with changing RTT; ResizeObserver must stay attached.
+      act(() => {
+        const tick1 = structuredClone(snap);
+        tick1.connection.rtt_ms = 11;
+        pushSnap(tick1);
+        const tick2 = structuredClone(snap);
+        tick2.connection.rtt_ms = 17;
+        pushSnap(tick2);
+      });
+      expect(observerCount).toBe(1);
+      expect(disconnectCount).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+      window.history.pushState({}, "", "/");
+    }
+  });
 });

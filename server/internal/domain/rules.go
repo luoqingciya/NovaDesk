@@ -3,7 +3,6 @@ package domain
 import (
 	"crypto/ed25519"
 	"errors"
-	"regexp"
 	"time"
 )
 
@@ -29,8 +28,6 @@ var (
 	ErrVoucherUsed         = errors.New("relay voucher already redeemed")
 	ErrVoucherMismatch     = errors.New("relay voucher does not match endpoint or role")
 )
-
-var deviceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{4,64}$`)
 
 type SessionScope int
 
@@ -79,14 +76,27 @@ type DeviceLease struct {
 }
 
 func ValidateDeviceID(id string) error {
-	if !deviceIDPattern.MatchString(id) {
+	if len(id) < 4 || len(id) > 64 {
 		return ErrInvalidDeviceID
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '_' && c != '-' {
+			return ErrInvalidDeviceID
+		}
 	}
 	return nil
 }
 
 func RegisterTranscript(deviceID, nonce string) []byte {
-	return []byte(RegisterTranscriptPrefix + deviceID + ":" + nonce)
+	buf := make([]byte, 0, len(RegisterTranscriptPrefix)+len(deviceID)+1+len(nonce))
+	buf = append(buf, RegisterTranscriptPrefix...)
+	buf = append(buf, deviceID...)
+	buf = append(buf, ':')
+	buf = append(buf, nonce...)
+	return buf
 }
 
 func VerifyRegisterProof(pubKey, sig []byte, deviceID, nonce string) error {

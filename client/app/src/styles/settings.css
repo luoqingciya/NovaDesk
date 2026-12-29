@@ -1,0 +1,290 @@
+/* Settings & audit logs */
+.uu-settings-shell {
+  display: grid;
+  gap: 1rem;
+  min-inline-size: 0;
+}
+
+.uu-underline-tabs {
+  display: flex;
+  align-items: center;
+  gap: 1.6rem;
+  border-block-end: 1px solid var(--border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.uu-underline-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.uu-underline-tab {
+  position: relative;
+  flex: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding-block: 0.65rem 0.72rem;
+  padding-inline: 0.15rem;
+  min-block-size: 38px;
+  color: var(--text-muted);
+  font-size: 0.92rem;
+  font-weight: 500;
+  box-shadow: none;
+  transition: color 160ms var(--ease-out);
+}
+
+.uu-underline-tab:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: transparent;
+  border-color: transparent;
+  transform: none;
+}
+
+.uu-underline-tab.is-active {
+  color: var(--text-primary);
+  font-weight: 650;
+}
+
+.uu-underline-tab.is-active::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: 0;
+  block-size: 2.5px;
+  border-radius: 999px;
+  background: var(--brand);
+}
+
+.uu-settings-stack {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.9rem;
+}
+
+.uu-setting-list {
+  display: grid;
+}
+
+.uu-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-block: 0.95rem;
+  padding-inline: 1.25rem;
+  background: var(--bg-surface);
+  transition: background-color 150ms var(--ease-out);
+}
+
+.uu-setting-row + .uu-setting-row {
+  border-block-start: 1px solid var(--border);
+}
+
+.uu-setting-row:hover {
+  background: var(--bg-chip);
+}
+
+.uu-setting-row-main {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  min-inline-size: 0;
+}
+
+.uu-setting-row-icon {
+  display: inline-grid;
+  place-items: center;
+  inline-size: 34px;
+  block-size: 34px;
+  border-radius: 9px;
+  background: var(--bg-chip);
+  color: var(--text-primary);
+  flex-shrink: 0;
+}
+
+.uu-setting-row-label {
+  display: grid;
+  gap: 0.16rem;
+  min-inline-size: 0;
+}
+
+.uu-setting-title {
+  font-size: 0.9rem;
+  font-weight: 500;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.uu-setting-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex-shrink: 0;
+}
+
+.uu-switch-state {
+  font-size: 0.84rem;
+  color: var(--text-muted);
+  min-inline-size: 1.4rem;
+  text-align: end;
+}
+
+.uu-setting-row-stackable {
+  flex-wrap: wrap;
+}
+
+.uu-setting-action-input {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  flex: 1 1 320px;
+  justify-content: flex-end;
+}
+
+.uu-setting-action-input .uu-password-row {
+  min-inline-size: min(100%, 240px);
+  flex: 1 1 220px;
+}
+
+.uu-settings-form {
+  display: grid;
+  gap: 0.95rem;
+}
+
+.uu-meta-list {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.uu-meta-row {
+  display: grid;
+  gap: 0.25rem;
+  padding-block: 0.58rem;
+  padding-inline: 0.85rem;
+  border-radius: 10px;
+  background: var(--bg-chip);
+  border: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.uu-segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  padding: 3px;
+  gap: 3px;
+  background: var(--bg-muted);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+
+.uu-segmented button {
+  border: 0;
+  border-radius: 6px;
+  padding-block: 0.34rem;
+  padding-inline: 0.68rem;
+}
+
+.uu-segmented button.primary {
+  background: var(--brand);
+  color: var(--brand-text);
+}
+
+/* Structured Activity Audit Log */
+.log-filters input {
+  flex: 1 1 180px;
+}
+
+.log-list {
+  margin: 0;
+  padding: 0.45rem;
+  list-style: none;
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  display: grid;
+  gap: 0.4rem;
+  max-block-size: 480px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-chip);
+  contain: layout style paint;
+}
+
+.log-list li {
+  position: relative;
+  padding-block: 0.6rem;
+  padding-inline: 1.25rem 0.9rem;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 2.5rem;
+  transition: background-color 150ms var(--ease-out),
+    border-color 150ms var(--ease-out);
+}
+
+@supports not (content-visibility: auto) {
+  .log-list li {
+    contain: layout style paint;
+  }
+}
+
+.log-list li::before {
+  content: "";
+  position: absolute;
+  inset-block: 8px;
+  inset-inline-start: 6px;
+  inline-size: 3px;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.log-list li[data-level="error"] {
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+  background: color-mix(in srgb, var(--danger-tint) 65%, var(--bg-surface));
+}
+
+.log-list li[data-level="error"]::before {
+  background: var(--danger);
+}
+
+.log-list li[data-level="warn"] {
+  border-color: color-mix(in srgb, var(--warn) 32%, transparent);
+  background: color-mix(in srgb, var(--warn-tint) 65%, var(--bg-surface));
+}
+
+.log-list li[data-level="warn"]::before {
+  background: var(--warn);
+}
+
+.log-list li[data-level="success"]::before {
+  background: var(--online);
+}
+
+.log-list li:hover {
+  border-color: var(--border-strong);
+}
+
+@supports not (scrollbar-color: auto) {
+  .log-list {
+    scrollbar-width: auto;
+  }
+
+  .log-list::-webkit-scrollbar {
+    inline-size: 10px;
+    block-size: 10px;
+  }
+
+  .log-list::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+  }
+
+  .log-list::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}

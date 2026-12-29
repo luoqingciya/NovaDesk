@@ -26,6 +26,73 @@ pub fn write_text(text: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum LinuxClipboardTool {
+    WlClipboard,
+    Xclip,
+    Xsel,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxClipboardTool {
+    fn read_cmd(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::WlClipboard => ("wl-paste", &["--no-newline", "--type", "text/plain"]),
+            Self::Xclip => ("xclip", &["-o", "-selection", "clipboard"]),
+            Self::Xsel => ("xsel", &["--clipboard", "--output"]),
+        }
+    }
+
+    fn write_cmd(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::WlClipboard => ("wl-copy", &["--type", "text/plain"]),
+            Self::Xclip => ("xclip", &["-i", "-selection", "clipboard"]),
+            Self::Xsel => ("xsel", &["--clipboard", "--input"]),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn command_exists_in_path(bin: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        let candidate = dir.join(bin);
+        std::fs::metadata(&candidate).is_ok_and(|m| m.is_file())
+    })
+}
+
+/// Resolves the preferred Linux clipboard utility once per process so empty/image clipboard
+/// states never cascade into spawning 3 subprocesses every 750ms.
+#[cfg(target_os = "linux")]
+fn cached_linux_tool() -> Option<LinuxClipboardTool> {
+    use std::sync::OnceLock;
+    static TOOL: OnceLock<Option<LinuxClipboardTool>> = OnceLock::new();
+    *TOOL.get_or_init(|| {
+        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let order = if is_wayland {
+            [
+                LinuxClipboardTool::WlClipboard,
+                LinuxClipboardTool::Xclip,
+                LinuxClipboardTool::Xsel,
+            ]
+        } else {
+            [
+                LinuxClipboardTool::Xclip,
+                LinuxClipboardTool::Xsel,
+                LinuxClipboardTool::WlClipboard,
+            ]
+        };
+        order.into_iter().find(|tool| {
+            let (read_bin, _) = tool.read_cmd();
+            let (write_bin, _) = tool.write_cmd();
+            command_exists_in_path(read_bin) && command_exists_in_path(write_bin)
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn run_bounded_read(bin: &str, args: &[&str]) -> Option<Result<Vec<u8>, ()>> {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -57,7 +124,6 @@ fn run_bounded_read(bin: &str, args: &[&str]) -> Option<Result<Vec<u8>, ()>> {
             return Some(Err(()));
         }
     };
-    // Wait briefly for exit; if oversized (still writing), kill & reap cleanly.
     if data.len() > MAX_TEXT_BYTES {
         let _ = child.kill();
         let _ = child.wait();
@@ -82,33 +148,14 @@ fn run_bounded_read(bin: &str, args: &[&str]) -> Option<Result<Vec<u8>, ()>> {
 
 #[cfg(target_os = "linux")]
 pub fn read_text() -> Option<String> {
-    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-    let attempts: &[(&str, &[&str])] = if is_wayland {
-        &[
-            ("wl-paste", &["--no-newline", "--type", "text/plain"]),
-            ("xclip", &["-o", "-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--output"]),
-        ]
-    } else {
-        &[
-            ("xclip", &["-o", "-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--output"]),
-            ("wl-paste", &["--no-newline", "--type", "text/plain"]),
-        ]
-    };
-    for &(bin, args) in attempts {
-        match run_bounded_read(bin, args) {
-            None => continue, // Binary missing
-            Some(Ok(bytes)) => {
-                if bytes.is_empty() || bytes.len() > MAX_TEXT_BYTES {
-                    return None;
-                }
-                return String::from_utf8(bytes).ok();
-            }
-            Some(Err(())) => continue,
+    let tool = cached_linux_tool()?;
+    let (bin, args) = tool.read_cmd();
+    match run_bounded_read(bin, args) {
+        Some(Ok(bytes)) if !bytes.is_empty() && bytes.len() <= MAX_TEXT_BYTES => {
+            String::from_utf8(bytes).ok()
         }
+        _ => None,
     }
-    None
 }
 
 #[cfg(target_os = "linux")]
@@ -120,66 +167,51 @@ pub fn write_text(text: &str) -> Result<(), String> {
     if text.len() > MAX_TEXT_BYTES {
         return Err("clipboard text too large".to_string());
     }
-    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-    let attempts: &[(&str, &[&str])] = if is_wayland {
-        &[
-            ("wl-copy", &["--type", "text/plain"]),
-            ("xclip", &["-i", "-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--input"]),
-        ]
-    } else {
-        &[
-            ("xclip", &["-i", "-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--input"]),
-            ("wl-copy", &["--type", "text/plain"]),
-        ]
-    };
-    for &(bin, args) in attempts {
-        let Ok(mut child) = Command::new(bin)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            continue;
-        };
-        let write_ok = child
-            .stdin
-            .take()
-            .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
-        if !write_ok {
-            let _ = child.kill();
-            let _ = child.wait();
-            continue;
-        }
-        // Check quickly if the helper failed immediately (e.g. missing display/socket).
-        // wl-copy / xclip stay alive or double-fork to own the clipboard; spawn a reaper
-        // thread so their exited children never accumulate as zombies (<defunct>).
-        let check_until = Instant::now() + Duration::from_millis(60);
-        let mut exited_status = None;
-        while Instant::now() < check_until {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    exited_status = Some(status);
-                    break;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-                Err(_) => break,
-            }
-        }
-        if let Some(status) = exited_status {
-            if status.success() {
-                return Ok(());
-            }
-            continue;
-        }
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        return Ok(());
+    let tool = cached_linux_tool().ok_or_else(|| {
+        "no clipboard utility available (install wl-clipboard, xclip, or xsel)".to_string()
+    })?;
+    let (bin, args) = tool.write_cmd();
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to launch {bin}: {e}"))?;
+    let write_ok = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+    if !write_ok {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("failed to write clipboard text to {bin}"));
     }
-    Err("no clipboard utility available (install wl-clipboard, xclip, or xsel)".to_string())
+    // Check quickly if the helper failed immediately (e.g. missing display/socket).
+    // wl-copy / xclip stay alive or double-fork to own the clipboard; spawn a reaper
+    // thread so their exited children never accumulate as zombies (<defunct>).
+    let check_until = Instant::now() + Duration::from_millis(60);
+    let mut exited_status = None;
+    while Instant::now() < check_until {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exited_status = Some(status);
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => break,
+        }
+    }
+    if let Some(status) = exited_status {
+        if status.success() {
+            return Ok(());
+        }
+        return Err(format!("{bin} exited with {status}"));
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]

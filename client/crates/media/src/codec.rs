@@ -213,20 +213,25 @@ impl JpegVideoPacket {
 
         let enc_u16_w = u16::try_from(enc_w).map_err(|_| CodecError::FrameTooLarge)?;
         let enc_u16_h = u16::try_from(enc_h).map_err(|_| CodecError::FrameTooLarge)?;
-        let mut jpeg_buf = Vec::with_capacity((pixels.len() / 8).max(4096));
-        let encoder = jpeg_encoder::Encoder::new(&mut jpeg_buf, quality.clamp(30, 95));
+        let mut out = Vec::with_capacity(JPEG_HEADER_LEN + (pixels.len() / 8).max(4096));
+        out.resize(JPEG_HEADER_LEN, 0);
+        let encoder = jpeg_encoder::Encoder::new(&mut out, quality.clamp(30, 95));
         encoder
             .encode(pixels, enc_u16_w, enc_u16_h, jpeg_encoder::ColorType::Bgra)
             .map_err(|e| CodecError::Compression(e.to_string()))?;
 
-        Self::wrap_jpeg(
-            frame.width,
-            frame.height,
-            enc_w,
-            enc_h,
-            frame.pts_ms,
-            &jpeg_buf,
-        )
+        let jpeg_len = out.len() - JPEG_HEADER_LEN;
+        if !(4..=MAX_JPEG_PACKET_BYTES).contains(&jpeg_len) {
+            return Err(CodecError::FrameTooLarge);
+        }
+        out[0..4].copy_from_slice(JPEG_PACKET_MAGIC);
+        out[4] = JPEG_PACKET_VERSION;
+        out[5..9].copy_from_slice(&frame.width.to_le_bytes());
+        out[9..13].copy_from_slice(&frame.height.to_le_bytes());
+        out[13..17].copy_from_slice(&enc_w.to_le_bytes());
+        out[17..21].copy_from_slice(&enc_h.to_le_bytes());
+        out[21..29].copy_from_slice(&frame.pts_ms.to_le_bytes());
+        Ok(out)
     }
 
     pub fn wrap_jpeg(
@@ -390,37 +395,66 @@ pub fn decode_tile_diff(payload: &[u8]) -> Result<DecodedTileDiff<'_>, CodecErro
     })
 }
 
-/// Fast fixed-point bilinear BGRA downscaler that produces noticeably sharper text
-/// than nearest-neighbor while reusing both the caller's destination buffer and `x_map`.
+#[derive(Default)]
+struct BilinearScratch {
+    x_map: Vec<(u32, u32, u16)>,
+    x_map_key: (usize, usize),
+    h_row_a: Vec<[u16; 4]>,
+    h_row_b: Vec<[u16; 4]>,
+}
+
+/// Fast bit-exact separable bilinear BGRA downscaler using two L1-resident horizontal
+/// row buffers (`[u16; 4]`) so overlapping source rows are filtered once and the
+/// vertical blend auto-vectorizes cleanly with zero per-frame heap allocations.
 fn downscale_bgra_bilinear_into(
     src: &[u8],
     src_dims: (usize, usize),
     dst: &mut Vec<u8>,
     dst_dims: (usize, usize),
-    x_map: &mut Vec<(usize, usize, u32)>,
-    x_map_key: &mut (usize, usize),
+    scratch: &mut BilinearScratch,
 ) {
     let (src_w, src_h) = src_dims;
     let (dst_w, dst_h) = dst_dims;
     dst.resize(dst_w * dst_h * 4, 0);
     let max_x = src_w.saturating_sub(1);
     let max_y = src_h.saturating_sub(1);
-    if *x_map_key != (src_w, dst_w) || x_map.len() != dst_w {
-        x_map.clear();
-        x_map.reserve(dst_w);
+    if scratch.x_map_key != (src_w, dst_w) || scratch.x_map.len() != dst_w {
+        scratch.x_map.clear();
+        scratch.x_map.reserve(dst_w);
         for x in 0..dst_w {
             let fx = if dst_w > 1 {
                 (x as u64 * (max_x as u64) * 256) / ((dst_w - 1) as u64)
             } else {
                 0
             };
-            let x0 = (fx >> 8) as usize;
-            let x1 = (x0 + 1).min(max_x);
-            let wx = (fx & 0xFF) as u32;
-            x_map.push((x0 * 4, x1 * 4, wx));
+            let x0 = (fx >> 8) as u32;
+            let x1 = (x0 + 1).min(max_x as u32);
+            let wx = (fx & 0xFF) as u16;
+            scratch.x_map.push((x0, x1, wx));
         }
-        *x_map_key = (src_w, dst_w);
+        scratch.x_map_key = (src_w, dst_w);
     }
+
+    scratch.h_row_a.resize(dst_w, [0; 4]);
+    scratch.h_row_b.resize(dst_w, [0; 4]);
+    let x_map = scratch.x_map.as_slice();
+    let h_row_a = scratch.h_row_a.as_mut_slice();
+    let h_row_b = scratch.h_row_b.as_mut_slice();
+    let mut cached_a: Option<usize> = None;
+    let mut cached_b: Option<usize> = None;
+
+    let filter_row = |src_y: usize, out: &mut [[u16; 4]]| {
+        let (row, _) = src[src_y * src_w * 4..(src_y + 1) * src_w * 4].as_chunks::<4>();
+        for (dst_px, &(x0, x1, wx)) in out.iter_mut().zip(x_map.iter()) {
+            let inv_wx = 256 - wx;
+            let p0 = row[x0 as usize];
+            let p1 = row[x1 as usize];
+            dst_px[0] = u16::from(p0[0]) * inv_wx + u16::from(p1[0]) * wx;
+            dst_px[1] = u16::from(p0[1]) * inv_wx + u16::from(p1[1]) * wx;
+            dst_px[2] = u16::from(p0[2]) * inv_wx + u16::from(p1[2]) * wx;
+            dst_px[3] = 0;
+        }
+    };
 
     for y in 0..dst_h {
         let fy = if dst_h > 1 {
@@ -432,40 +466,72 @@ fn downscale_bgra_bilinear_into(
         let y1 = (y0 + 1).min(max_y);
         let wy = (fy & 0xFF) as u32;
         let inv_wy = 256 - wy;
-        let (row0, _) = src[y0 * src_w * 4..(y0 + 1) * src_w * 4].as_chunks::<4>();
-        let (row1, _) = src[y1 * src_w * 4..(y1 + 1) * src_w * 4].as_chunks::<4>();
+
+        // Reuse horizontally filtered rows when y0 matches the previous row's y0 or y1.
+        let (r0_is_a, r1_is_a) = if y0 == y1 || wy == 0 {
+            if cached_a == Some(y0) {
+                (true, true)
+            } else if cached_b == Some(y0) {
+                (false, false)
+            } else {
+                filter_row(y0, h_row_a);
+                cached_a = Some(y0);
+                (true, true)
+            }
+        } else if cached_a == Some(y0) {
+            if cached_b != Some(y1) {
+                filter_row(y1, h_row_b);
+                cached_b = Some(y1);
+            }
+            (true, false)
+        } else if cached_b == Some(y0) {
+            if cached_a != Some(y1) {
+                filter_row(y1, h_row_a);
+                cached_a = Some(y1);
+            }
+            (false, true)
+        } else if cached_a == Some(y1) {
+            filter_row(y0, h_row_b);
+            cached_b = Some(y0);
+            (false, true)
+        } else if cached_b == Some(y1) {
+            filter_row(y0, h_row_a);
+            cached_a = Some(y0);
+            (true, false)
+        } else {
+            filter_row(y0, h_row_a);
+            filter_row(y1, h_row_b);
+            cached_a = Some(y0);
+            cached_b = Some(y1);
+            (true, false)
+        };
+
         let dst_row = &mut dst[y * dst_w * 4..(y + 1) * dst_w * 4];
         let (dst_pixels, _) = dst_row.as_chunks_mut::<4>();
 
-        for (dst_px, &(o0, o1, wx)) in dst_pixels.iter_mut().zip(x_map.iter()) {
-            let inv_wx = 256 - wx;
-            let w00 = inv_wx * inv_wy;
-            let w10 = wx * inv_wy;
-            let w01 = inv_wx * wy;
-            let w11 = wx * wy;
-            let p00 = row0[o0 >> 2];
-            let p10 = row0[o1 >> 2];
-            let p01 = row1[o0 >> 2];
-            let p11 = row1[o1 >> 2];
-            dst_px[0] = ((u32::from(p00[0]) * w00
-                + u32::from(p10[0]) * w10
-                + u32::from(p01[0]) * w01
-                + u32::from(p11[0]) * w11
-                + 32768)
-                >> 16) as u8;
-            dst_px[1] = ((u32::from(p00[1]) * w00
-                + u32::from(p10[1]) * w10
-                + u32::from(p01[1]) * w01
-                + u32::from(p11[1]) * w11
-                + 32768)
-                >> 16) as u8;
-            dst_px[2] = ((u32::from(p00[2]) * w00
-                + u32::from(p10[2]) * w10
-                + u32::from(p01[2]) * w01
-                + u32::from(p11[2]) * w11
-                + 32768)
-                >> 16) as u8;
-            dst_px[3] = 255;
+        if r0_is_a == r1_is_a {
+            let r0: &[[u16; 4]] = if r0_is_a { h_row_a } else { h_row_b };
+            for (dst_px, &p0) in dst_pixels.iter_mut().zip(r0.iter()) {
+                dst_px[0] = ((u32::from(p0[0]) + 128) >> 8) as u8;
+                dst_px[1] = ((u32::from(p0[1]) + 128) >> 8) as u8;
+                dst_px[2] = ((u32::from(p0[2]) + 128) >> 8) as u8;
+                dst_px[3] = 255;
+            }
+        } else {
+            let (r0, r1): (&[[u16; 4]], &[[u16; 4]]) = if r0_is_a {
+                (h_row_a, h_row_b)
+            } else {
+                (h_row_b, h_row_a)
+            };
+            for ((dst_px, &p0), &p1) in dst_pixels.iter_mut().zip(r0.iter()).zip(r1.iter()) {
+                dst_px[0] =
+                    ((u32::from(p0[0]) * inv_wy + u32::from(p1[0]) * wy + 32768) >> 16) as u8;
+                dst_px[1] =
+                    ((u32::from(p0[1]) * inv_wy + u32::from(p1[1]) * wy + 32768) >> 16) as u8;
+                dst_px[2] =
+                    ((u32::from(p0[2]) * inv_wy + u32::from(p1[2]) * wy + 32768) >> 16) as u8;
+                dst_px[3] = 255;
+            }
         }
     }
 }
@@ -478,8 +544,9 @@ pub struct JpegEncodeScratch {
     prev_scaled: Vec<u8>,
     prev_dims: (u32, u32),
     prev_quality: u8,
-    x_map: Vec<(usize, usize, u32)>,
-    x_map_key: (usize, usize),
+    bilinear: BilinearScratch,
+    runs_buf: Vec<(usize, usize, usize, usize)>,
+    merged_buf: Vec<(usize, usize, usize, usize)>,
     tile_buf: Vec<u8>,
     jpeg_buf: Vec<u8>,
 }
@@ -497,6 +564,28 @@ impl JpegEncodeScratch {
         quality: u8,
         allow_tile_diff: bool,
         force_full: bool,
+    ) -> Result<EncodedJpeg, CodecError> {
+        self.encode_incremental_with_prefix(
+            frame,
+            max_width,
+            quality,
+            allow_tile_diff,
+            force_full,
+            0,
+        )
+    }
+
+    /// Encodes incrementally while reserving `prefix_len` leading zero bytes inside the
+    /// returned `FullJpeg::jpeg_bytes` or `TileDiff::payload` buffer so callers (such as
+    /// `NDS1` packet framing) can write their header in-place with zero extra allocation/copy.
+    pub fn encode_incremental_with_prefix(
+        &mut self,
+        frame: &RawFrame,
+        max_width: u32,
+        quality: u8,
+        allow_tile_diff: bool,
+        force_full: bool,
+        prefix_len: usize,
     ) -> Result<EncodedJpeg, CodecError> {
         let expected_len = (frame.width as usize)
             .checked_mul(frame.height as usize)
@@ -530,8 +619,7 @@ impl JpegEncodeScratch {
                 (frame.width as usize, frame.height as usize),
                 &mut self.scaled,
                 (enc_w as usize, enc_h as usize),
-                &mut self.x_map,
-                &mut self.x_map_key,
+                &mut self.bilinear,
             );
             self.scaled.as_slice()
         };
@@ -548,7 +636,7 @@ impl JpegEncodeScratch {
         if allow_tile_diff && !force_full && same_shape && quality_compatible {
             let tiles_x = ew.div_ceil(TILE_SIZE);
             let tiles_y = eh.div_ceil(TILE_SIZE);
-            let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
+            self.runs_buf.clear();
             let mut dirty_pixels = 0usize;
 
             for ty in 0..tiles_y {
@@ -575,13 +663,13 @@ impl JpegEncodeScratch {
                     } else if let Some(rx) = run_start.take() {
                         let rw = x0 - rx;
                         dirty_pixels += rw * th;
-                        runs.push((rx, y0, rw, th));
+                        self.runs_buf.push((rx, y0, rw, th));
                     }
                 }
                 if let Some(rx) = run_start.take() {
                     let rw = ew - rx;
                     dirty_pixels += rw * th;
-                    runs.push((rx, y0, rw, th));
+                    self.runs_buf.push((rx, y0, rw, th));
                 }
             }
 
@@ -591,28 +679,32 @@ impl JpegEncodeScratch {
 
             // Vertically coalesce adjacent dirty tile strips that share the exact same
             // horizontal span `(rx, rw)` to cut JPEG header overhead and frontend decode calls.
-            let mut merged: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(runs.len());
-            for (rx, ry, rw, rh) in runs {
-                if let Some(prev) = merged
+            self.merged_buf.clear();
+            for &(rx, ry, rw, rh) in &self.runs_buf {
+                if let Some(prev) = self
+                    .merged_buf
                     .iter_mut()
                     .rev()
                     .find(|m| m.0 == rx && m.2 == rw && m.1 + m.3 == ry && m.3 + rh <= 256)
                 {
                     prev.3 += rh;
                 } else {
-                    merged.push((rx, ry, rw, rh));
+                    self.merged_buf.push((rx, ry, rw, rh));
                 }
             }
 
             let total_pixels = ew * eh;
-            if dirty_pixels * 100 <= total_pixels * 45 && merged.len() <= 64 {
-                let mut payload = Vec::with_capacity(10 + merged.len() * 1024);
+            if dirty_pixels * 100 <= total_pixels * 45 && self.merged_buf.len() <= 64 {
+                let mut payload =
+                    Vec::with_capacity(prefix_len + 10 + self.merged_buf.len() * 1024);
+                payload.resize(prefix_len, 0);
                 payload.extend_from_slice(TILE_DIFF_MAGIC);
                 payload.extend_from_slice(&enc_u16_w.to_le_bytes());
                 payload.extend_from_slice(&enc_u16_h.to_le_bytes());
-                payload.extend_from_slice(&(merged.len() as u16).to_le_bytes());
+                payload.extend_from_slice(&(self.merged_buf.len() as u16).to_le_bytes());
 
-                for &(rx, ry, rw, rh) in &merged {
+                for idx in 0..self.merged_buf.len() {
+                    let (rx, ry, rw, rh) = self.merged_buf[idx];
                     self.tile_buf.clear();
                     self.tile_buf.reserve(rw * rh * 4);
                     for row in ry..ry + rh {
@@ -638,8 +730,8 @@ impl JpegEncodeScratch {
                     payload.extend_from_slice(&(self.jpeg_buf.len() as u32).to_le_bytes());
                     payload.extend_from_slice(&self.jpeg_buf);
                 }
-                if payload.len() <= MAX_JPEG_PACKET_BYTES {
-                    for &(rx, ry, rw, rh) in &merged {
+                if payload.len() - prefix_len <= MAX_JPEG_PACKET_BYTES {
+                    for &(rx, ry, rw, rh) in &self.merged_buf {
                         for row in ry..ry + rh {
                             let off = row * stride + rx * 4;
                             let end = off + rw * 4;
@@ -658,8 +750,9 @@ impl JpegEncodeScratch {
             return Ok(EncodedJpeg::Static);
         }
 
-        self.jpeg_buf.clear();
-        let encoder = jpeg_encoder::Encoder::new(&mut self.jpeg_buf, quality);
+        let mut out = Vec::with_capacity(prefix_len + (cur_pixels.len() / 8).max(4096));
+        out.resize(prefix_len, 0);
+        let encoder = jpeg_encoder::Encoder::new(&mut out, quality);
         encoder
             .encode(
                 cur_pixels,
@@ -677,7 +770,7 @@ impl JpegEncodeScratch {
         Ok(EncodedJpeg::FullJpeg {
             enc_width: enc_w,
             enc_height: enc_h,
-            jpeg_bytes: self.jpeg_buf.clone(),
+            jpeg_bytes: out,
         })
     }
 }
@@ -880,5 +973,98 @@ mod tests {
         assert_eq!(parsed.patches[0].y, 64);
         assert_eq!(parsed.patches[0].width, 64);
         assert_eq!(parsed.patches[0].height, 192);
+    }
+
+    #[test]
+    fn separable_bilinear_matches_2d_reference_exactly() {
+        for (src_w, src_h, dst_w, dst_h) in [
+            (1920, 1080, 1280, 720),
+            (321, 181, 197, 111),
+            (128, 72, 64, 36),
+            (17, 13, 1, 1),
+        ] {
+            let frame = generate_test_pattern_bgra(src_w, src_h, 7);
+            let mut dst = Vec::new();
+            let mut scratch = BilinearScratch::default();
+            downscale_bgra_bilinear_into(
+                &frame.data,
+                (src_w as usize, src_h as usize),
+                &mut dst,
+                (dst_w, dst_h),
+                &mut scratch,
+            );
+            let max_x = (src_w as usize).saturating_sub(1);
+            let max_y = (src_h as usize).saturating_sub(1);
+            for y in 0..dst_h {
+                let fy = if dst_h > 1 {
+                    (y as u64 * max_y as u64 * 256) / ((dst_h - 1) as u64)
+                } else {
+                    0
+                };
+                let y0 = (fy >> 8) as usize;
+                let y1 = (y0 + 1).min(max_y);
+                let wy = (fy & 0xFF) as u32;
+                let inv_wy = 256 - wy;
+                for x in 0..dst_w {
+                    let fx = if dst_w > 1 {
+                        (x as u64 * max_x as u64 * 256) / ((dst_w - 1) as u64)
+                    } else {
+                        0
+                    };
+                    let x0 = (fx >> 8) as usize;
+                    let x1 = (x0 + 1).min(max_x);
+                    let wx = (fx & 0xFF) as u32;
+                    let inv_wx = 256 - wx;
+                    let i00 = (y0 * src_w as usize + x0) * 4;
+                    let i10 = (y0 * src_w as usize + x1) * 4;
+                    let i01 = (y1 * src_w as usize + x0) * 4;
+                    let i11 = (y1 * src_w as usize + x1) * 4;
+                    let di = (y * dst_w + x) * 4;
+                    for c in 0..3 {
+                        let expected = ((u32::from(frame.data[i00 + c]) * inv_wx * inv_wy
+                            + u32::from(frame.data[i10 + c]) * wx * inv_wy
+                            + u32::from(frame.data[i01 + c]) * inv_wx * wy
+                            + u32::from(frame.data[i11 + c]) * wx * wy
+                            + 32768)
+                            >> 16) as u8;
+                        assert_eq!(
+                            dst[di + c],
+                            expected,
+                            "mismatch at ({x},{y}) ch={c} for {src_w}x{src_h}->{dst_w}x{dst_h}"
+                        );
+                    }
+                    assert_eq!(dst[di + 3], 255);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encode_incremental_with_prefix_reserves_exact_headroom() {
+        let mut scratch = JpegEncodeScratch::default();
+        let mut frame = generate_test_pattern_bgra(320, 180, 1);
+        let first = scratch
+            .encode_incremental_with_prefix(&frame, 320, 72, true, false, 40)
+            .unwrap();
+        let EncodedJpeg::FullJpeg { jpeg_bytes, .. } = first else {
+            panic!("expected FullJpeg");
+        };
+        assert_eq!(&jpeg_bytes[..40], &[0u8; 40]);
+        assert_eq!(&jpeg_bytes[40..42], &[0xFF, 0xD8]);
+
+        for y in 16..32usize {
+            for x in 16..32usize {
+                frame.data[(y * 320 + x) * 4] ^= 0xFF;
+            }
+        }
+        let diff = scratch
+            .encode_incremental_with_prefix(&frame, 320, 72, true, false, 40)
+            .unwrap();
+        let EncodedJpeg::TileDiff { payload, .. } = diff else {
+            panic!("expected TileDiff");
+        };
+        assert_eq!(&payload[..40], &[0u8; 40]);
+        assert_eq!(&payload[40..44], TILE_DIFF_MAGIC);
+        assert!(decode_tile_diff(&payload[40..]).is_ok());
     }
 }

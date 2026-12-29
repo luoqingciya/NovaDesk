@@ -26,11 +26,13 @@ type VoucherClaims struct {
 }
 
 func NewTokenID() (string, error) {
-	buf := make([]byte, 16)
-	if _, err := rand.Read(buf); err != nil {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(buf), nil
+	var out [32]byte
+	hex.Encode(out[:], raw[:])
+	return string(out[:]), nil
 }
 
 func SignRelayVoucher(priv ed25519.PrivateKey, claims VoucherClaims) (string, error) {
@@ -48,9 +50,17 @@ func SignRelayVoucher(priv ed25519.PrivateKey, claims VoucherClaims) (string, er
 	if err != nil {
 		return "", err
 	}
-	msg := append([]byte(voucherSignaturePrefix), payload...)
+	msg := make([]byte, len(voucherSignaturePrefix)+len(payload))
+	copy(msg, voucherSignaturePrefix)
+	copy(msg[len(voucherSignaturePrefix):], payload)
 	sig := ed25519.Sign(priv, msg)
-	return base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+	payloadLen := base64.RawURLEncoding.EncodedLen(len(payload))
+	sigLen := base64.RawURLEncoding.EncodedLen(len(sig))
+	out := make([]byte, payloadLen+1+sigLen)
+	base64.RawURLEncoding.Encode(out[:payloadLen], payload)
+	out[payloadLen] = '.'
+	base64.RawURLEncoding.Encode(out[payloadLen+1:], sig)
+	return string(out), nil
 }
 
 func VerifyRelayVoucher(
@@ -64,19 +74,21 @@ func VerifyRelayVoucher(
 	if len(pub) != ed25519.PublicKeySize {
 		return VoucherClaims{}, ErrInvalidVoucher
 	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 2 {
+	payloadB64, sigB64, ok := strings.Cut(token, ".")
+	if !ok || strings.IndexByte(sigB64, '.') >= 0 {
 		return VoucherClaims{}, ErrInvalidVoucher
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
+	payload, err := base64.RawURLEncoding.DecodeString(payloadB64)
 	if err != nil {
 		return VoucherClaims{}, ErrInvalidVoucher
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(parts[1])
+	sig, err := base64.RawURLEncoding.DecodeString(sigB64)
 	if err != nil || len(sig) != ed25519.SignatureSize {
 		return VoucherClaims{}, ErrInvalidVoucher
 	}
-	msg := append([]byte(voucherSignaturePrefix), payload...)
+	msg := make([]byte, len(voucherSignaturePrefix)+len(payload))
+	copy(msg, voucherSignaturePrefix)
+	copy(msg[len(voucherSignaturePrefix):], payload)
 	if !ed25519.Verify(pub, msg, sig) {
 		return VoucherClaims{}, ErrInvalidVoucher
 	}

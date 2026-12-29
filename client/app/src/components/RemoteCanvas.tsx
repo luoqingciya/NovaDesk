@@ -1,5 +1,6 @@
 import { LoaderCircle, RefreshCw } from "lucide-react";
 import {
+  memo,
   useCallback,
   useEffect,
   useRef,
@@ -10,17 +11,23 @@ import {
   type TouchEvent as ReactTouchEvent,
 } from "react";
 import type { ClientBridge } from "../api/clientBridge";
+import { parseTileDiff } from "../api/wire";
 import type {
-  PointerButton,
   RemoteInputEvent,
   ScaleMode,
   VideoFrameMessage,
 } from "../types/session";
-import { AvcDecoder } from "./avc";
-import { TouchViewport } from "./touchViewport";
 import { keyboardEventToVk } from "../utils/keyMap";
-
+import { AvcDecoder } from "./avc";
 import { sourceRect, type Geometry } from "./displayRegion";
+import { TouchViewport } from "./touchViewport";
+import {
+  computeDrawRect,
+  isModifierVk,
+  mapPointerButton,
+  type DrawRect,
+} from "./viewer/viewportMath";
+import { accumulateWheelEvent } from "./viewer/wheelAccumulator";
 
 export interface RemoteCanvasHandle {
   focus: () => void;
@@ -43,79 +50,19 @@ interface RemoteCanvasProps {
   exitFullscreenBtnLabel: string;
   embedded?: boolean;
   handleRef?: MutableRefObject<RemoteCanvasHandle | null>;
-  onDecodedFrame?: (frame: VideoFrameMessage, decodeMs: number, renderMs: number, video?: VideoFrame) => void;
+  onDecodedFrame?: (frame: VideoFrameMessage, decodeMs: number, renderMs: number) => void;
 }
 
-interface DrawRect {
-  dx: number;
-  dy: number;
-  dw: number;
-  dh: number;
-  srcW: number;
-  srcH: number;
-}
+type DrawableFrame = ImageBitmap | HTMLImageElement | HTMLCanvasElement | VideoFrame;
 
-function computeDrawRect(
-  cw: number,
-  ch: number,
-  srcW: number,
-  srcH: number,
-  mode: ScaleMode,
-  zoom: number,
-  dpr: number,
-): DrawRect {
-  if (cw <= 0 || ch <= 0 || srcW <= 0 || srcH <= 0) {
-    return { dx: 0, dy: 0, dw: cw, dh: ch, srcW: 1, srcH: 1 };
-  }
-  let baseW = cw;
-  let baseH = ch;
-  if (mode === "fit") {
-    const ratio = Math.min(cw / srcW, ch / srcH);
-    baseW = srcW * ratio;
-    baseH = srcH * ratio;
-  } else if (mode === "actual") {
-    const safeDpr = dpr > 0 ? dpr : 1;
-    baseW = srcW / safeDpr;
-    baseH = srcH / safeDpr;
-  }
-  const dw = baseW * Math.max(1.0, zoom);
-  const dh = baseH * Math.max(1.0, zoom);
-  const dx = (cw - dw) * 0.5;
-  const dy = (ch - dh) * 0.5;
-  return { dx, dy, dw, dh, srcW, srcH };
-}
-
-function isModifierVk(vk: number): boolean {
-  return (
-    vk === 0x10 ||
-    vk === 0x11 ||
-    vk === 0x12 ||
-    vk === 0x5b ||
-    vk === 0x5c ||
-    (vk >= 0xa0 && vk <= 0xa5)
-  );
-}
-
-function mapPointerButton(button: number): PointerButton | null {
-  switch (button) {
-    case 0:
-      return "left";
-    case 1:
-      return "middle";
-    case 2:
-      return "right";
-    default:
-      return null;
-  }
-}
-
-export function RemoteCanvas({
+export const RemoteCanvas = memo(function RemoteCanvas({
   bridge,
   inputEnabled,
   scaleMode,
   zoom,
   onTouchZoom,
-  region, resetView,
+  region,
+  resetView,
   waitingText,
   stalledText,
   readOnlyHint,
@@ -137,8 +84,9 @@ export function RemoteCanvas({
     srcW: 1920,
     srcH: 1080,
   });
-  const latestBitmapRef = useRef<ImageBitmap | HTMLImageElement | HTMLCanvasElement | VideoFrame | null>(null);
+  const latestBitmapRef = useRef<DrawableFrame | null>(null);
   const tileCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const tileCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const tileBaseSyncedRef = useRef(false);
   const hostCroppedRef = useRef(false);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
@@ -147,12 +95,18 @@ export function RemoteCanvas({
   const pendingMoveRef = useRef<{ nx: number; ny: number } | null>(null);
   const lastMoveSentAtRef = useRef(0);
   const moveTimerRef = useRef<number | null>(null);
-  const wheelAccumRef = useRef<{ x: number; y: number; lastAt: number }>({ x: 0, y: 0, lastAt: 0 });
+  const wheelAccumRef = useRef<{ x: number; y: number; lastAt: number }>({
+    x: 0,
+    y: 0,
+    lastAt: 0,
+  });
   const hasFrameRef = useRef(false);
+  const streamStalledRef = useRef(false);
   const lastFrameAtRef = useRef(0);
   const pressedKeysRef = useRef<Set<number>>(new Set());
   const desktopPanRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const panDragRef = useRef<{ pointerId: number; lastX: number; lastY: number } | null>(null);
+  const rafDrawRef = useRef<number | null>(null);
   const onDecodedFrameRef = useRef(onDecodedFrame);
   onDecodedFrameRef.current = onDecodedFrame;
 
@@ -160,6 +114,12 @@ export function RemoteCanvas({
   const [streamStalled, setStreamStalled] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
+
+  const regionId = region?.id;
+  const regionX = region?.x;
+  const regionY = region?.y;
+  const regionW = region?.width;
+  const regionH = region?.height;
 
   useEffect(() => {
     if (!handleRef) return;
@@ -184,7 +144,7 @@ export function RemoteCanvas({
     };
   }, [handleRef]);
 
-  const releaseDrawable = (img: ImageBitmap | HTMLImageElement | HTMLCanvasElement | VideoFrame | null) => {
+  const releaseDrawable = (img: DrawableFrame | null) => {
     if (img && img !== tileCanvasRef.current && "close" in img && typeof img.close === "function") {
       img.close();
     }
@@ -192,15 +152,37 @@ export function RemoteCanvas({
 
   const mobileCanvas = !!onTouchZoom;
   const drawCurrentBitmap = useCallback(() => {
+    if (rafDrawRef.current !== null) {
+      window.cancelAnimationFrame(rafDrawRef.current);
+      rafDrawRef.current = null;
+    }
     const canvas = canvasRef.current;
     const bmp = latestBitmapRef.current;
     if (!canvas || !bmp) {
       return;
     }
-    const fullW = "displayWidth" in bmp ? bmp.displayWidth : "naturalWidth" in bmp ? bmp.naturalWidth : bmp.width;
-    const fullH = "displayHeight" in bmp ? bmp.displayHeight : "naturalHeight" in bmp ? bmp.naturalHeight : bmp.height;
+    const fullW =
+      "displayWidth" in bmp
+        ? bmp.displayWidth
+        : "naturalWidth" in bmp
+          ? bmp.naturalWidth
+          : bmp.width;
+    const fullH =
+      "displayHeight" in bmp
+        ? bmp.displayHeight
+        : "naturalHeight" in bmp
+          ? bmp.naturalHeight
+          : bmp.height;
     const dpr = window.devicePixelRatio || 1;
-    const effectiveRegion = hostCroppedRef.current ? undefined : region;
+    const effectiveRegion: Geometry | undefined =
+      hostCroppedRef.current ||
+      regionId === undefined ||
+      regionX === undefined ||
+      regionY === undefined ||
+      regionW === undefined ||
+      regionH === undefined
+        ? undefined
+        : { id: regionId, x: regionX, y: regionY, width: regionW, height: regionH };
     const [sx, sy, imgW, imgH] = sourceRect(fullW, fullH, effectiveRegion);
     let cssW = canvasCssSizeRef.current.w;
     let cssH = canvasCssSizeRef.current.h;
@@ -216,7 +198,6 @@ export function RemoteCanvas({
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
-      ctxRef.current = null;
     }
     let ctx = ctxRef.current;
     if (!ctx || ctx.canvas !== canvas) {
@@ -256,7 +237,12 @@ export function RemoteCanvas({
     };
     const fill = mobileCanvas ? "#000" : "#080d16";
     // Only paint letterbox margins instead of filling the full canvas under the frame.
-    if (rect.dx > 0.5 || rect.dy > 0.5 || rect.dx + rect.dw < cssW - 0.5 || rect.dy + rect.dh < cssH - 0.5) {
+    if (
+      rect.dx > 0.5 ||
+      rect.dy > 0.5 ||
+      rect.dx + rect.dw < cssW - 0.5 ||
+      rect.dy + rect.dh < cssH - 0.5
+    ) {
       ctx.fillStyle = fill;
       if (rect.dy > 0) ctx.fillRect(0, 0, cssW, rect.dy);
       const bottomY = rect.dy + rect.dh;
@@ -265,13 +251,30 @@ export function RemoteCanvas({
       const rightX = rect.dx + rect.dw;
       if (rightX < cssW) ctx.fillRect(rightX, rect.dy, cssW - rightX, rect.dh);
     }
-    const isExactScale = Math.abs(rect.dw * dpr - imgW) < 0.5 && Math.abs(rect.dh * dpr - imgH) < 0.5;
+    const isExactScale =
+      Math.abs(rect.dw * dpr - imgW) < 0.5 && Math.abs(rect.dh * dpr - imgH) < 0.5;
     ctx.imageSmoothingEnabled = !isExactScale;
     ctx.imageSmoothingQuality = "medium";
     ctx.drawImage(bmp, sx, sy, imgW, imgH, rect.dx, rect.dy, rect.dw, rect.dh);
-  }, [scaleMode, zoom, touch, mobileCanvas, region]);
+  }, [scaleMode, zoom, touch, mobileCanvas, regionId, regionX, regionY, regionW, regionH]);
 
   const drawRef = useRef(drawCurrentBitmap);
+  drawRef.current = drawCurrentBitmap;
+
+  const scheduleDraw = useCallback(() => {
+    if (typeof window.requestAnimationFrame !== "function") {
+      drawRef.current();
+      return;
+    }
+    if (rafDrawRef.current !== null) {
+      return;
+    }
+    rafDrawRef.current = window.requestAnimationFrame(() => {
+      rafDrawRef.current = null;
+      drawRef.current();
+    });
+  }, []);
+
   useEffect(() => {
     touch.reset();
     desktopPanRef.current = { x: 0, y: 0 };
@@ -279,10 +282,11 @@ export function RemoteCanvas({
   }, [touch, resetView, scaleMode]);
 
   useEffect(() => {
-    drawRef.current = drawCurrentBitmap;
     drawCurrentBitmap();
   }, [drawCurrentBitmap]);
 
+  // Mount ResizeObserver and viewport listeners once; delegate to `drawRef.current()` so
+  // switching displays, zoom, or scale mode never tears down observers or forces reflow.
   useEffect(() => {
     const container = containerRef.current;
     const canvas = canvasRef.current;
@@ -291,7 +295,7 @@ export function RemoteCanvas({
       if (canvas) {
         canvasCssSizeRef.current = { w: canvas.clientWidth, h: canvas.clientHeight };
       }
-      drawCurrentBitmap();
+      drawRef.current();
     };
     const invalidateBounds = () => {
       boundsRef.current = null;
@@ -316,8 +320,12 @@ export function RemoteCanvas({
       window.removeEventListener("orientationchange", onViewportResize);
       window.removeEventListener("scroll", invalidateBounds, true);
       observer?.disconnect();
+      if (rafDrawRef.current !== null) {
+        window.cancelAnimationFrame(rafDrawRef.current);
+        rafDrawRef.current = null;
+      }
     };
-  }, [drawCurrentBitmap]);
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -328,7 +336,7 @@ export function RemoteCanvas({
     };
     const presentDecoded = (
       current: VideoFrameMessage,
-      decoded: ImageBitmap | HTMLImageElement | HTMLCanvasElement | VideoFrame,
+      decoded: DrawableFrame,
       decodeMs: number,
       deferPaint: boolean,
     ): boolean => {
@@ -350,9 +358,12 @@ export function RemoteCanvas({
         renderMs = lastPaintAt - paintStart;
         painted = true;
       }
-      onDecodedFrameRef.current?.(current, decodeMs, renderMs, "displayWidth" in decoded ? decoded : undefined);
+      onDecodedFrameRef.current?.(current, decodeMs, renderMs);
       lastFrameAtRef.current = performance.now();
-      setStreamStalled(false);
+      if (streamStalledRef.current) {
+        streamStalledRef.current = false;
+        setStreamStalled(false);
+      }
       if (!hasFrameRef.current) {
         hasFrameRef.current = true;
         setHasFrame(true);
@@ -373,7 +384,7 @@ export function RemoteCanvas({
         presentDecoded(frameMeta, videoFrame, decodeMs, false);
       },
     );
-    void avc.available().then(supported => advertise(supported && !failed));
+    void avc.available().then((supported) => advertise(supported && !failed));
 
     const decodeBlobFallback = (blob: Blob): Promise<HTMLImageElement> =>
       new Promise((resolve, reject) => {
@@ -401,35 +412,6 @@ export function RemoteCanvas({
       return decodeBlobFallback(blob);
     };
 
-    const parseTileDiff = (view: Uint8Array) => {
-      if (view.byteLength < 10) return null;
-      const dv = new DataView(view.buffer, view.byteOffset, view.byteLength);
-      if (dv.getUint32(0) !== 0x4e445654) return null; // "NDVT"
-      const encW = dv.getUint16(4, true);
-      const encH = dv.getUint16(6, true);
-      const count = dv.getUint16(8, true);
-      if (!encW || !encH || !count || count > 256) return null;
-      const patches: { x: number; y: number; w: number; h: number; bytes: Uint8Array<ArrayBuffer> }[] = [];
-      let pos = 10;
-      for (let i = 0; i < count; i++) {
-        if (pos + 12 > view.byteLength) return null;
-        const x = dv.getUint16(pos, true);
-        const y = dv.getUint16(pos + 2, true);
-        const w = dv.getUint16(pos + 4, true);
-        const h = dv.getUint16(pos + 6, true);
-        const len = dv.getUint32(pos + 8, true);
-        pos += 12;
-        if (pos + len > view.byteLength) return null;
-        const slice = view.subarray(pos, pos + len);
-        const bytes = slice.buffer instanceof ArrayBuffer
-          ? new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength)
-          : slice.slice();
-        patches.push({ x, y, w, h, bytes });
-        pos += len;
-      }
-      return { encW, encH, patches };
-    };
-
     // Preserve ordered delta chains for JPEG-TILES while feeding H.264 directly
     // into the pipelined WebCodecs decoder and keeping latest-only drops for full JPEG.
     let decoding = false;
@@ -449,9 +431,10 @@ export function RemoteCanvas({
           return;
         }
         const bytes = frame.encodedBytes;
-        const view = bytes.buffer instanceof ArrayBuffer
-          ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-          : bytes.slice();
+        const view =
+          bytes.buffer instanceof ArrayBuffer
+            ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+            : bytes.slice();
         avc.submit(view, isKey, frame);
         return;
       }
@@ -481,11 +464,12 @@ export function RemoteCanvas({
           const myGen = ++streamGen;
           const bytes = current.encodedBytes;
           // Blob snapshots the view itself. Only shared buffers require a copy.
-          const view = bytes.buffer instanceof ArrayBuffer
-            ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-            : bytes.slice();
+          const view =
+            bytes.buffer instanceof ArrayBuffer
+              ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+              : bytes.slice();
           const started = performance.now();
-          let decoded: ImageBitmap | HTMLImageElement | HTMLCanvasElement | VideoFrame | null = null;
+          let decoded: DrawableFrame | null = null;
 
           if (current.stream?.codec === "JPEG-TILES") {
             const parsed = parseTileDiff(view);
@@ -498,10 +482,18 @@ export function RemoteCanvas({
             if (!tileBaseSyncedRef.current) {
               const base = latestBitmapRef.current;
               const baseW = base
-                ? ("displayWidth" in base ? base.displayWidth : "naturalWidth" in base ? base.naturalWidth : base.width)
+                ? "displayWidth" in base
+                  ? base.displayWidth
+                  : "naturalWidth" in base
+                    ? base.naturalWidth
+                    : base.width
                 : 0;
               const baseH = base
-                ? ("displayHeight" in base ? base.displayHeight : "naturalHeight" in base ? base.naturalHeight : base.height)
+                ? "displayHeight" in base
+                  ? base.displayHeight
+                  : "naturalHeight" in base
+                    ? base.naturalHeight
+                    : base.height
                 : 0;
               if (!base || baseW !== parsed.encW || baseH !== parsed.encH) {
                 void bridge.requestKeyframe?.().catch(() => {});
@@ -510,12 +502,17 @@ export function RemoteCanvas({
               if (!backing) {
                 backing = document.createElement("canvas");
                 tileCanvasRef.current = backing;
+                tileCtxRef.current = null;
               }
               if (backing.width !== parsed.encW || backing.height !== parsed.encH) {
                 backing.width = parsed.encW;
                 backing.height = parsed.encH;
               }
-              const initCtx = backing.getContext("2d", { alpha: false });
+              let initCtx = tileCtxRef.current;
+              if (!initCtx || initCtx.canvas !== backing) {
+                initCtx = backing.getContext("2d", { alpha: false });
+                tileCtxRef.current = initCtx;
+              }
               if (!initCtx) {
                 void bridge.requestKeyframe?.().catch(() => {});
                 continue;
@@ -528,13 +525,19 @@ export function RemoteCanvas({
               void bridge.requestKeyframe?.().catch(() => {});
               continue;
             }
-            const tctx = backing.getContext("2d", { alpha: false });
+            let tctx = tileCtxRef.current;
+            if (!tctx || tctx.canvas !== backing) {
+              tctx = backing.getContext("2d", { alpha: false });
+              tileCtxRef.current = tctx;
+            }
             if (!tctx) {
               void bridge.requestKeyframe?.().catch(() => {});
               continue;
             }
             const imgs = await Promise.all(
-              parsed.patches.map(p => decodeBlob(new Blob([p.bytes], { type: "image/jpeg" })).catch(() => null)),
+              parsed.patches.map((p) =>
+                decodeBlob(new Blob([p.bytes], { type: "image/jpeg" })).catch(() => null),
+              ),
             );
             if (!mounted || myGen !== streamGen) {
               for (const img of imgs) releaseDrawable(img);
@@ -559,7 +562,9 @@ export function RemoteCanvas({
             }
             decoded = backing;
           } else {
-            const img = await decodeBlob(new Blob([view], { type: "image/jpeg" })).catch(() => null);
+            const img = await decodeBlob(new Blob([view], { type: "image/jpeg" })).catch(
+              () => null,
+            );
             if (!mounted || myGen !== streamGen) {
               releaseDrawable(img);
               if (!mounted) break;
@@ -592,7 +597,13 @@ export function RemoteCanvas({
     };
 
     const stallWatchdog = window.setInterval(() => {
-      if (hasFrameRef.current && lastFrameAtRef.current > 0 && performance.now() - lastFrameAtRef.current > 6000) {
+      if (
+        hasFrameRef.current &&
+        lastFrameAtRef.current > 0 &&
+        performance.now() - lastFrameAtRef.current > 6000 &&
+        !streamStalledRef.current
+      ) {
+        streamStalledRef.current = true;
         setStreamStalled(true);
       }
     }, 2000);
@@ -616,9 +627,11 @@ export function RemoteCanvas({
       avc.close();
       pendingQueue = [];
       tileBaseSyncedRef.current = false;
+      tileCtxRef.current = null;
       tileCanvasRef.current = null;
       hostCroppedRef.current = false;
       hasFrameRef.current = false;
+      streamStalledRef.current = false;
       setHasFrame(false);
       setStreamStalled(false);
       detach?.();
@@ -668,16 +681,18 @@ export function RemoteCanvas({
         moveTimerRef.current = null;
       }
     };
-  }, [bridge, inputEnabled, touch, region?.id]);
+  }, [bridge, inputEnabled, touch]);
 
   const sendInput = useCallback(
     (ev: RemoteInputEvent) => {
       if (!inputEnabled) {
         return;
       }
-      void bridge.sendRemoteInput(ev.kind === "pointer_move" ? { ...ev, monitor_id: region?.id ?? 1 } : ev).catch(() => {});
+      void bridge
+        .sendRemoteInput(ev.kind === "pointer_move" ? { ...ev, monitor_id: regionId ?? 1 } : ev)
+        .catch(() => {});
     },
-    [bridge, inputEnabled, region?.id],
+    [bridge, inputEnabled, regionId],
   );
 
   // Attach native non-passive wheel listener so e.preventDefault() works without console warnings.
@@ -689,49 +704,7 @@ export function RemoteCanvas({
         return;
       }
       e.preventDefault();
-      let dx = 0;
-      let dy = 0;
-      if (e.deltaMode === 0) {
-        // Discrete desktop wheel notches (~100-120px) fire 1:1 immediately, while fine
-        // trackpad pixel events (<80px) accumulate to avoid 10x overscrolling.
-        const now = performance.now();
-        const acc = wheelAccumRef.current;
-        if (now - acc.lastAt > 180) {
-          acc.x = 0;
-          acc.y = 0;
-        }
-        acc.lastAt = now;
-        const TRACKPAD_STEP_PX = 48;
-        if (Math.abs(e.deltaY) >= 80) {
-          acc.y = 0;
-          const mag = Math.max(1, Math.min(3, Math.round(Math.abs(e.deltaY) / 120)));
-          dy = e.deltaY < 0 ? mag : -mag;
-        } else if (e.deltaY !== 0) {
-          if ((e.deltaY > 0 && acc.y < 0) || (e.deltaY < 0 && acc.y > 0)) acc.y = 0;
-          acc.y += e.deltaY;
-          if (Math.abs(acc.y) >= TRACKPAD_STEP_PX) {
-            const steps = Math.trunc(acc.y / TRACKPAD_STEP_PX);
-            acc.y -= steps * TRACKPAD_STEP_PX;
-            dy = Math.max(-3, Math.min(3, -steps));
-          }
-        }
-        if (Math.abs(e.deltaX) >= 80) {
-          acc.x = 0;
-          const mag = Math.max(1, Math.min(3, Math.round(Math.abs(e.deltaX) / 120)));
-          dx = e.deltaX > 0 ? mag : -mag;
-        } else if (e.deltaX !== 0) {
-          if ((e.deltaX > 0 && acc.x < 0) || (e.deltaX < 0 && acc.x > 0)) acc.x = 0;
-          acc.x += e.deltaX;
-          if (Math.abs(acc.x) >= TRACKPAD_STEP_PX) {
-            const steps = Math.trunc(acc.x / TRACKPAD_STEP_PX);
-            acc.x -= steps * TRACKPAD_STEP_PX;
-            dx = Math.max(-3, Math.min(3, steps));
-          }
-        }
-      } else {
-        dy = e.deltaY === 0 ? 0 : e.deltaY < 0 ? 1 : -1;
-        dx = e.deltaX === 0 ? 0 : e.deltaX > 0 ? 1 : -1;
-      }
+      const { dx, dy } = accumulateWheelEvent(wheelAccumRef.current, e, performance.now());
       if (dx !== 0 || dy !== 0) {
         sendInput({ kind: "pointer_scroll", dx, dy });
       }
@@ -740,10 +713,25 @@ export function RemoteCanvas({
     return () => canvas.removeEventListener("wheel", onWheel);
   }, [inputEnabled, sendInput]);
 
+  const getCachedBounds = (el: HTMLCanvasElement, refresh = false): DOMRect => {
+    let bounds = refresh ? null : boundsRef.current;
+    if (!bounds || bounds.width <= 0 || bounds.height <= 0) {
+      const measured = el.getBoundingClientRect();
+      if (measured.width > 0 && measured.height > 0) {
+        boundsRef.current = measured;
+      }
+      bounds = measured;
+    }
+    return bounds;
+  };
+
   const handleTouch = (e: ReactTouchEvent<HTMLCanvasElement>) => {
     if (!onTouchZoom || !hasFrame) return;
-    const bounds = e.currentTarget.getBoundingClientRect();
-    const points = Array.from(e.touches, p => ({ x: p.clientX - bounds.left, y: p.clientY - bounds.top }));
+    const bounds = getCachedBounds(e.currentTarget, e.type === "touchstart");
+    const points = Array.from(e.touches, (p) => ({
+      x: p.clientX - bounds.left,
+      y: p.clientY - bounds.top,
+    }));
     touch.update(e.type, points, e.timeStamp, drawRectRef.current, zoom, sendInput);
     if (!points.length && touch.zoom !== undefined) {
       const next = touch.zoom;
@@ -752,26 +740,21 @@ export function RemoteCanvas({
         if (touch.zoom === next) {
           touch.zoom = undefined;
         }
-        drawRef.current();
+        scheduleDraw();
       });
     } else if (touch.zoom !== undefined || e.type === "touchcancel") {
-      drawRef.current();
+      scheduleDraw();
     }
   };
 
-  const getPointerCoords = (e: ReactPointerEvent<HTMLCanvasElement>): { cx: number; cy: number; inside: boolean; nx: number; ny: number } | null => {
+  const getPointerCoords = (
+    e: ReactPointerEvent<HTMLCanvasElement>,
+  ): { cx: number; cy: number; inside: boolean; nx: number; ny: number } | null => {
     const canvas = canvasRef.current;
     if (!canvas) {
       return null;
     }
-    let bounds = boundsRef.current;
-    if (!bounds || bounds.width <= 0 || bounds.height <= 0) {
-      const measured = canvas.getBoundingClientRect();
-      if (measured.width > 0 && measured.height > 0) {
-        boundsRef.current = measured;
-      }
-      bounds = measured;
-    }
+    const bounds = getCachedBounds(canvas);
     const cx = e.clientX - bounds.left;
     const cy = e.clientY - bounds.top;
     const { dx, dy, dw, dh } = drawRectRef.current;
@@ -812,7 +795,7 @@ export function RemoteCanvas({
       panDragRef.current.lastY = e.clientY;
       desktopPanRef.current.x += deltaX;
       desktopPanRef.current.y += deltaY;
-      drawRef.current();
+      scheduleDraw();
       return;
     }
     if (!inputEnabled) return;
@@ -829,10 +812,7 @@ export function RemoteCanvas({
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     if (onTouchZoom && e.pointerType === "touch") return;
-    const measured = e.currentTarget.getBoundingClientRect();
-    if (measured.width > 0 && measured.height > 0) {
-      boundsRef.current = measured;
-    }
+    getCachedBounds(e.currentTarget, true);
     e.preventDefault();
     canvasRef.current?.focus({ preventScroll: true });
     // Suppress browser back/forward side buttons.
@@ -869,8 +849,7 @@ export function RemoteCanvas({
     }
     pendingMoveRef.current = coords ? { nx: coords.nx, ny: coords.ny } : null;
     flushMove();
-    const btn =
-      e.pointerType === "touch" ? "left" : mapPointerButton(e.button);
+    const btn = e.pointerType === "touch" ? "left" : mapPointerButton(e.button);
     if (btn) {
       sendInput({ kind: "pointer_button", button: btn, pressed: true });
     }
@@ -893,8 +872,7 @@ export function RemoteCanvas({
     if (!inputEnabled) {
       return;
     }
-    const btn =
-      e.pointerType === "touch" ? "left" : mapPointerButton(e.button);
+    const btn = e.pointerType === "touch" ? "left" : mapPointerButton(e.button);
     if (btn) {
       const coords = getPointerCoords(e);
       if (coords) {
@@ -1032,6 +1010,7 @@ export function RemoteCanvas({
             type="button"
             className="uu-canvas-stall-pill"
             onClick={() => {
+              streamStalledRef.current = false;
               setStreamStalled(false);
               lastFrameAtRef.current = performance.now();
               void bridge.requestKeyframe?.().catch(() => {});
@@ -1044,4 +1023,4 @@ export function RemoteCanvas({
       </div>
     </div>
   );
-}
+});
