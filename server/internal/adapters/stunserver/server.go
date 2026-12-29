@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"sync/atomic"
 )
@@ -56,14 +57,36 @@ func (s *Server) Run(ctx context.Context) error {
 
 func (s *Server) ServePacketConn(ctx context.Context, pc net.PacketConn) error {
 	defer pc.Close()
-	go func() {
-		<-ctx.Done()
+	stop := context.AfterFunc(ctx, func() {
 		_ = pc.Close()
-	}()
+	})
+	defer stop()
 
 	s.logger.Info("stun responder listening", "addr", pc.LocalAddr().String())
 	buf := make([]byte, 1500)
 	var respBuf [stunHeaderSize + 24]byte
+
+	if udpConn, ok := pc.(*net.UDPConn); ok {
+		for {
+			n, remote, err := udpConn.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+					return nil
+				}
+				s.logger.Warn("stun read error", "error", err)
+				continue
+			}
+			rn, valid := writeBindingResponseAddrPort(respBuf[:], buf[:n], remote)
+			if !valid {
+				continue
+			}
+			s.requestsTotal.Add(1)
+			if _, writeErr := udpConn.WriteToUDPAddrPort(respBuf[:rn], remote); writeErr != nil && ctx.Err() == nil {
+				s.logger.Debug("stun write error", "error", writeErr)
+			}
+		}
+	}
+
 	for {
 		n, remoteAddr, err := pc.ReadFrom(buf)
 		if err != nil {
@@ -77,8 +100,8 @@ func (s *Server) ServePacketConn(ctx context.Context, pc net.PacketConn) error {
 		if !ok {
 			continue
 		}
-		rn, ok := WriteBindingResponse(respBuf[:], buf[:n], udpAddr)
-		if !ok {
+		rn, valid := WriteBindingResponse(respBuf[:], buf[:n], udpAddr)
+		if !valid {
 			continue
 		}
 		s.requestsTotal.Add(1)
@@ -88,9 +111,8 @@ func (s *Server) ServePacketConn(ctx context.Context, pc net.PacketConn) error {
 	}
 }
 
-// WriteBindingResponse writes an RFC 5389 STUN Binding Success Response into dst (must be >= 44 bytes).
-func WriteBindingResponse(dst []byte, req []byte, sender *net.UDPAddr) (int, bool) {
-	if sender == nil || len(req) < stunHeaderSize || len(dst) < stunHeaderSize+24 {
+func writeBindingResponseAddrPort(dst []byte, req []byte, sender netip.AddrPort) (int, bool) {
+	if !sender.IsValid() || len(req) < stunHeaderSize || len(dst) < stunHeaderSize+24 {
 		return 0, false
 	}
 	msgType := binary.BigEndian.Uint16(req[0:2])
@@ -104,11 +126,12 @@ func WriteBindingResponse(dst []byte, req []byte, sender *net.UDPAddr) (int, boo
 	}
 
 	txID := req[8:20]
-	port := uint16(sender.Port)
-	xPort := port ^ uint16(stunMagicCookie>>16)
+	xPort := sender.Port() ^ uint16(stunMagicCookie>>16)
+	addr := sender.Addr().Unmap()
 
 	var attrLen int
-	if ip4 := sender.IP.To4(); ip4 != nil {
+	if addr.Is4() {
+		ip4 := addr.As4()
 		attrLen = 12 // 4-byte attr header + 8-byte IPv4 body
 		binary.BigEndian.PutUint16(dst[stunHeaderSize:stunHeaderSize+2], stunAttrXorMappedAddr)
 		binary.BigEndian.PutUint16(dst[stunHeaderSize+2:stunHeaderSize+4], 8)
@@ -120,7 +143,8 @@ func WriteBindingResponse(dst []byte, req []byte, sender *net.UDPAddr) (int, boo
 		for i := 0; i < 4; i++ {
 			dst[stunHeaderSize+8+i] = ip4[i] ^ cookieBytes[i]
 		}
-	} else if ip6 := sender.IP.To16(); ip6 != nil {
+	} else if addr.Is6() {
+		ip6 := addr.As16()
 		attrLen = 24 // 4-byte attr header + 20-byte IPv6 body
 		binary.BigEndian.PutUint16(dst[stunHeaderSize:stunHeaderSize+2], stunAttrXorMappedAddr)
 		binary.BigEndian.PutUint16(dst[stunHeaderSize+2:stunHeaderSize+4], 20)
@@ -142,6 +166,18 @@ func WriteBindingResponse(dst []byte, req []byte, sender *net.UDPAddr) (int, boo
 	binary.BigEndian.PutUint32(dst[4:8], stunMagicCookie)
 	copy(dst[8:20], txID)
 	return stunHeaderSize + attrLen, true
+}
+
+// WriteBindingResponse writes an RFC 5389 STUN Binding Success Response into dst (must be >= 44 bytes).
+func WriteBindingResponse(dst []byte, req []byte, sender *net.UDPAddr) (int, bool) {
+	if sender == nil {
+		return 0, false
+	}
+	addr, ok := netip.AddrFromSlice(sender.IP)
+	if !ok {
+		return 0, false
+	}
+	return writeBindingResponseAddrPort(dst, req, netip.AddrPortFrom(addr, uint16(sender.Port)))
 }
 
 // BuildBindingResponse parses an RFC 5389 STUN Binding Request and builds a Binding Success Response

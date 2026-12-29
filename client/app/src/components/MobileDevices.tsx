@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight, ChevronUp, Copy, Eye, History, Keyboard, LayoutGrid, Monitor, MonitorSmartphone, Plus, Settings2, Star } from "lucide-react";
 import { MESSAGES, type Locale } from "../i18n";
 import type { ClientSnapshot, SessionScope } from "../types/session";
@@ -35,7 +35,7 @@ interface Props {
   save: (id: string) => void;
 }
 
-export function MobileDevices({ snapshot, locale, preview, busy, assist, resume, manage, historyList, copy, save }: Props) {
+export const MobileDevices = memo(function MobileDevices({ snapshot, locale, preview, busy, assist, resume, manage, historyList, copy, save }: Props) {
   const p = phoneLabels[locale];
   const t = MESSAGES[locale];
   const [selected, select] = useState("");
@@ -140,4 +140,4 @@ export function MobileDevices({ snapshot, locale, preview, busy, assist, resume,
       <button className="phone-manage" onClick={manage}><Plus size={17} />{p.manage}</button>
     </div>
   );
-}
+});

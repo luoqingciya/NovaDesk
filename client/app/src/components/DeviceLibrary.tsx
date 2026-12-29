@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { memo, useState, type FormEvent } from "react";
 import { Clock3, Monitor, MonitorSmartphone, Pencil, Pin, PinOff, Plus, Star, Trash2, X } from "lucide-react";
 import { isValidDeviceId, type ClientBridge } from "../api/clientBridge";
 import type { ClientSnapshot, SavedDevice, SessionScope } from "../types/session";
@@ -30,7 +30,7 @@ function readPins(): string[] {
   }
 }
 
-export function DeviceLibrary({ initialRecent = false, snapshot, locale, bridge, currentId, idle, scope, select, connect, runAction }: Props) {
+export const DeviceLibrary = memo(function DeviceLibrary({ initialRecent = false, snapshot, locale, bridge, currentId, idle, scope, select, connect, runAction }: Props) {
   const t = MESSAGES[locale];
   const [recent, setRecent] = useState(initialRecent);
   const [query, setQuery] = useState("");
@@ -196,4 +196,4 @@ export function DeviceLibrary({ initialRecent = false, snapshot, locale, bridge,
       })}
     </section>
   );
-}
+});

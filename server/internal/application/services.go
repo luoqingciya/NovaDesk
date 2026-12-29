@@ -30,6 +30,16 @@ type SessionStore interface {
 	CountActiveSessions(ctx context.Context) (int, error)
 }
 
+// atomicSessionStore is an optional fast path implemented by stores (like *memory.Store)
+// that can perform read-modify-write session state transitions under their own lock.
+type atomicSessionStore interface {
+	TransitionSession(
+		ctx context.Context,
+		sessionID string,
+		fn func(*domain.SessionRecord) error,
+	) (domain.SessionRecord, domain.SessionStatus, error)
+}
+
 type MessageDedupStore interface {
 	MarkMessageSeen(ctx context.Context, deviceID, messageID string, now time.Time, ttl time.Duration) (bool, error)
 }
@@ -43,6 +53,7 @@ type VoucherStore interface {
 type SignalService struct {
 	leases    LeaseStore
 	sessions  SessionStore
+	atomicSes atomicSessionStore
 	dedup     MessageDedupStore
 	leaseTTL  time.Duration
 	now       func() time.Time
@@ -57,12 +68,17 @@ func NewSignalService(leases LeaseStore, sessions SessionStore, leaseTTL time.Du
 	if d, ok := leases.(MessageDedupStore); ok {
 		dedup = d
 	}
+	var atomicSes atomicSessionStore
+	if a, ok := sessions.(atomicSessionStore); ok {
+		atomicSes = a
+	}
 	return &SignalService{
-		leases:   leases,
-		sessions: sessions,
-		dedup:    dedup,
-		leaseTTL: leaseTTL,
-		now:      time.Now,
+		leases:    leases,
+		sessions:  sessions,
+		atomicSes: atomicSes,
+		dedup:     dedup,
+		leaseTTL:  leaseTTL,
+		now:       time.Now,
 	}
 }
 
@@ -114,6 +130,10 @@ func (s *SignalService) Unregister(ctx context.Context, deviceID string) ([]doma
 	if err := s.leases.DeleteLease(ctx, deviceID); err != nil {
 		return nil, err
 	}
+	if s.atomicSes == nil {
+		s.sessionMu.Lock()
+		defer s.sessionMu.Unlock()
+	}
 	return s.sessions.EndSessionsForDevice(ctx, deviceID)
 }
 
@@ -151,35 +171,47 @@ func (s *SignalService) Heartbeat(ctx context.Context, deviceID string) (domain.
 }
 
 func (s *SignalService) ForwardCall(ctx context.Context, sessionID, callerID, calleeID string, requested domain.SessionScope, ttl time.Duration) (domain.SessionRecord, error) {
+	rec, _, err := s.ForwardCallWithCallerKey(ctx, sessionID, callerID, calleeID, requested, ttl)
+	return rec, err
+}
+
+// ForwardCallWithCallerKey creates a pending call session and returns the caller's
+// registered public key so the signaling adapter does not perform a duplicate lease lookup.
+func (s *SignalService) ForwardCallWithCallerKey(
+	ctx context.Context,
+	sessionID, callerID, calleeID string,
+	requested domain.SessionScope,
+	ttl time.Duration,
+) (domain.SessionRecord, []byte, error) {
 	if strings.TrimSpace(sessionID) == "" || len(sessionID) > 64 {
-		return domain.SessionRecord{}, domain.ErrInvalidSessionID
+		return domain.SessionRecord{}, nil, domain.ErrInvalidSessionID
 	}
 	if err := domain.ValidateDeviceID(callerID); err != nil {
-		return domain.SessionRecord{}, err
+		return domain.SessionRecord{}, nil, err
 	}
 	if err := domain.ValidateDeviceID(calleeID); err != nil {
-		return domain.SessionRecord{}, err
+		return domain.SessionRecord{}, nil, err
 	}
 	if callerID == calleeID {
-		return domain.SessionRecord{}, domain.ErrSelfCallNotAllowed
+		return domain.SessionRecord{}, nil, domain.ErrSelfCallNotAllowed
 	}
 	now := s.now()
 	callerLease, ok, err := s.leases.GetLease(ctx, callerID)
 	if err != nil {
-		return domain.SessionRecord{}, err
+		return domain.SessionRecord{}, nil, err
 	}
 	if !ok || !callerLease.IsActive(now) {
-		return domain.SessionRecord{}, domain.ErrDeviceOffline
+		return domain.SessionRecord{}, nil, domain.ErrDeviceOffline
 	}
 	calleeLease, ok, err := s.leases.GetLease(ctx, calleeID)
 	if err != nil {
-		return domain.SessionRecord{}, err
+		return domain.SessionRecord{}, nil, err
 	}
 	if !ok || !calleeLease.IsActive(now) {
-		return domain.SessionRecord{}, domain.ErrDeviceOffline
+		return domain.SessionRecord{}, nil, domain.ErrDeviceOffline
 	}
 	if !calleeLease.CanHost() {
-		return domain.SessionRecord{}, domain.ErrHostingNotSupported
+		return domain.SessionRecord{}, nil, domain.ErrHostingNotSupported
 	}
 	if ttl <= 0 {
 		ttl = 30 * time.Second
@@ -194,12 +226,29 @@ func (s *SignalService) ForwardCall(ctx context.Context, sessionID, callerID, ca
 		ExpiresAt:      now.Add(ttl),
 	}
 	if err := s.sessions.CreateSession(ctx, rec); err != nil {
-		return domain.SessionRecord{}, err
+		return domain.SessionRecord{}, nil, err
 	}
-	return rec, nil
+	return rec, callerLease.PublicKey, nil
 }
 
 func (s *SignalService) RespondCall(ctx context.Context, sessionID, actorID string, decision domain.CallDecision, granted domain.SessionScope) (domain.SessionRecord, error) {
+	now := s.now()
+	if s.atomicSes != nil {
+		rec, _, err := s.atomicSes.TransitionSession(ctx, sessionID, func(rec *domain.SessionRecord) error {
+			if actorID != "" && rec.CalleeID != actorID {
+				return domain.ErrUnauthorized
+			}
+			if rec.Status != domain.StatusPending {
+				return domain.ErrSessionExpired
+			}
+			return rec.ApplyDecision(decision, granted, now)
+		})
+		if err != nil {
+			return domain.SessionRecord{}, err
+		}
+		return rec, nil
+	}
+
 	s.sessionMu.Lock()
 	defer s.sessionMu.Unlock()
 	rec, ok, err := s.sessions.GetSession(ctx, sessionID)
@@ -215,7 +264,7 @@ func (s *SignalService) RespondCall(ctx context.Context, sessionID, actorID stri
 	if rec.Status != domain.StatusPending {
 		return domain.SessionRecord{}, domain.ErrSessionExpired
 	}
-	if err := rec.ApplyDecision(decision, granted, s.now()); err != nil {
+	if err := rec.ApplyDecision(decision, granted, now); err != nil {
 		_ = s.sessions.UpdateSession(ctx, rec)
 		return domain.SessionRecord{}, err
 	}
@@ -226,28 +275,52 @@ func (s *SignalService) RespondCall(ctx context.Context, sessionID, actorID stri
 }
 
 func (s *SignalService) EndSession(ctx context.Context, sessionID, actorID string) (domain.SessionRecord, error) {
+	rec, _, err := s.EndSessionOnce(ctx, sessionID, actorID)
+	return rec, err
+}
+
+// EndSessionOnce atomically transitions a session to StatusEnded and reports whether
+// it was already ended before this call (preventing duplicate SessionEnd forwarding).
+func (s *SignalService) EndSessionOnce(ctx context.Context, sessionID, actorID string) (domain.SessionRecord, bool, error) {
+	if s.atomicSes != nil {
+		rec, prevStatus, err := s.atomicSes.TransitionSession(ctx, sessionID, func(rec *domain.SessionRecord) error {
+			if actorID != "" && rec.CallerID != actorID && rec.CalleeID != actorID {
+				return domain.ErrUnauthorized
+			}
+			rec.Status = domain.StatusEnded
+			return nil
+		})
+		if err != nil {
+			return domain.SessionRecord{}, false, err
+		}
+		return rec, prevStatus == domain.StatusEnded, nil
+	}
+
 	s.sessionMu.Lock()
 	defer s.sessionMu.Unlock()
 	rec, ok, err := s.sessions.GetSession(ctx, sessionID)
 	if err != nil {
-		return domain.SessionRecord{}, err
+		return domain.SessionRecord{}, false, err
 	}
 	if !ok {
-		return domain.SessionRecord{}, domain.ErrSessionNotFound
+		return domain.SessionRecord{}, false, domain.ErrSessionNotFound
 	}
 	if actorID != "" && rec.CallerID != actorID && rec.CalleeID != actorID {
-		return domain.SessionRecord{}, domain.ErrUnauthorized
+		return domain.SessionRecord{}, false, domain.ErrUnauthorized
 	}
+	alreadyEnded := rec.Status == domain.StatusEnded
 	rec.Status = domain.StatusEnded
 	if err := s.sessions.UpdateSession(ctx, rec); err != nil {
-		return domain.SessionRecord{}, err
+		return domain.SessionRecord{}, false, err
 	}
-	return rec, nil
+	return rec, alreadyEnded, nil
 }
 
 func (s *SignalService) ExpirePendingSessions(ctx context.Context) ([]domain.SessionRecord, error) {
-	s.sessionMu.Lock()
-	defer s.sessionMu.Unlock()
+	if s.atomicSes == nil {
+		s.sessionMu.Lock()
+		defer s.sessionMu.Unlock()
+	}
 	return s.sessions.ExpirePendingSessions(ctx, s.now())
 }
 
@@ -261,9 +334,6 @@ func (s *SignalService) GetSession(ctx context.Context, sessionID string) (domai
 
 func (s *SignalService) Stats(ctx context.Context) (activeLeases int, activeSessions int, err error) {
 	now := s.now()
-	if _, err = s.leases.DeleteExpiredLeases(ctx, now); err != nil {
-		return 0, 0, err
-	}
 	activeLeases, err = s.leases.CountActiveLeases(ctx, now)
 	if err != nil {
 		return 0, 0, err

@@ -3,13 +3,17 @@ package httpserver
 import (
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-const maxIPBuckets = 16384
+const (
+	maxIPBuckets           = 16384
+	emergencySweepCooldown = time.Second
+)
 
 type ipBucket struct {
 	active     int
@@ -23,12 +27,13 @@ type IPLimiter struct {
 	ratePerSec     float64
 	burst          float64
 	now            func() time.Time
-	trustedProxies []*net.IPNet
+	trustedProxies []netip.Prefix
 
-	mu        sync.Mutex
-	buckets   map[string]*ipBucket
-	lastSweep time.Time
-	rejected  atomic.Uint64
+	mu                 sync.Mutex
+	buckets            map[string]*ipBucket
+	lastSweep          time.Time
+	lastEmergencySweep time.Time
+	rejected           atomic.Uint64
 }
 
 // NewIPLimiter creates a per-IP connection/rate limiter. Zero or negative values disable each limit.
@@ -51,56 +56,46 @@ func (l *IPLimiter) WithTrustedProxies(entries []string) *IPLimiter {
 	if l == nil {
 		return nil
 	}
-	var parsed []*net.IPNet
+	var parsed []netip.Prefix
 	for _, raw := range entries {
 		s := strings.TrimSpace(raw)
 		if s == "" {
 			continue
 		}
-		if _, cidr, err := net.ParseCIDR(s); err == nil {
-			parsed = append(parsed, cidr)
+		if prefix, err := netip.ParsePrefix(s); err == nil {
+			parsed = append(parsed, prefix.Masked())
 			continue
 		}
-		if ip := net.ParseIP(s); ip != nil {
-			bits := 128
-			if v4 := ip.To4(); v4 != nil {
-				ip = v4
-				bits = 32
-			}
-			parsed = append(parsed, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+		if addr, err := netip.ParseAddr(s); err == nil && addr.Zone() == "" {
+			addr = addr.Unmap()
+			parsed = append(parsed, netip.PrefixFrom(addr, addr.BitLen()))
 		}
 	}
 	l.trustedProxies = parsed
 	return l
 }
 
-func (l *IPLimiter) isTrustedProxy(rawIP string) bool {
-	if l == nil || len(l.trustedProxies) == 0 {
+func (l *IPLimiter) isTrustedProxyAddr(addr netip.Addr) bool {
+	if l == nil || len(l.trustedProxies) == 0 || !addr.IsValid() {
 		return false
 	}
-	ip := net.ParseIP(strings.TrimSpace(rawIP))
-	if ip == nil {
-		return false
-	}
-	for _, netRange := range l.trustedProxies {
-		if netRange.Contains(ip) {
+	unmapped := addr.Unmap()
+	for _, prefix := range l.trustedProxies {
+		if prefix.Contains(addr) || prefix.Contains(unmapped) {
 			return true
 		}
 	}
 	return false
 }
 
-// normalizeClientKey collapses IPv6 addresses to their /64 prefix so a single IPv6
+// normalizeClientAddr collapses IPv6 addresses to their /64 prefix so a single IPv6
 // subscriber cannot bypass rate limits or exhaust memory by rotating interface IDs.
-func normalizeClientKey(raw string) string {
-	ip := net.ParseIP(strings.TrimSpace(raw))
-	if ip == nil {
-		return strings.TrimSpace(raw)
+func normalizeClientAddr(addr netip.Addr) string {
+	a := addr.Unmap()
+	if a.Is4() {
+		return a.String()
 	}
-	if v4 := ip.To4(); v4 != nil {
-		return v4.String()
-	}
-	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	return netip.PrefixFrom(a, 64).Masked().String()
 }
 
 // ClientIP extracts the remote IP without port from r.RemoteAddr.
@@ -108,11 +103,11 @@ func ClientIP(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
+	raw := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(raw); err == nil && host != "" {
 		return host
 	}
-	return strings.TrimSpace(r.RemoteAddr)
+	return raw
 }
 
 func (l *IPLimiter) clientKey(r *http.Request) string {
@@ -120,21 +115,37 @@ func (l *IPLimiter) clientKey(r *http.Request) string {
 	if remote == "" {
 		return ""
 	}
-	if l.isTrustedProxy(remote) {
+	remoteAddr, err := netip.ParseAddr(remote)
+	if err != nil || remoteAddr.Zone() != "" {
+		return remote
+	}
+	if l.isTrustedProxyAddr(remoteAddr) {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			parts := strings.Split(xff, ",")
-			for i := len(parts) - 1; i >= 0; i-- {
-				candidate := strings.TrimSpace(parts[i])
-				if candidate == "" || net.ParseIP(candidate) == nil {
-					continue
+			rem := xff
+			for {
+				idx := strings.LastIndexByte(rem, ',')
+				var seg string
+				if idx >= 0 {
+					seg = rem[idx+1:]
+					rem = rem[:idx]
+				} else {
+					seg = rem
 				}
-				if !l.isTrustedProxy(candidate) {
-					return normalizeClientKey(candidate)
+				candidate := strings.TrimSpace(seg)
+				if candidate != "" {
+					if candAddr, candErr := netip.ParseAddr(candidate); candErr == nil && candAddr.Zone() == "" {
+						if !l.isTrustedProxyAddr(candAddr) {
+							return normalizeClientAddr(candAddr)
+						}
+					}
+				}
+				if idx < 0 {
+					break
 				}
 			}
 		}
 	}
-	return normalizeClientKey(remote)
+	return normalizeClientAddr(remoteAddr)
 }
 
 // Acquire checks rate and concurrency limits for the caller's IP.
@@ -164,9 +175,12 @@ func (l *IPLimiter) Acquire(r *http.Request) (string, bool) {
 	b, ok := l.buckets[ip]
 	if !ok {
 		if len(l.buckets) >= maxIPBuckets {
-			for k, existing := range l.buckets {
-				if existing.active <= 0 && now.Sub(existing.lastRefill) > 30*time.Second {
-					delete(l.buckets, k)
+			if l.lastEmergencySweep.IsZero() || now.Sub(l.lastEmergencySweep) >= emergencySweepCooldown {
+				l.lastEmergencySweep = now
+				for k, existing := range l.buckets {
+					if existing.active <= 0 && now.Sub(existing.lastRefill) > 30*time.Second {
+						delete(l.buckets, k)
+					}
 				}
 			}
 			if len(l.buckets) >= maxIPBuckets {
@@ -241,9 +255,13 @@ func OriginChecker(allowed []string) func(*http.Request) bool {
 	var normalized []string
 	for _, entry := range allowed {
 		trimmed := strings.TrimSpace(entry)
-		if trimmed != "" {
-			normalized = append(normalized, strings.ToLower(trimmed))
+		if trimmed == "" {
+			continue
 		}
+		if trimmed == "*" {
+			return func(_ *http.Request) bool { return true }
+		}
+		normalized = append(normalized, trimmed)
 	}
 	if len(normalized) == 0 {
 		return func(_ *http.Request) bool { return true }
@@ -253,9 +271,8 @@ func OriginChecker(allowed []string) func(*http.Request) bool {
 		if origin == "" {
 			return true
 		}
-		lower := strings.ToLower(origin)
 		for _, candidate := range normalized {
-			if candidate == "*" || lower == candidate {
+			if strings.EqualFold(origin, candidate) {
 				return true
 			}
 		}

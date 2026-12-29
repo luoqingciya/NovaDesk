@@ -8,6 +8,7 @@ pub const CODEC_H264_KEY: u8 = 1;
 pub const CODEC_H264_DELTA: u8 = 2;
 pub const CODEC_JPEG_TILES: u8 = 3;
 pub const FLAG_HOST_CROPPED: u8 = 0x80;
+pub const NDS1_HEADER_LEN: usize = 40;
 
 const NDQ2_FLAG_H264: u8 = 0x01;
 const NDQ2_FLAG_PFRAME: u8 = 0x02;
@@ -343,6 +344,34 @@ pub fn is_video_packet(packet: &[u8]) -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 #[allow(clippy::too_many_arguments)]
+pub fn write_packet_ext_header(
+    buf: &mut [u8],
+    profile: Profile,
+    codec: u8,
+    host_cropped: bool,
+    size: (u32, u32),
+    started: u64,
+    capture: u32,
+    encode: u32,
+) {
+    debug_assert!(buf.len() >= NDS1_HEADER_LEN);
+    let quality_flags =
+        (profile.quality.min(95)) | if host_cropped { FLAG_HOST_CROPPED } else { 0 };
+    buf[0..4].copy_from_slice(b"NDS1");
+    buf[4] = codec;
+    buf[5] = profile.fps;
+    buf[6] = quality_flags;
+    buf[7] = profile.tier;
+    buf[8..12].copy_from_slice(&size.0.to_le_bytes());
+    buf[12..16].copy_from_slice(&size.1.to_le_bytes());
+    buf[16..24].copy_from_slice(&started.to_le_bytes());
+    buf[24..28].copy_from_slice(&capture.to_le_bytes());
+    buf[28..32].copy_from_slice(&encode.to_le_bytes());
+    buf[32..40].fill(0);
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[allow(clippy::too_many_arguments)]
 pub fn packet_ext(
     profile: Profile,
     codec: u8,
@@ -353,18 +382,19 @@ pub fn packet_ext(
     encode: u32,
     data: &[u8],
 ) -> Vec<u8> {
-    let quality_flags =
-        (profile.quality.min(95)) | if host_cropped { FLAG_HOST_CROPPED } else { 0 };
-    let mut buf = Vec::with_capacity(40 + data.len());
-    buf.extend(b"NDS1");
-    buf.extend([codec, profile.fps, quality_flags, profile.tier]);
-    buf.extend(size.0.to_le_bytes());
-    buf.extend(size.1.to_le_bytes());
-    buf.extend(started.to_le_bytes());
-    buf.extend(capture.to_le_bytes());
-    buf.extend(encode.to_le_bytes());
-    buf.extend([0; 8]);
-    buf.extend(data);
+    let mut buf = Vec::with_capacity(NDS1_HEADER_LEN + data.len());
+    buf.resize(NDS1_HEADER_LEN, 0);
+    write_packet_ext_header(
+        &mut buf,
+        profile,
+        codec,
+        host_cropped,
+        size,
+        started,
+        capture,
+        encode,
+    );
+    buf.extend_from_slice(data);
     buf
 }
 

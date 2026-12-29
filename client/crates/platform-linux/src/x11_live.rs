@@ -11,8 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use x11rb::connection::Connection;
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::shm::{self, ConnectionExt as _};
-use x11rb::protocol::xfixes::ConnectionExt as _;
-use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
+use x11rb::protocol::xfixes::{ConnectionExt as _, GetCursorImageReply};
+use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt, EventMask, ImageFormat};
 use x11rb::protocol::{xtest, Event};
 use x11rb::rust_connection::RustConnection;
 
@@ -107,6 +107,29 @@ impl Drop for ShmCapture {
     }
 }
 
+#[inline]
+fn set_opaque_alpha(data: &mut [u8]) {
+    #[cfg(target_endian = "little")]
+    {
+        const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
+        let (chunks, rem) = data.as_chunks_mut::<8>();
+        for chunk in chunks {
+            *chunk = (u64::from_ne_bytes(*chunk) | ALPHA_MASK).to_ne_bytes();
+        }
+        let (tail, _) = rem.as_chunks_mut::<4>();
+        for px in tail {
+            px[3] = 255;
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let (pixels, _) = data.as_chunks_mut::<4>();
+        for px in pixels {
+            px[3] = 255;
+        }
+    }
+}
+
 /// Captures frames from the X11 root window via MIT-SHM `ShmGetImage` + `XDamage`
 /// event-driven dirty detection + `XFixes` cursor compositing, falling back transparently
 /// to `GetImage` (`ZPixmap`).
@@ -117,11 +140,14 @@ pub struct X11LiveCapture {
     height: u16,
     shm_supported: bool,
     shm: Option<ShmCapture>,
+    shm_valid_dims: Option<(u16, u16)>,
     damage: Option<u32>,
     damage_dirty: bool,
+    structure_notify: bool,
     xfixes_supported: bool,
     last_crop: Option<(i16, i16, u16, u16)>,
     last_desktop: Option<(u16, u16, Vec<u8>)>,
+    recycled_buf: Option<Vec<u8>>,
     last_cursor_sig: Option<(i16, i16, u32)>,
     active: bool,
 }
@@ -148,6 +174,14 @@ impl X11LiveCapture {
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some();
+        let structure_notify = conn
+            .change_window_attributes(
+                root,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+            )
+            .ok()
+            .and_then(|c| c.check().ok())
+            .is_some();
         // On XWayland (`WAYLAND_DISPLAY` present), the X11 root window does not reliably
         // emit DamageNotify events for Wayland surfaces, so skip XDamage gating there.
         let is_xwayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
@@ -173,29 +207,45 @@ impl X11LiveCapture {
             height,
             shm_supported,
             shm: None,
+            shm_valid_dims: None,
             damage,
             damage_dirty: true,
+            structure_notify,
             xfixes_supported,
             last_crop: None,
             last_desktop: None,
+            recycled_buf: None,
             last_cursor_sig: None,
             active: true,
         })
     }
 
-    fn composite_cursor(
-        &self,
+    pub fn has_event_driven_damage(&self) -> bool {
+        self.damage.is_some()
+    }
+
+    pub fn recycle_buffer(&mut self, buf: Vec<u8>) {
+        self.recycled_buf = Some(buf);
+    }
+
+    fn take_output_buf(&mut self, expected: usize) -> Vec<u8> {
+        if let Some(mut buf) = self.recycled_buf.take() {
+            if buf.len() == expected {
+                return buf;
+            }
+            if buf.capacity() >= expected {
+                buf.resize(expected, 0);
+                return buf;
+            }
+        }
+        vec![0u8; expected]
+    }
+
+    fn composite_cursor_image(
         data: &mut [u8],
         rect: (i16, i16, u16, u16),
+        img: &GetCursorImageReply,
     ) -> Option<(i16, i16, u32)> {
-        if !self.xfixes_supported {
-            return None;
-        }
-        let img = self
-            .conn
-            .xfixes_get_cursor_image()
-            .ok()
-            .and_then(|c| c.reply().ok())?;
         let (rx, ry, rw, rh) = rect;
         let sig = (img.x, img.y, img.cursor_serial);
         let cx = i32::from(img.x) - i32::from(img.xhot) - i32::from(rx);
@@ -251,6 +301,22 @@ impl X11LiveCapture {
         Some(sig)
     }
 
+    fn composite_cursor(
+        &self,
+        data: &mut [u8],
+        rect: (i16, i16, u16, u16),
+    ) -> Option<(i16, i16, u32)> {
+        if !self.xfixes_supported {
+            return None;
+        }
+        let img = self
+            .conn
+            .xfixes_get_cursor_image()
+            .ok()
+            .and_then(|c| c.reply().ok())?;
+        Self::composite_cursor_image(data, rect, &img)
+    }
+
     fn try_capture_shm_rect(&mut self, x: i16, y: i16, width: u16, height: u16) -> Option<Vec<u8>> {
         if !self.shm_supported {
             return None;
@@ -260,13 +326,17 @@ impl X11LiveCapture {
             .as_ref()
             .is_none_or(|s| s.width != width || s.height != height);
         if needs_alloc {
+            self.shm_valid_dims = None;
             if let Some(mut old) = self.shm.take() {
                 old.detach(&self.conn);
             }
             self.shm = ShmCapture::create(&self.conn, width, height);
             self.shm.as_ref()?;
         }
-        let seg = self.shm.as_ref()?;
+        let (seg_id, seg_ptr, seg_size) = {
+            let seg = self.shm.as_ref()?;
+            (seg.seg, seg.ptr, seg.size)
+        };
         let reply = self
             .conn
             .shm_get_image(
@@ -277,22 +347,51 @@ impl X11LiveCapture {
                 height,
                 !0,
                 ImageFormat::Z_PIXMAP.into(),
-                seg.seg,
+                seg_id,
                 0,
             )
             .ok()?
             .reply()
             .ok()?;
         let expected = usize::from(width) * usize::from(height) * 4;
-        if (reply.size as usize) < expected || seg.size < expected {
+        if (reply.size as usize) < expected || seg_size < expected {
+            self.shm_valid_dims = None;
             return None;
         }
-        let mut data = unsafe { std::slice::from_raw_parts(seg.ptr, expected) }.to_vec();
-        let (pixels, _) = data.as_chunks_mut::<4>();
-        for px in pixels {
-            px[3] = 255;
-        }
+        // Normalize alpha in-place inside our private SysV SHM buffer so the SHM segment
+        // serves directly as the clean cursor-free desktop cache (zero extra 8-33 MB clone).
+        let shm_slice = unsafe { std::slice::from_raw_parts_mut(seg_ptr, expected) };
+        set_opaque_alpha(shm_slice);
+        self.shm_valid_dims = Some((width, height));
+        self.last_desktop = None;
+        let mut data = self.take_output_buf(expected);
+        data.copy_from_slice(shm_slice);
         Some(data)
+    }
+
+    fn copy_clean_cache(&mut self, rw: u16, rh: u16) -> Option<Vec<u8>> {
+        let expected = usize::from(rw) * usize::from(rh) * 4;
+        if self.shm_valid_dims == Some((rw, rh)) {
+            if let Some(seg) = self.shm.as_ref() {
+                if seg.size >= expected {
+                    let seg_ptr = seg.ptr;
+                    let mut data = self.take_output_buf(expected);
+                    let src = unsafe { std::slice::from_raw_parts(seg_ptr, expected) };
+                    data.copy_from_slice(src);
+                    return Some(data);
+                }
+            }
+        }
+        if let Some((cw, ch, _)) = self.last_desktop {
+            if cw == rw && ch == rh {
+                let mut data = self.take_output_buf(expected);
+                if let Some((_, _, ref clean)) = self.last_desktop {
+                    data.copy_from_slice(clean);
+                    return Some(data);
+                }
+            }
+        }
+        None
     }
 
     /// Captures the full root window or an optional cropped monitor rectangle `(x, y, w, h)`.
@@ -307,13 +406,25 @@ impl X11LiveCapture {
             return Err("X11 capture stopped".to_string());
         }
         while let Ok(Some(ev)) = self.conn.poll_for_event() {
-            if matches!(ev, Event::DamageNotify(_)) {
-                self.damage_dirty = true;
+            match ev {
+                Event::DamageNotify(_) => {
+                    self.damage_dirty = true;
+                }
+                Event::ConfigureNotify(cfg)
+                    if cfg.window == self.root
+                        && (cfg.width != self.width || cfg.height != self.height) =>
+                {
+                    self.width = cfg.width;
+                    self.height = cfg.height;
+                    self.damage_dirty = true;
+                    self.shm_valid_dims = None;
+                    self.last_desktop = None;
+                }
+                _ => {}
             }
         }
 
-        let need_geom =
-            force || self.damage_dirty || self.last_crop.is_none() || self.damage.is_none();
+        let need_geom = force || self.last_crop.is_none() || !self.structure_notify;
         if need_geom {
             let geom = self
                 .conn
@@ -325,27 +436,33 @@ impl X11LiveCapture {
                 self.width = geom.width;
                 self.height = geom.height;
                 self.damage_dirty = true;
+                self.shm_valid_dims = None;
+                self.last_desktop = None;
             }
         }
 
         let rect = clamp_x11_rect(self.width, self.height, crop);
         if self.damage.is_some() && !force && !self.damage_dirty && self.last_crop == Some(rect) {
             if self.xfixes_supported {
-                if let Some((cw, ch, ref clean)) = self.last_desktop {
-                    if cw == rect.2 && ch == rect.3 {
-                        if let Ok(Ok(img)) = self.conn.xfixes_get_cursor_image().map(|c| c.reply())
-                        {
-                            let (rx, ry, rw, rh) = rect;
-                            let cx = i32::from(img.x) - i32::from(img.xhot) - i32::from(rx);
-                            let cy = i32::from(img.y) - i32::from(img.yhot) - i32::from(ry);
-                            let visible = cx + i32::from(img.width) > 0
-                                && cy + i32::from(img.height) > 0
-                                && cx < i32::from(rw)
-                                && cy < i32::from(rh);
-                            let cur_sig = visible.then_some((img.x, img.y, img.cursor_serial));
-                            if cur_sig != self.last_cursor_sig {
-                                let mut data = clean.clone();
-                                self.last_cursor_sig = self.composite_cursor(&mut data, rect);
+                let (rx, ry, rw, rh) = rect;
+                let has_clean = self.shm_valid_dims == Some((rw, rh))
+                    || self
+                        .last_desktop
+                        .as_ref()
+                        .is_some_and(|(cw, ch, _)| *cw == rw && *ch == rh);
+                if has_clean {
+                    if let Ok(Ok(img)) = self.conn.xfixes_get_cursor_image().map(|c| c.reply()) {
+                        let cx = i32::from(img.x) - i32::from(img.xhot) - i32::from(rx);
+                        let cy = i32::from(img.y) - i32::from(img.yhot) - i32::from(ry);
+                        let visible = cx + i32::from(img.width) > 0
+                            && cy + i32::from(img.height) > 0
+                            && cx < i32::from(rw)
+                            && cy < i32::from(rh);
+                        let cur_sig = visible.then_some((img.x, img.y, img.cursor_serial));
+                        if cur_sig != self.last_cursor_sig {
+                            if let Some(mut data) = self.copy_clean_cache(rw, rh) {
+                                self.last_cursor_sig =
+                                    Self::composite_cursor_image(&mut data, rect, &img);
                                 let pts_ms = SystemTime::now()
                                     .duration_since(UNIX_EPOCH)
                                     .unwrap_or_default()
@@ -371,9 +488,13 @@ impl X11LiveCapture {
         }
 
         let (rx, ry, rw, rh) = rect;
-        let clean = if let Some(shm_data) = self.try_capture_shm_rect(rx, ry, rw, rh) {
+        let data = if let Some(mut shm_data) = self.try_capture_shm_rect(rx, ry, rw, rh) {
+            if self.xfixes_supported {
+                self.last_cursor_sig = self.composite_cursor(&mut shm_data, rect);
+            }
             shm_data
         } else {
+            self.shm_valid_dims = None;
             let reply = self
                 .conn
                 .get_image(ImageFormat::Z_PIXMAP, self.root, rx, ry, rw, rh, !0)
@@ -381,31 +502,27 @@ impl X11LiveCapture {
                 .reply()
                 .map_err(|e| format!("X11 get_image reply failed: {e}"))?;
 
-            let mut data = reply.data;
+            let mut clean = reply.data;
             let expected = usize::from(rw) * usize::from(rh) * 4;
-            if data.len() < expected {
+            if clean.len() < expected {
                 return Err(format!(
                     "unexpected X11 image depth {} ({} bytes < {})",
                     reply.depth,
-                    data.len(),
+                    clean.len(),
                     expected
                 ));
             }
-            data.truncate(expected);
-            let (pixels, _) = data.as_chunks_mut::<4>();
-            for px in pixels {
-                px[3] = 255;
+            clean.truncate(expected);
+            set_opaque_alpha(&mut clean);
+            if self.xfixes_supported {
+                let mut composited = self.take_output_buf(expected);
+                composited.copy_from_slice(&clean);
+                self.last_desktop = Some((rw, rh, clean));
+                self.last_cursor_sig = self.composite_cursor(&mut composited, rect);
+                composited
+            } else {
+                clean
             }
-            data
-        };
-
-        let data = if self.xfixes_supported {
-            let mut composited = clean.clone();
-            self.last_desktop = Some((rw, rh, clean));
-            self.last_cursor_sig = self.composite_cursor(&mut composited, rect);
-            composited
-        } else {
-            clean
         };
 
         self.last_crop = Some(rect);

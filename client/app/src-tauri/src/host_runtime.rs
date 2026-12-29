@@ -71,13 +71,51 @@ impl FrameCache {
         }
     }
 
+    /// Returns `true` when geometry, codec, crop, or effective output width changed.
+    fn is_structural_change(
+        frame_width: u32,
+        old: crate::stream::Profile,
+        old_cropped: bool,
+        next: crate::stream::Profile,
+        next_cropped: bool,
+    ) -> bool {
+        let eff_old_w = if old.width == 0 {
+            frame_width
+        } else {
+            frame_width.min(old.width)
+        };
+        let eff_next_w = if next.width == 0 {
+            frame_width
+        } else {
+            frame_width.min(next.width)
+        };
+        old.monitor_id != next.monitor_id
+            || old_cropped != next_cropped
+            || old.h264 != next.h264
+            || old.pframe != next.pframe
+            || old.extended != next.extended
+            || eff_old_w != eff_next_w
+    }
+
     fn needs_refresh(&self, profile: crate::stream::Profile, host_cropped: bool) -> bool {
-        let Some((_, old, old_cropped, sent)) = &self.last else {
+        let Some((prev, old, old_cropped, sent)) = &self.last else {
             return true;
         };
-        *old != profile
-            || *old_cropped != host_cropped
+        Self::is_structural_change(prev.width, *old, *old_cropped, profile, host_cropped)
+            || profile.quality > old.quality
             || sent.elapsed() >= Self::refresh_interval(profile)
+    }
+
+    fn store_last(
+        &mut self,
+        frame: Arc<RawFrame>,
+        profile: crate::stream::Profile,
+        host_cropped: bool,
+    ) -> Option<Vec<u8>> {
+        let prev = self
+            .last
+            .replace((frame, profile, host_cropped, Instant::now()));
+        prev.and_then(|(old_arc, _, _, _)| Arc::try_unwrap(old_arc).ok().map(|f| f.data))
     }
 
     #[cfg(test)]
@@ -87,8 +125,8 @@ impl FrameCache {
         profile: crate::stream::Profile,
         start: Instant,
     ) -> Result<Option<Vec<u8>>, String> {
-        self.encode_ext(frame, profile, start, false, false)
-            .map(|opt| opt.map(|p| p.bytes))
+        self.encode_ext(frame, profile, start, false, false, false)
+            .map(|(opt, _)| opt.map(|p| p.bytes))
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows", test))]
@@ -98,13 +136,13 @@ impl FrameCache {
         start: Instant,
         host_cropped: bool,
         force_keyframe: bool,
-    ) -> Result<Option<EncodedPacket>, String> {
+    ) -> Result<(Option<EncodedPacket>, Option<Vec<u8>>), String> {
         let Some((prev, old_profile, old_cropped, _)) = &self.last else {
-            return Ok(None);
+            return Ok((None, None));
         };
         // Never re-emit a stale frame captured for a different monitor or crop state.
         if old_profile.monitor_id != profile.monitor_id || *old_cropped != host_cropped {
-            return Ok(None);
+            return Ok((None, None));
         }
         let frame = Arc::clone(prev);
         self.encode_arc(frame, profile, start, host_cropped, force_keyframe, true)
@@ -117,23 +155,29 @@ impl FrameCache {
         start: Instant,
         host_cropped: bool,
         force_keyframe: bool,
-    ) -> Result<Option<EncodedPacket>, String> {
-        let profile_changed = self
-            .last
-            .as_ref()
-            .is_none_or(|(_, old, old_cropped, _)| *old != profile || *old_cropped != host_cropped);
-        let refresh_due = self
-            .last
-            .as_ref()
-            .is_none_or(|(_, _, _, sent)| sent.elapsed() >= Self::refresh_interval(profile));
+        skip_pixel_cmp: bool,
+    ) -> Result<(Option<EncodedPacket>, Option<Vec<u8>>), String> {
+        let (structural_change, quality_upgraded, refresh_due) = match &self.last {
+            Some((prev, old, old_cropped, sent)) => (
+                Self::is_structural_change(prev.width, *old, *old_cropped, profile, host_cropped),
+                profile.quality > old.quality,
+                sent.elapsed() >= Self::refresh_interval(profile),
+            ),
+            None => (true, false, true),
+        };
 
-        if !force_keyframe && !profile_changed && !refresh_due {
+        if !skip_pixel_cmp
+            && !force_keyframe
+            && !structural_change
+            && !quality_upgraded
+            && !refresh_due
+        {
             if let Some((prev, _, _, _)) = &self.last {
                 if prev.width == frame.width
                     && prev.height == frame.height
                     && prev.data == frame.data
                 {
-                    return Ok(None);
+                    return Ok((None, Some(frame.data)));
                 }
             }
         }
@@ -155,19 +199,18 @@ impl FrameCache {
         host_cropped: bool,
         force_keyframe: bool,
         bypass_static: bool,
-    ) -> Result<Option<EncodedPacket>, String> {
+    ) -> Result<(Option<EncodedPacket>, Option<Vec<u8>>), String> {
         let capture = start.elapsed().as_micros() as u32;
         let encode = Instant::now();
         let started = crate::stream::now().saturating_sub(u64::from(capture) / 1000);
-        let profile_changed = self
-            .last
-            .as_ref()
-            .is_none_or(|(_, old, old_cropped, _)| *old != profile || *old_cropped != host_cropped);
-        let refresh_due = bypass_static
-            || self
-                .last
-                .as_ref()
-                .is_none_or(|(_, _, _, sent)| sent.elapsed() >= Self::refresh_interval(profile));
+        let (structural_change, quality_upgraded, refresh_due) = match &self.last {
+            Some((prev, old, old_cropped, sent)) => (
+                Self::is_structural_change(prev.width, *old, *old_cropped, profile, host_cropped),
+                profile.quality > old.quality,
+                bypass_static || sent.elapsed() >= Self::refresh_interval(profile),
+            ),
+            None => (true, false, true),
+        };
 
         let hw = if profile.h264 {
             self.encoder.encode_ext(
@@ -176,7 +219,7 @@ impl FrameCache {
                 profile.quality,
                 profile.fps,
                 profile.pframe,
-                force_keyframe || profile_changed || !self.last_was_h264,
+                force_keyframe || structural_change || !self.last_was_h264,
             )
         } else {
             self.encoder.reset();
@@ -205,37 +248,51 @@ impl FrameCache {
             } else {
                 h264.bytes
             };
-            self.last = Some((frame, profile, host_cropped, Instant::now()));
-            return Ok(Some(EncodedPacket {
-                bytes,
-                is_h264_delta: !h264.keyframe,
-                is_tile_diff: false,
-            }));
+            let recycled = self.store_last(frame, profile, host_cropped);
+            return Ok((
+                Some(EncodedPacket {
+                    bytes,
+                    is_h264_delta: !h264.keyframe,
+                    is_tile_diff: false,
+                }),
+                recycled,
+            ));
         }
 
         let switched_from_h264 = self.last_was_h264;
         self.last_was_h264 = false;
 
         if profile.extended {
-            let force_full = force_keyframe || profile_changed || refresh_due || switched_from_h264;
+            // Congestion-driven quality/fps downgrades (with identical geometry) deliberately
+            // keep `force_full = false` so `JpegEncodeScratch` can emit small tile-diffs or
+            // skip static screens instead of spiking bandwidth with a full JPEG.
+            let force_full = force_keyframe
+                || structural_change
+                || quality_upgraded
+                || refresh_due
+                || switched_from_h264;
             let encoded = self
                 .jpeg_scratch
-                .encode_incremental(
+                .encode_incremental_with_prefix(
                     &frame,
                     profile.width,
                     profile.quality,
                     profile.tile_diff,
                     force_full,
+                    crate::stream::NDS1_HEADER_LEN,
                 )
                 .map_err(|e| e.to_string())?;
-            let (codec, is_tile_diff, body) = match encoded {
+            let (codec, is_tile_diff, mut bytes) = match encoded {
                 EncodedJpeg::Static => {
                     // Cache the latest raw frame so subpixel differences that vanished during
                     // downscaling don't trigger repeated downscale + tile scans every tick.
-                    if let Some((prev, _, _, _)) = self.last.as_mut() {
-                        *prev = frame;
-                    }
-                    return Ok(None);
+                    let recycled = if let Some((prev, _, _, _)) = self.last.as_mut() {
+                        let old = std::mem::replace(prev, frame);
+                        Arc::try_unwrap(old).ok().map(|f| f.data)
+                    } else {
+                        Arc::try_unwrap(frame).ok().map(|f| f.data)
+                    };
+                    return Ok((None, recycled));
                 }
                 EncodedJpeg::FullJpeg { jpeg_bytes, .. } => {
                     (crate::stream::CODEC_JPEG, false, jpeg_bytes)
@@ -244,7 +301,8 @@ impl FrameCache {
                     (crate::stream::CODEC_JPEG_TILES, true, payload)
                 }
             };
-            let bytes = crate::stream::packet_ext(
+            crate::stream::write_packet_ext_header(
+                &mut bytes,
                 profile,
                 codec,
                 host_cropped,
@@ -252,24 +310,29 @@ impl FrameCache {
                 started,
                 capture,
                 encode.elapsed().as_micros() as u32,
-                &body,
             );
-            self.last = Some((frame, profile, host_cropped, Instant::now()));
-            return Ok(Some(EncodedPacket {
-                bytes,
-                is_h264_delta: false,
-                is_tile_diff,
-            }));
+            let recycled = self.store_last(frame, profile, host_cropped);
+            return Ok((
+                Some(EncodedPacket {
+                    bytes,
+                    is_h264_delta: false,
+                    is_tile_diff,
+                }),
+                recycled,
+            ));
         }
 
         let bytes = JpegVideoPacket::encode_bgra(&frame, profile.width, profile.quality)
             .map_err(|e| e.to_string())?;
-        self.last = Some((frame, profile, host_cropped, Instant::now()));
-        Ok(Some(EncodedPacket {
-            bytes,
-            is_h264_delta: false,
-            is_tile_diff: false,
-        }))
+        let recycled = self.store_last(frame, profile, host_cropped);
+        Ok((
+            Some(EncodedPacket {
+                bytes,
+                is_h264_delta: false,
+                is_tile_diff: false,
+            }),
+            recycled,
+        ))
     }
 }
 
@@ -343,6 +406,14 @@ pub struct CaptureStopHandle {
 impl CaptureStopHandle {
     pub fn should_stop(&self) -> bool {
         self.stop_flag.load(Ordering::SeqCst)
+    }
+
+    /// Wakes a waiting Wayland raw-capture reader immediately (e.g. on PLI or profile change).
+    pub fn wake_capture(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(session) = &self.wayland {
+            session.wake();
+        }
     }
 
     pub fn stop(&self) {
@@ -594,15 +665,27 @@ impl LiveHostCapture {
                 let crop = monitor_crop(topology, profile.monitor_id);
                 let host_cropped = crop.is_some();
                 let force = force_keyframe || cache.needs_refresh(profile, host_cropped);
-                match capture.capture_region(crop, force)? {
+                let (pkt, recycled) = match capture.capture_region(crop, force)? {
                     Some(frame) => {
-                        cache.encode_ext(frame, profile, started, host_cropped, force_keyframe)
+                        let skip_cmp = !force && capture.last_capture_event_driven();
+                        cache.encode_ext(
+                            frame,
+                            profile,
+                            started,
+                            host_cropped,
+                            force_keyframe,
+                            skip_cmp,
+                        )?
                     }
                     None if force => {
-                        cache.reencode_last(profile, started, host_cropped, force_keyframe)
+                        cache.reencode_last(profile, started, host_cropped, force_keyframe)?
                     }
-                    None => Ok(None),
+                    None => (None, None),
+                };
+                if let Some(buf) = recycled {
+                    capture.recycle_buffer(buf);
                 }
+                Ok(pkt)
             }
             #[cfg(target_os = "linux")]
             LiveCaptureBackend::LinuxX11 {
@@ -613,30 +696,55 @@ impl LiveHostCapture {
                 let crop = monitor_crop(topology, profile.monitor_id);
                 let host_cropped = crop.is_some();
                 let force = force_keyframe || cache.needs_refresh(profile, host_cropped);
-                match capture.capture_region(crop, force)? {
+                let (pkt, recycled) = match capture.capture_region(crop, force)? {
                     Some(frame) => {
-                        cache.encode_ext(frame, profile, started, host_cropped, force_keyframe)
+                        let skip_cmp = !force && capture.has_event_driven_damage();
+                        cache.encode_ext(
+                            frame,
+                            profile,
+                            started,
+                            host_cropped,
+                            force_keyframe,
+                            skip_cmp,
+                        )?
                     }
                     None if force => {
-                        cache.reencode_last(profile, started, host_cropped, force_keyframe)
+                        cache.reencode_last(profile, started, host_cropped, force_keyframe)?
                     }
-                    None => Ok(None),
+                    None => (None, None),
+                };
+                if let Some(buf) = recycled {
+                    capture.recycle_buffer(buf);
                 }
+                Ok(pkt)
             }
             #[cfg(target_os = "linux")]
             LiveCaptureBackend::LinuxWayland { session, cache } => {
                 let force = force_keyframe || cache.needs_refresh(profile, false);
-                match session.next_raw(interval)? {
+                let (pkt, recycled) = match session.next_raw(interval)? {
                     Some(frame) => {
                         let age = crate::stream::now().saturating_sub(frame.pts_ms).min(1000);
                         let cap_started = Instant::now()
                             .checked_sub(Duration::from_millis(age))
                             .unwrap_or_else(Instant::now);
-                        cache.encode_ext(frame, profile, cap_started, false, force_keyframe)
+                        cache.encode_ext(
+                            frame,
+                            profile,
+                            cap_started,
+                            false,
+                            force_keyframe,
+                            false,
+                        )?
                     }
-                    None if force => cache.reencode_last(profile, started, false, force_keyframe),
-                    None => Ok(None),
+                    None if force => {
+                        cache.reencode_last(profile, started, false, force_keyframe)?
+                    }
+                    None => (None, None),
+                };
+                if let Some(buf) = recycled {
+                    session.recycle_buffer(buf);
                 }
+                Ok(pkt)
             }
             #[cfg(target_os = "android")]
             LiveCaptureBackend::Unsupported => {
@@ -736,11 +844,35 @@ mod frame_tests {
             0,
             1,
         );
-        let reencoded = cache
+        let (reencoded, _) = cache
             .reencode_last(ext, Instant::now(), false, true)
-            .unwrap()
-            .expect("reencode_last should emit packet from cached frame");
+            .unwrap();
+        let reencoded = reencoded.expect("reencode_last should emit packet from cached frame");
         assert!(!reencoded.is_tile_diff);
         assert_eq!(reencoded.bytes[4], crate::stream::CODEC_JPEG);
+
+        // Congestion quality downgrade at identical width must not force a full JPEG spike
+        // on a static screen; small edits still emit a TileDiff patch.
+        let degraded = crate::stream::Profile {
+            quality: ext.quality.saturating_sub(8),
+            fps: ext.fps.saturating_sub(10).max(10),
+            tier: 1,
+            ..ext
+        };
+        let (static_after_downgrade, recycled) = cache
+            .encode_ext(
+                generate_test_pattern_bgra(128, 72, 1),
+                degraded,
+                Instant::now(),
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+        // Frame differs slightly from mutated pixel[1] -> emits TileDiff, not FullJpeg, and recycles buffer.
+        assert!(recycled.is_some());
+        let patch = static_after_downgrade.expect("expected TileDiff patch");
+        assert!(patch.is_tile_diff);
+        assert_eq!(patch.bytes[4], crate::stream::CODEC_JPEG_TILES);
     }
 }

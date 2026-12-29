@@ -271,8 +271,11 @@ pub struct WindowsScreenCapture {
     fallback: TestPatternFrameSource,
     allow_fallback: bool,
     active: bool,
+    last_was_dxgi: bool,
     #[cfg(target_os = "windows")]
     surface: Option<GdiSurface>,
+    #[cfg(target_os = "windows")]
+    recycled_gdi_buf: Option<Vec<u8>>,
     #[cfg(target_os = "windows")]
     dxgi: Option<dxgi::DxgiOutputCapture>,
     #[cfg(target_os = "windows")]
@@ -287,8 +290,11 @@ impl WindowsScreenCapture {
             fallback: TestPatternFrameSource::new(width, height),
             allow_fallback: true,
             active: true,
+            last_was_dxgi: false,
             #[cfg(target_os = "windows")]
             surface: None,
+            #[cfg(target_os = "windows")]
+            recycled_gdi_buf: None,
             #[cfg(target_os = "windows")]
             dxgi: None,
             #[cfg(target_os = "windows")]
@@ -303,8 +309,11 @@ impl WindowsScreenCapture {
             fallback: TestPatternFrameSource::new(1280, 720),
             allow_fallback: false,
             active: true,
+            last_was_dxgi: false,
             #[cfg(target_os = "windows")]
             surface: None,
+            #[cfg(target_os = "windows")]
+            recycled_gdi_buf: None,
             #[cfg(target_os = "windows")]
             dxgi: None,
             #[cfg(target_os = "windows")]
@@ -316,6 +325,25 @@ impl WindowsScreenCapture {
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Returns `true` when the most recent captured frame came from event-driven DXGI
+    /// Desktop Duplication (proving pixels or cursor changed without needing full-frame memcmp).
+    pub fn last_capture_event_driven(&self) -> bool {
+        self.last_was_dxgi
+    }
+
+    pub fn recycle_buffer(&mut self, buf: Vec<u8>) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(dupl) = self.dxgi.as_mut() {
+                dupl.recycle_buffer(buf);
+            } else {
+                self.recycled_gdi_buf = Some(buf);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = buf;
     }
 
     /// Captures the full virtual desktop or an optional monitor rectangle `(x, y, w, h)`.
@@ -359,6 +387,7 @@ impl WindowsScreenCapture {
                         match dupl.capture(force) {
                             dxgi::DxgiOutcome::Frame(frame) => {
                                 self.dxgi_failures = 0;
+                                self.last_was_dxgi = true;
                                 return Ok(Some(frame));
                             }
                             dxgi::DxgiOutcome::Unchanged => return Ok(None),
@@ -382,12 +411,16 @@ impl WindowsScreenCapture {
                     }
                 }
             }
-            if let Some(frame) = try_capture_gdi_rect(&mut self.surface, crop) {
+            if let Some(frame) =
+                try_capture_gdi_rect(&mut self.surface, &mut self.recycled_gdi_buf, crop)
+            {
+                self.last_was_dxgi = false;
                 return Ok(Some(frame));
             }
         }
         #[cfg(not(target_os = "windows"))]
         let _ = (crop, force);
+        self.last_was_dxgi = false;
         if self.allow_fallback {
             self.fallback.capture_frame().map(Some)
         } else {
@@ -880,8 +913,33 @@ pub(crate) fn composite_cursor_on_bgra(
 }
 
 #[cfg(target_os = "windows")]
+#[inline]
+pub(crate) fn set_opaque_alpha(data: &mut [u8]) {
+    #[cfg(target_endian = "little")]
+    {
+        const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
+        let (chunks, rem) = data.as_chunks_mut::<8>();
+        for chunk in chunks {
+            *chunk = (u64::from_ne_bytes(*chunk) | ALPHA_MASK).to_ne_bytes();
+        }
+        let (tail, _) = rem.as_chunks_mut::<4>();
+        for px in tail {
+            px[3] = 255;
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let (pixels, _) = data.as_chunks_mut::<4>();
+        for px in pixels {
+            px[3] = 255;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn try_capture_gdi_rect(
     surface_slot: &mut Option<GdiSurface>,
+    recycled_buf: &mut Option<Vec<u8>>,
     crop: Option<(i32, i32, u32, u32)>,
 ) -> Option<RawFrame> {
     let (vx, vy, width_u32, height_u32) = resolve_windows_capture_rect(crop)?;
@@ -924,11 +982,21 @@ fn try_capture_gdi_rect(
                 draw_cursor_on_dc(surface.mem_dc, vx, vy);
                 let _ = GdiFlush();
                 let byte_len = (width as usize) * (height as usize) * 4;
-                let mut data = std::slice::from_raw_parts(surface.bits_ptr, byte_len).to_vec();
-                let (pixels, _) = data.as_chunks_mut::<4>();
-                for px in pixels {
-                    px[3] = 255;
-                }
+                let src = std::slice::from_raw_parts(surface.bits_ptr, byte_len);
+                let mut data = if let Some(mut buf) = recycled_buf.take() {
+                    if buf.len() == byte_len {
+                        buf
+                    } else if buf.capacity() >= byte_len {
+                        buf.resize(byte_len, 0);
+                        buf
+                    } else {
+                        vec![0u8; byte_len]
+                    }
+                } else {
+                    vec![0u8; byte_len]
+                };
+                data.copy_from_slice(src);
+                set_opaque_alpha(&mut data);
                 let pts_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()

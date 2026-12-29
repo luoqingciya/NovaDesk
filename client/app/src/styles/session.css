@@ -1,0 +1,248 @@
+/* Remote canvas stage & session host view */
+.uu-remote-stage-wrap {
+  display: grid;
+  grid-template-rows: auto minmax(300px, 62dvb);
+  background: #070b14;
+  contain: layout style paint;
+}
+
+.uu-remote-stage-wrap:fullscreen {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.uu-canvas-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: safe center;
+  gap: 0.6rem;
+  padding-block: 0.48rem;
+  padding-inline: 0.9rem;
+  background: #0d1524;
+  border-block-end: 1px solid #1e2d45;
+}
+
+.uu-canvas-hint {
+  font-size: var(--text-sm);
+  color: #a9bacf;
+}
+
+.uu-canvas-frame {
+  position: relative;
+  inline-size: 100%;
+  block-size: 100%;
+  min-block-size: 280px;
+  overflow: clip;
+  display: grid;
+}
+
+.uu-remote-canvas {
+  inline-size: 100%;
+  block-size: 100%;
+  display: block;
+  touch-action: none;
+  outline: none;
+}
+
+.uu-remote-canvas.is-interactive {
+  cursor: default;
+}
+
+.uu-remote-canvas.is-panning {
+  cursor: grabbing;
+}
+
+.uu-canvas-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 1.5rem;
+  text-align: center;
+  color: #cddaf0;
+  pointer-events: none;
+}
+
+.uu-canvas-waiting {
+  display: grid;
+  justify-items: center;
+  gap: 0.7rem;
+}
+
+.uu-canvas-stall-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.45rem 0.9rem;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(11, 19, 34, 0.86);
+  color: #f1f5f9;
+  font-size: 0.8rem;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+}
+
+.uu-host-sharing-box {
+  max-inline-size: 520px;
+  display: grid;
+  gap: 0.85rem;
+  padding: 1rem;
+}
+
+.uu-host-sharing-box h3 {
+  margin: 0;
+  font-size: 1.15rem;
+}
+
+.uu-host-sharing-box p {
+  margin: 0;
+  color: #b7c5da;
+  font-size: var(--text-sm);
+}
+
+.stage-message {
+  display: grid;
+  justify-items: center;
+  gap: 16px;
+}
+
+.uu-stage {
+  color-scheme: dark;
+  background: #0b111c;
+  color: #eef3fb;
+  border: 1px solid #223047;
+  border-radius: 13px;
+  overflow: clip;
+  display: grid;
+}
+
+.uu-stage button {
+  background: #1a2538;
+  border-color: #2c3d59;
+  color: #e6eefc;
+}
+
+.uu-stage-bar {
+  background: #111a2b;
+  border-block-end: 1px solid #22324a;
+  padding-block: 0.75rem;
+  padding-inline: 1rem;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: safe center;
+  gap: 0.75rem;
+}
+
+.uu-stage-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.42rem;
+  font-size: var(--text-sm);
+  color: #b7c5da;
+}
+
+.uu-stage-chip {
+  padding-block: 0.2rem;
+  padding-inline: 0.52rem;
+  border-radius: 7px;
+  background: #182336;
+  border: 1px solid #273854;
+  color: #dbe6f8;
+}
+
+.uu-stage-notice {
+  padding-block: 0.52rem;
+  padding-inline: 0.9rem;
+  border-block-end: 1px solid #352b16;
+  background: #1d160b;
+  color: #f6cf7f;
+  font-size: var(--text-sm);
+}
+
+.uu-stage-canvas {
+  min-block-size: 200px;
+  padding: 1.35rem;
+  display: grid;
+  place-items: center;
+  text-align: center;
+  background: radial-gradient(circle at 50% 35%, #16253b, #090e17 75%);
+  color: #d6e2f5;
+}
+
+/* File & text sharing */
+.session-share,
+.session-share .share-content {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+
+.session-share {
+  margin: 12px 0;
+  font-size: 14px;
+}
+
+.session-share .share-content {
+  flex-basis: 100%;
+}
+
+.session-share button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.session-share bdi {
+  overflow-wrap: anywhere;
+}
+
+.session-share textarea {
+  box-sizing: border-box;
+  flex: 1 0 100%;
+  min-width: 0;
+  background: transparent;
+  padding: 10px;
+  color: inherit;
+  font: inherit;
+  border: 1px solid currentColor;
+  border-radius: 8px;
+  resize: vertical;
+}
+
+.session-share details {
+  min-width: 0;
+}
+
+.session-share summary {
+  cursor: pointer;
+}
+
+.session-share .share-history {
+  flex-basis: 100%;
+}
+
+.session-share ol {
+  max-height: 180px;
+  overflow: auto;
+  padding-inline-start: 20px;
+}
+
+.share-history li {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  padding: 4px 0;
+}
+
+.share-history time {
+  font-variant-numeric: tabular-nums;
+}

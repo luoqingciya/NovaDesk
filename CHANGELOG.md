@@ -4,6 +4,19 @@
 
 ## [未发布]
 
+## [v0.1.0-Beta.7] - 2026-12-29
+
+### 改进
+
+- **Go 服务端零分配转发热路径与模块重构**。将信令与中继服务拆分为职责清晰的独立模块（连接、握手、鉴权、会话、转发、生命周期等），重构中继转发与消息去重/限流/STUN 路径实现零堆分配（64 KiB 帧读取达 52.8 GB/s 0 alloc、转发 706.4 MB/s），并补充高并发基准测试与优雅关闭测试。
+- **Rust 客户端引擎、传输层拆解与并发锁卫生优化**。将 `novadesk-transport`（E2E 通道、UDP 打洞、连接器）与 `novadesk-app` 引擎（4,400+ 行单文件）模块化拆分为控制面/被控面/剪贴板/音频等子模块；通过可取消安全的 `DataLaneSlot::reserve()` 打通 UDP Express 高优通道防队头阻塞，消除会话退出时输入工作线程死锁风险，50 Hz 音频通道改为无锁快路径，配置文件 `fsync` 移出互斥锁并缓存 Linux 剪贴板工具探测。
+- **采集、双线性缩放与编码管线零拷贝提速**。双线性降采样改为与原算法逐比特一致的 L1 友好可分离两行缓存实现，`JpegEncodeScratch` 复用缓冲并原地写入 40 字节 `NDS1` 扩展头消除整帧拷贝；硬件编码解耦帧率微调与粗量化 QP（步长 4）避免弱网抖动触发 FFmpeg 重启，Linux 编码/Wayland 管道扩容至 1 MiB；X11 MIT-SHM 零重复拷贝与单次 XFixes 光标合成、XDamage/DXGI 事件驱动跳过冗余像素比对、全平台 `RawFrame` 帧缓冲回收复用、64 位 SWAR 不透明 Alpha 填充及 Wayland PLI 即时唤醒。
+- **前端渲染热路径隔离与架构模块化**。将 1 Hz FPS/计时统计改为基于 `useSyncExternalStore` 的外部 store 局部订阅，不再触发远控窗口全树重渲染；`RemoteCanvas` 单次挂载 `ResizeObserver`、缓存离屏瓦片上下文与 `rAF` 合并桌面拖拽重绘；引入 `stabilizeSnapshot` 结构共享与延迟宿主系统探测（`?view=remote` 零冗余宿主 IPC）；拆分 `App.tsx`、`clientBridge`（生产包彻底 tree-shake 移除 `testBridge`）、多语言 `i18n` 与 7 份去重样式表，启用绘制隔离与日志列表 `content-visibility: auto`。
+
+### 升级说明
+
+- 本版本在保持与 `v0.1.0-Beta.5`/`v0.1.0-Beta.6` 线协议、CLI、环境变量与 IPC 100% 兼容的前提下完成了全栈重构与热路径性能优化，建议同步升级服务端与各端客户端以获得更低延迟、更低 CPU/内存占用与更顺滑的远控体验；常驻在线服务可参阅[在线服务升级指南](https://github.com/luoqingciya/NovaDesk/blob/v0.1.0-Beta.7/docs/presence.md)。
+
 ## [v0.1.0-Beta.6] - 2026-12-26
 
 ### 修复

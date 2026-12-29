@@ -1,6 +1,6 @@
 use crate::identity::DeviceKeypair;
 use crate::TransportError;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use novadesk_domain::{CallDecision, DeviceCapabilities, DeviceId, EndReason, SessionScope};
 use novadesk_protocol::{
     decode_and_validate_envelope, encode_envelope, pb, to_pb_capabilities, to_pb_decision,
@@ -368,18 +368,8 @@ impl SignalingClient {
     }
 
     async fn read_frame(&mut self) -> Result<pb::Envelope, TransportError> {
-        while let Some(item) = self.ws.next().await {
-            let msg = item.map_err(crate::e2e_channel::map_ws_error)?;
-            match msg {
-                Message::Binary(data) => {
-                    return decode_and_validate_envelope(&data).map_err(TransportError::from);
-                }
-                Message::Close(_) => return Err(TransportError::Closed),
-                Message::Ping(_) | Message::Pong(_) => continue,
-                Message::Text(_) | Message::Frame(_) => continue,
-            }
-        }
-        Err(TransportError::Closed)
+        let data = crate::e2e_channel::recv_ws_binary(&mut self.ws).await?;
+        decode_and_validate_envelope(&data).map_err(TransportError::from)
     }
 
     pub async fn recv_envelope(

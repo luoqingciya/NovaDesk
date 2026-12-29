@@ -6,10 +6,10 @@
    - 在 `Envelope` 中新增 `CandidateOffer`（`DirectCandidate`、`CandidateKind::Host`/`Reflexive`、`direct_timeout_ms`）。
    - Rust 与 Go 两侧对候选数量上限（16）、合法 IP、端口范围（1..=65535）、传输协议（`tcp`）与类型做严格对称校验，并加入双端固定样例互通。
 
-2. **Go 信令服务端候选转发与鉴权守卫**（[handler.go](../server/internal/adapters/wsserver/handler.go)、[services.go](../server/internal/application/services.go)）
+2. **Go 信令服务端候选转发与鉴权守卫**（[signaling.go](../server/internal/adapters/wsserver/signaling.go)、[services.go](../server/internal/application/services.go)）
    - 仅允许处于 `Active` 状态的会话参与者发送 `CandidateOffer`，核验 `sender_device_id` 与连接身份一致并做 `message_id` 去重后转发给会话对端。
 
-3. **领域连接状态模型与直连/回退编排**（[domain/src/lib.rs](../client/crates/domain/src/lib.rs)、[direct.rs](../client/crates/transport/src/direct.rs)、[e2e_channel.rs](../client/crates/transport/src/e2e_channel.rs)、[connector.rs](../client/crates/transport/src/connector.rs)）
+3. **领域连接状态模型与直连/回退编排**（[domain/src/lib.rs](../client/crates/domain/src/lib.rs)、[direct.rs](../client/crates/transport/src/direct.rs)、[e2e_channel/mod.rs](../client/crates/transport/src/e2e_channel/mod.rs)、[connector/mod.rs](../client/crates/transport/src/connector/mod.rs)）
    - 定义 `ConnectionPath`（`Disconnected`、`NegotiatingDirect`、`Direct`、`FallbackToRelay`、`Relay`）与 `ConnectionStatus`，与 `SessionMachine` 授权范围严格正交。
    - `DirectListener` 与 `connect_direct_candidates` 按优先级并发竞速建立直连 TCP 通道；`EncryptedSessionChannel` 统一 WebSocket 中继与直连 TCP 的 `NDK1` 签名 X25519 握手与 ChaCha20-Poly1305 加密收发。
    - `SessionConnector` 先执行直连候选协商与限时直连尝试，超时或端口不可达时自动消费 `RelayGrant` 回退到中继；检测到 `PeerIdentityMismatch` 时立即中止并上报 `ProtocolError`，禁止静默回退；直连与中继均失败时主动发送 `SessionEnd(Timeout)` 清理服务端状态。

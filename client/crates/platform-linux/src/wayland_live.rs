@@ -197,7 +197,14 @@ impl WaylandInputHandle {
     }
 }
 
-type RawSlot = Arc<(Mutex<Option<novadesk_media::RawFrame>>, Condvar)>;
+#[derive(Default)]
+struct RawSlotState {
+    frame: Option<novadesk_media::RawFrame>,
+    recycled: Option<Vec<u8>>,
+    wake_gen: u64,
+}
+
+type RawSlot = Arc<(Mutex<RawSlotState>, Condvar)>;
 
 /// Live Wayland host session using `org.freedesktop.portal.{RemoteDesktop,ScreenCast}` +
 /// `gst-launch-1.0 pipewiresrc` for real screen streaming and input injection.
@@ -231,7 +238,14 @@ pub fn build_gst_pipeline_args(
     enc_height: u32,
     quality: u8,
 ) -> Vec<String> {
-    pipeline_args(raw_pw_fd, node_id, enc_width, enc_height, Some(quality))
+    pipeline_args(
+        raw_pw_fd,
+        node_id,
+        enc_width,
+        enc_height,
+        Some(quality),
+        true,
+    )
 }
 
 fn pipeline_args(
@@ -240,6 +254,7 @@ fn pipeline_args(
     enc_width: u32,
     enc_height: u32,
     jpeg_quality: Option<u8>,
+    needs_scale: bool,
 ) -> Vec<String> {
     let w = (enc_width.max(2)) & !1;
     let h = (enc_height.max(2)) & !1;
@@ -270,12 +285,18 @@ fn pipeline_args(
         "videoconvert".to_string(),
         "n-threads=4".to_string(),
         "!".to_string(),
-        "videoscale".to_string(),
-        "method=0".to_string(),
-        "!".to_string(),
+    ];
+    if needs_scale {
+        args.extend([
+            "videoscale".to_string(),
+            "method=0".to_string(),
+            "!".to_string(),
+        ]);
+    }
+    args.extend([
         format!("video/x-raw,format={format},width={w},height={h},pixel-aspect-ratio=1/1"),
         "!".to_string(),
-    ];
+    ]);
     if let Some(quality) = jpeg_quality {
         args.extend([
             "jpegenc".into(),
@@ -581,12 +602,14 @@ impl WaylandLiveSession {
         if raw_mode && enc_width as u64 * enc_height as u64 > 8 * 1024 * 1024 {
             return Err("Wayland frame too large".into());
         }
+        let needs_scale = src_width != enc_width || src_height != enc_height;
         let gst_args = pipeline_args(
             raw_pw_fd,
             node_id,
             enc_width,
             enc_height,
             (!raw_mode).then_some(quality),
+            needs_scale,
         );
         let mut cmd = Command::new("gst-launch-1.0");
         cmd.args(&gst_args)
@@ -618,6 +641,15 @@ impl WaylandLiveSession {
             .stdout
             .take()
             .ok_or_else(|| "missing gst-launch stdout".to_string())?;
+        if raw_mode {
+            extern "C" {
+                fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            }
+            const F_SETPIPE_SZ: i32 = 1031;
+            unsafe {
+                let _ = fcntl(stdout.as_raw_fd(), F_SETPIPE_SZ, 1024 * 1024);
+            }
+        }
         let stderr_pipe = child
             .stderr
             .take()
@@ -628,7 +660,7 @@ impl WaylandLiveSession {
         let stderr_buf = Arc::new(Mutex::new(String::new()));
 
         spawn_stderr_reader(stderr_pipe, Arc::clone(&stderr_buf));
-        let raw: RawSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        let raw: RawSlot = Arc::new((Mutex::new(RawSlotState::default()), Condvar::new()));
         if raw_mode {
             spawn_raw_reader(
                 stdout,
@@ -652,7 +684,7 @@ impl WaylandLiveSession {
         let startup_deadline = Instant::now() + Duration::from_millis(800);
         while Instant::now() < startup_deadline {
             let has_frame = if raw_mode {
-                raw.0.lock().is_ok_and(|g| g.is_some())
+                raw.0.lock().is_ok_and(|g| g.frame.is_some())
             } else {
                 latest_frame.0.lock().is_ok_and(|g| g.is_some())
             };
@@ -716,18 +748,35 @@ impl WaylandLiveSession {
         }
     }
 
+    /// Wakes a blocked `next_raw` waiter immediately (e.g. on PLI or profile update).
+    pub fn wake(&self) {
+        if let Ok(mut guard) = self.raw.0.lock() {
+            guard.wake_gen = guard.wake_gen.wrapping_add(1);
+            self.raw.1.notify_all();
+        }
+    }
+
+    /// Returns a consumed raw frame buffer to the reader thread to avoid per-frame
+    /// 8–33 MB heap allocations and kernel page-fault overhead.
+    pub fn recycle_buffer(&self, buf: Vec<u8>) {
+        if let Ok(mut guard) = self.raw.0.lock() {
+            guard.recycled = Some(buf);
+        }
+    }
+
     pub fn next_raw(&self, timeout: Duration) -> Result<Option<novadesk_media::RawFrame>, String> {
         let (slot, wake) = &*self.raw;
         let guard = slot.lock().map_err(|_| "raw capture lock poisoned")?;
+        let start_gen = guard.wake_gen;
         let (mut guard, _) = wake
             .wait_timeout_while(guard, timeout, |g| {
-                g.is_none() && self.running.load(Ordering::SeqCst)
+                g.frame.is_none() && g.wake_gen == start_gen && self.running.load(Ordering::SeqCst)
             })
             .map_err(|_| "raw capture wait failed")?;
         if !self.running.load(Ordering::SeqCst) {
             return Err("Wayland capture stopped".into());
         }
-        Ok(guard.take())
+        Ok(guard.frame.take())
     }
 
     pub fn next_encoded_packet(&self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
@@ -897,7 +946,22 @@ fn spawn_raw_reader<R: Read + Send + 'static>(
     std::thread::spawn(move || {
         let len = width as usize * height as usize * 4;
         while running.load(Ordering::SeqCst) {
-            let mut data = vec![0; len];
+            let mut data = raw
+                .0
+                .lock()
+                .ok()
+                .and_then(|mut g| {
+                    g.recycled
+                        .take()
+                        .filter(|b| b.len() == len || b.capacity() >= len)
+                })
+                .map(|mut b| {
+                    if b.len() != len {
+                        b.resize(len, 0);
+                    }
+                    b
+                })
+                .unwrap_or_else(|| vec![0; len]);
             if stdout.read_exact(&mut data).is_err() {
                 break;
             }
@@ -906,12 +970,14 @@ fn spawn_raw_reader<R: Read + Send + 'static>(
                 .unwrap_or_default()
                 .as_millis() as u64;
             let Ok(mut slot) = raw.0.lock() else { break };
-            *slot = Some(novadesk_media::RawFrame {
+            if let Some(prev) = slot.frame.replace(novadesk_media::RawFrame {
                 data,
                 width,
                 height,
                 pts_ms,
-            });
+            }) {
+                slot.recycled = Some(prev.data);
+            }
             raw.1.notify_one();
         }
         running.store(false, Ordering::SeqCst);
@@ -1156,11 +1222,17 @@ mod tests {
 
     #[test]
     fn raw_pipeline_produces_fixed_size_bgra_without_jpeg_transcoding() {
-        let command = super::pipeline_args(17, 42, 1281, 721, None).join(" ");
+        let scaled = super::pipeline_args(17, 42, 1281, 721, None, true).join(" ");
         assert!(
-            command.contains("format=BGRA,width=1280,height=720,pixel-aspect-ratio=1/1 ! fdsink")
+            scaled.contains("videoscale method=0 ! video/x-raw,format=BGRA,width=1280,height=720,pixel-aspect-ratio=1/1 ! fdsink")
         );
-        assert!(!command.contains("jpegenc"));
+        assert!(!scaled.contains("jpegenc"));
+
+        let native = super::pipeline_args(17, 42, 1920, 1080, None, false).join(" ");
+        assert!(!native.contains("videoscale"));
+        assert!(
+            native.contains("videoconvert n-threads=4 ! video/x-raw,format=BGRA,width=1920,height=1080,pixel-aspect-ratio=1/1 ! fdsink")
+        );
     }
 
     #[test]

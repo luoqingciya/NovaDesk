@@ -1,6 +1,6 @@
 use crate::signaling::WsStream;
 use crate::TransportError;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use novadesk_protocol::{decode_and_validate_envelope, encode_envelope, pb, PROTOCOL_VERSION_V1};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
@@ -64,18 +64,8 @@ impl RelayClient {
             return Err(TransportError::Timeout);
         }
         let resp_env = tokio::time::timeout(rem, async {
-            while let Some(item) = ws.next().await {
-                let msg = item.map_err(crate::e2e_channel::map_ws_error)?;
-                match msg {
-                    Message::Binary(data) => {
-                        return decode_and_validate_envelope(&data).map_err(TransportError::from);
-                    }
-                    Message::Close(_) => return Err(TransportError::Closed),
-                    Message::Ping(_) | Message::Pong(_) => continue,
-                    _ => continue,
-                }
-            }
-            Err(TransportError::Closed)
+            let data = crate::e2e_channel::recv_ws_binary(&mut ws).await?;
+            decode_and_validate_envelope(&data).map_err(TransportError::from)
         })
         .await
         .map_err(|_| TransportError::Timeout)??;

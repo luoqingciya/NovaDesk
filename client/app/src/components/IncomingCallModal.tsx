@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type SyntheticEvent } from "react";
+import { memo, useEffect, useRef, useState, type SyntheticEvent } from "react";
 import { MESSAGES, type Locale } from "../i18n";
 import type { SessionScope } from "../types/session";
 
@@ -70,7 +70,7 @@ interface IncomingCallModalProps {
   onReject: (sessionId: string) => void | Promise<unknown>;
 }
 
-export function IncomingCallModal({
+export const IncomingCallModal = memo(function IncomingCallModal({
   open,
   locale,
   sessionId,
@@ -208,4 +208,4 @@ export function IncomingCallModal({
       </div>
     </dialog>
   );
-}
+});

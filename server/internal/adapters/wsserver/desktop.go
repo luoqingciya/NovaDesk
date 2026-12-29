@@ -51,7 +51,7 @@ func (t *desktopTicket) consume(session, probe, peer string) bool {
 }
 
 func (h *Hub) desktopQuery(ctx context.Context, c *clientConn, id string, q *pb.DesktopQuery) {
-	if id == "" || h.connection(id) != c {
+	if id == "" || c.evicted.Load() || h.connection(id) != c {
 		return
 	}
 	peer, errState := c.desktop.begin(q)
@@ -89,7 +89,7 @@ func (h *Hub) desktopQuery(ctx context.Context, c *clientConn, id string, q *pb.
 }
 
 func (h *Hub) desktopReply(ctx context.Context, c *clientConn, id string, r *pb.DesktopReply) {
-	if id == "" || h.connection(id) != c {
+	if id == "" || c.evicted.Load() || h.connection(id) != c {
 		return
 	}
 	switch r.State {

@@ -20,8 +20,9 @@ export function useAppearance() {
   useEffect(() => {
     const media = window.matchMedia?.("(prefers-color-scheme: dark)");
     function apply() {
-      document.documentElement.dataset.theme =
-        theme === "system" ? (media?.matches ? "dark" : "light") : theme;
+      const resolved = theme === "system" ? (media?.matches ? "dark" : "light") : theme;
+      document.documentElement.dataset.theme = resolved;
+      document.documentElement.style.colorScheme = resolved;
     }
     apply();
     media?.addEventListener?.("change", apply);
@@ -41,7 +42,8 @@ export function useAppearance() {
   }, []);
 
   return {
-    theme, compact,
+    theme,
+    compact,
     changeTheme(next: Theme) {
       write("novadesk.theme", next);
       setTheme(next);

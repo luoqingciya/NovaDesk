@@ -1,0 +1,553 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-padding-top: calc(3.75rem + env(safe-area-inset-top, 0px));
+  scroll-padding-bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
+  overflow-x: clip;
+}
+
+body {
+  margin: 0;
+  font-family: "Inter", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  font-size: var(--text-body);
+  background-color: var(--bg-page);
+  color: var(--text-primary);
+  line-height: 1.5;
+  overflow-wrap: break-word;
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.uu-dot {
+  inline-size: 8px;
+  block-size: 8px;
+  border-radius: 999px;
+  background: var(--online);
+  flex-shrink: 0;
+}
+
+.uu-dot.is-connecting {
+  background: var(--warn);
+}
+
+.uu-dot.is-offline {
+  background: var(--danger);
+}
+
+.card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding-block: 1.15rem;
+  padding-inline: 1.25rem;
+  box-shadow: var(--card-shadow);
+  display: grid;
+  gap: 0.95rem;
+}
+
+.card h2 {
+  margin: 0;
+  font-size: var(--text-heading);
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+
+.uu-tiered-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--card-shadow);
+  overflow: clip;
+  display: grid;
+}
+
+.uu-tiered-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: 0.6rem 1rem;
+  padding-block: 0.9rem;
+  padding-inline: 1.25rem;
+  border-block-end: 1px solid var(--border);
+}
+
+.uu-tiered-head h2 {
+  margin: 0;
+  font-size: var(--text-heading);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.uu-tiered-body {
+  padding-block: 1.1rem;
+  padding-inline: 1.25rem;
+  display: grid;
+  gap: 0.95rem;
+}
+
+.uu-device-sub {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  margin: 0;
+}
+
+.uu-connect-field label,
+.field-label {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.uu-field-hint {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+input[type="text"],
+input[type="password"] {
+  padding-block: 0.58rem;
+  padding-inline: 0.8rem;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-chip);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: max(1rem, 1em);
+  min-inline-size: 0;
+  inline-size: 100%;
+  transition: border-color 160ms var(--ease-out),
+    box-shadow 160ms var(--ease-out),
+    background-color 160ms var(--ease-out);
+}
+
+input[type="text"]:focus-visible,
+input[type="password"]:focus-visible {
+  outline: none;
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px var(--brand-ring);
+  background: var(--bg-surface);
+}
+
+.uu-connect-actions select,
+input[type="search"] {
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  font: inherit;
+  font-size: 0.88rem;
+  min-width: 0;
+  padding: 9px 10px;
+}
+
+.uu-connect-actions select:focus-visible,
+input[type="search"]:focus-visible {
+  outline: 3px solid var(--brand-ring);
+  border-color: var(--brand);
+}
+
+.uu-password-row {
+  display: flex;
+  align-items: stretch;
+  gap: 0.5rem;
+}
+
+.uu-password-row input {
+  flex: 1 1 auto;
+}
+
+.uu-password-row button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* Tactile animated toggle switch */
+input[type="checkbox"].uu-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex-shrink: 0;
+  inline-size: 38px;
+  block-size: 21px;
+  margin: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-muted);
+  cursor: pointer;
+  transition: background-color 180ms var(--ease-out),
+    border-color 180ms var(--ease-out);
+}
+
+input[type="checkbox"].uu-switch::before {
+  content: "";
+  position: absolute;
+  inset-block-start: 2px;
+  inset-inline-start: 2px;
+  inline-size: 15px;
+  block-size: 15px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.24);
+  transition: transform 180ms var(--ease-out);
+}
+
+input[type="checkbox"].uu-switch:checked {
+  background: var(--brand);
+  border-color: var(--brand);
+}
+
+input[type="checkbox"].uu-switch:checked::before {
+  transform: translateX(17px);
+}
+
+input[type="checkbox"].uu-switch:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  gap: 0.55rem;
+}
+
+button {
+  padding-block: 0.5rem;
+  padding-inline: 0.9rem;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-chip);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    color 160ms var(--ease-out),
+    box-shadow 160ms var(--ease-out),
+    transform 140ms var(--ease-out);
+}
+
+button:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  button:hover:not(:disabled) {
+    transform: translateY(-1px);
+  }
+}
+
+button:hover:not(:disabled) {
+  border-color: var(--brand);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  button:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+}
+
+button.primary {
+  background: var(--brand);
+  color: var(--brand-text);
+  border-color: transparent;
+  box-shadow: 0 2px 8px -2px color-mix(in srgb, var(--brand) 45%, transparent);
+}
+
+button.primary:hover:not(:disabled) {
+  background: var(--brand-hover);
+  border-color: transparent;
+}
+
+button.danger {
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+  color: var(--danger);
+  background: var(--danger-tint);
+}
+
+button.danger:hover:not(:disabled) {
+  border-color: var(--danger);
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+button.icon-action,
+.uu-connect-card .uu-password-row button {
+  background: transparent;
+  color: inherit;
+  border: 0;
+  padding: 7px;
+  opacity: 0.72;
+}
+
+button.icon-action:hover:not(:disabled),
+.uu-connect-card .uu-password-row button:hover:not(:disabled) {
+  background: var(--brand-tint);
+  opacity: 1;
+}
+
+/* Status banners & toast */
+.warn-banner,
+.error-banner {
+  padding-block: 0.7rem;
+  padding-inline: 0.95rem;
+  border-radius: 11px;
+  font-size: var(--text-sm);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  opacity: 1;
+  translate: 0 0;
+  transition: opacity 200ms var(--ease-out),
+    translate 200ms var(--ease-out);
+}
+
+@starting-style {
+  .warn-banner,
+  .error-banner {
+    opacity: 0;
+    translate: 0 -6px;
+  }
+}
+
+.warn-banner {
+  border: 1px solid color-mix(in srgb, var(--warn) 42%, transparent);
+  background: var(--warn-tint);
+  color: var(--text-primary);
+}
+
+.error-banner {
+  border: 1px solid color-mix(in srgb, var(--danger) 42%, transparent);
+  color: var(--danger);
+  background: var(--danger-tint);
+  flex-wrap: nowrap;
+}
+
+.uu-banner-text {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.uu-banner-dismiss {
+  flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+  inline-size: 28px;
+  block-size: 28px;
+  min-block-size: 28px;
+  padding: 0;
+  border-radius: 8px;
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+  background: transparent;
+  color: var(--danger);
+  font-size: 1.05rem;
+  line-height: 1;
+}
+
+.uu-banner-dismiss:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  border-color: var(--danger);
+  transform: none;
+}
+
+.draft {
+  color: var(--warn);
+  font-size: var(--text-sm);
+}
+
+.unsaved-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  margin-inline-start: 6px;
+  vertical-align: middle;
+}
+
+.toast {
+  position: fixed;
+  top: max(18px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 11px 16px;
+  width: max-content;
+  max-width: 92vw;
+  border-radius: 12px;
+  color: white;
+  background: #142743;
+  box-shadow: 0 6px 16px #10234333;
+  font-size: 0.875rem;
+  pointer-events: none;
+}
+
+.toast svg {
+  color: #63edb6;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .spinner {
+    animation: rotate-loader 1.3s linear infinite;
+  }
+}
+
+@keyframes rotate-loader {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.uu-error-boundary {
+  min-block-size: 100dvb;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 0.85rem;
+  padding: 2rem;
+  text-align: center;
+}
+
+.uu-error-boundary h1 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+
+.uu-error-boundary p {
+  margin: 0;
+  max-inline-size: 48ch;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+/* Top-layer Incoming Call Modal with @starting-style + exit fallback */
+dialog.uu-incoming-dialog {
+  max-inline-size: 450px;
+  inline-size: calc(100% - 2rem);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  padding: 1.4rem;
+  box-shadow: var(--card-shadow-hover);
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 240ms;
+  transition-timing-function: var(--ease-out);
+  transition-behavior: allow-discrete;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.uu-incoming-dialog {
+    transform: scale(0.95) translateY(10px);
+  }
+}
+
+dialog.uu-incoming-dialog:is([open]):where(:not([data-closing])) {
+  display: grid;
+  gap: 0.95rem;
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.uu-incoming-dialog:is([open]):where(:not([data-closing])) {
+    transform: scale(1) translateY(0);
+  }
+}
+
+@starting-style {
+  dialog.uu-incoming-dialog:is([open]):where(:not([data-closing])) {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @starting-style {
+    dialog.uu-incoming-dialog:is([open]):where(:not([data-closing])) {
+      transform: scale(0.95) translateY(10px);
+    }
+  }
+}
+
+dialog.uu-incoming-dialog::backdrop {
+  background-color: rgba(2, 6, 23, 0);
+  backdrop-filter: blur(0px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+  transition-property: background-color, backdrop-filter, display, overlay;
+  transition-duration: 240ms;
+  transition-timing-function: var(--ease-out);
+  transition-behavior: allow-discrete;
+}
+
+dialog.uu-incoming-dialog:is([open]):where(:not([data-closing]))::backdrop {
+  background-color: rgba(2, 6, 23, 0.56);
+  backdrop-filter: blur(6px);
+}
+
+@starting-style {
+  dialog.uu-incoming-dialog:is([open]):where(:not([data-closing]))::backdrop {
+    background-color: rgba(2, 6, 23, 0);
+    backdrop-filter: blur(0px);
+  }
+}
+
+dialog.uu-incoming-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.uu-dialog-head {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+}
+
+.uu-dialog-badge {
+  inline-size: 38px;
+  block-size: 38px;
+  border-radius: 10px;
+  background: var(--brand-tint);
+  color: var(--brand);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+dialog.uu-incoming-dialog h1 {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 700;
+}
+
+dialog.uu-incoming-dialog p {
+  margin: 0;
+}

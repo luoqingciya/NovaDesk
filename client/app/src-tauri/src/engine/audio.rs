@@ -1,7 +1,9 @@
 //! Session-local audio sharing. Only capture a playback endpoint, never a
 //! microphone. The controller must subscribe and the host must opt in.
 use super::*;
+use novadesk_domain::SessionRole;
 use std::sync::Weak;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 pub(super) const MAGIC: &[u8] = b"NDA1";
@@ -182,6 +184,19 @@ fn valid_adpcm(frame: &[u8]) -> bool {
     (8000..=96000).contains(&rate) && frame.len() == 9 + expected_adpcm
 }
 
+fn build_audio_ipc_payload(bytes: &[u8]) -> Option<Vec<u8>> {
+    if valid_adpcm(bytes) {
+        let mut ipc = Vec::with_capacity(4 + bytes.len() - 5);
+        ipc.extend_from_slice(IPC_ADPCM_MAGIC);
+        ipc.extend_from_slice(&bytes[5..]);
+        Some(ipc)
+    } else if valid_pcm(bytes) {
+        Some(bytes[5..].to_vec())
+    } else {
+        None
+    }
+}
+
 impl Audio {
     pub(super) fn connected(tx: mpsc::UnboundedSender<OutgoingControl>) -> Self {
         Self {
@@ -230,22 +245,13 @@ impl Audio {
                         }
                     } else if bytes == LIVE {
                         self.status = Some("live");
-                    } else if self.state() == "live" && valid_adpcm(bytes) {
-                        let mut ipc = Vec::with_capacity(4 + bytes.len() - 5);
-                        ipc.extend_from_slice(IPC_ADPCM_MAGIC);
-                        ipc.extend_from_slice(&bytes[5..]);
-                        if ch.send(InvokeResponseBody::Raw(ipc)).is_err() {
-                            self.stop();
-                            self.notify(OFF);
+                    } else if self.state() == "live" {
+                        if let Some(ipc) = build_audio_ipc_payload(bytes) {
+                            if ch.send(InvokeResponseBody::Raw(ipc)).is_err() {
+                                self.stop();
+                                self.notify(OFF);
+                            }
                         }
-                    } else if self.state() == "live"
-                        && valid_pcm(bytes)
-                        && ch
-                            .send(InvokeResponseBody::Raw(bytes[5..].to_vec()))
-                            .is_err()
-                    {
-                        self.stop();
-                        self.notify(OFF);
                     }
                 }
             }
@@ -259,9 +265,25 @@ impl AppState {
         self.audio_pending_atomic.load(Ordering::Acquire)
     }
 
-    fn sync_audio_pending(&self, audio: &Audio) {
+    pub(super) fn clear_audio_fast_path(&self) {
+        self.audio_live_atomic.store(false, Ordering::Release);
+        if let Ok(mut ch) = self.audio_playback_channel.lock() {
+            *ch = None;
+        }
+    }
+
+    fn sync_audio_flags(&self, audio: &Audio) {
+        let state = audio.state();
         self.audio_pending_atomic
-            .store(audio.state() == "requested", Ordering::Release);
+            .store(state == "requested", Ordering::Release);
+        let live_playback = state == "live" && audio.channel.is_some();
+        self.audio_live_atomic
+            .store(live_playback, Ordering::Release);
+        if !live_playback && audio.channel.is_none() {
+            if let Ok(mut ch) = self.audio_playback_channel.lock() {
+                *ch = None;
+            }
+        }
     }
 
     fn expire_request(self: &Arc<Self>, audio: &mut Audio) {
@@ -283,13 +305,43 @@ impl AppState {
                 }
                 g.audio.stop();
                 g.audio.notify(OFF);
-                app.sync_audio_pending(&g.audio);
+                app.sync_audio_flags(&g.audio);
             }
             app.emit_snapshot();
         });
     }
 
     pub(super) fn audio_frame(self: &Arc<Self>, sid: &str, bytes: &[u8]) {
+        // Lock-free 50 Hz audio media fast path: avoids acquiring the global `self.inner`
+        // mutex or holding any lock across Tauri's `Channel::send`.
+        if bytes.starts_with(ADPCM) || bytes.starts_with(PCM) {
+            if !self.audio_live_atomic.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(ipc) = build_audio_ipc_payload(bytes) else {
+                return;
+            };
+            let ch_opt = self.audio_playback_channel.lock().ok().and_then(|g| {
+                g.as_ref()
+                    .filter(|(s, _)| s == sid)
+                    .map(|(_, ch)| ch.clone())
+            });
+            if let Some(ch) = ch_opt {
+                if ch.send(InvokeResponseBody::Raw(ipc)).is_err() {
+                    if let Ok(mut g) = self.inner.lock() {
+                        if matches!(&g.session, SessionState::Active { session_id, .. } if session_id == sid)
+                        {
+                            g.audio.stop();
+                            g.audio.notify(OFF);
+                            self.sync_audio_flags(&g.audio);
+                        }
+                    }
+                    self.emit_snapshot();
+                }
+            }
+            return;
+        }
+
         let changed = self.inner.lock().is_ok_and(|mut g| {
             let SessionState::Active {
                 session_id, role, ..
@@ -306,7 +358,7 @@ impl AppState {
                 self.expire_request(&mut g.audio);
             }
             if changed {
-                self.sync_audio_pending(&g.audio);
+                self.sync_audio_flags(&g.audio);
             }
             changed
         });
@@ -337,7 +389,11 @@ impl AppState {
             audio.stop();
             audio.notify(OFF);
         } else if role == SessionRole::Controller {
-            audio.channel = Some(channel.ok_or("missing playback channel")?);
+            let ch = channel.ok_or("missing playback channel")?;
+            if let Ok(mut slot) = self.audio_playback_channel.lock() {
+                *slot = Some((sid.clone(), ch.clone()));
+            }
+            audio.channel = Some(ch);
             audio.status = Some("requested");
             self.expire_request(audio);
             audio.notify(LISTEN);
@@ -372,6 +428,7 @@ impl AppState {
                     state.audio.stop();
                     state.audio.status = Some("failed");
                     state.audio.notify(ERROR);
+                    app.sync_audio_flags(&state.audio);
                 }
                 app.emit_snapshot();
             });
@@ -383,7 +440,7 @@ impl AppState {
             audio.status = Some("live");
             audio.notify(LIVE);
         }
-        self.sync_audio_pending(&g.audio);
+        self.sync_audio_flags(&g.audio);
         drop(g);
         self.emit_snapshot();
         Ok(())
@@ -525,7 +582,7 @@ impl AppState {
             }
             g.audio.stop();
             g.audio.notify(OFF);
-            self.sync_audio_pending(&g.audio);
+            self.sync_audio_flags(&g.audio);
         }
         self.emit_snapshot();
     }

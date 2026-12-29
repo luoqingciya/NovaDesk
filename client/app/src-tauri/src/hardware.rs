@@ -11,7 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Format = (u32, u32, u32, u8, u8, bool);
+/// Key used to decide whether an active FFmpeg worker must be respawned.
+/// Deliberately excludes `fps` and quantizes `qp` to coarse buckets (step 4) so
+/// minor congestion-tier jitter does not kill/respawn FFmpeg and freeze video.
+type Format = (u32, u32, u32, u8, bool);
 
 pub struct EncodedH264 {
     pub bytes: Vec<u8>,
@@ -40,15 +43,15 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    fn start(format: Format, backend: &str) -> Result<Self, StartError> {
-        let (w, h, limit, qp, fps, pframe) = format;
+    fn start(format: Format, nominal_fps: u8, backend: &str) -> Result<Self, StartError> {
+        let (w, h, limit, qp, pframe) = format;
         let capped_w = if limit == 0 { w } else { w.min(limit) };
         let width = capped_w.min(4096) & !1;
         let height = ((h as u64 * width as u64 / w as u64) as u32) & !1;
         if width < 16 || !(16..=4096).contains(&height) {
             return Err(StartError::Failed);
         }
-        let fps = fps.clamp(10, 60);
+        let fps = nominal_fps.clamp(10, 60);
         let mut cmd = Command::new("ffmpeg");
         #[cfg(windows)]
         {
@@ -193,6 +196,19 @@ impl Worker {
                 }
             })?;
         let mut stdin = child.stdin.take().ok_or(StartError::Failed)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            extern "C" {
+                fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            }
+            // Best-effort enlarge Linux stdin pipe from 64 KiB to 1 MiB to cut
+            // kernel context switches when feeding 8–33 MB raw BGRA frames.
+            const F_SETPIPE_SZ: i32 = 1031;
+            unsafe {
+                let _ = fcntl(stdin.as_raw_fd(), F_SETPIPE_SZ, 1024 * 1024);
+            }
+        }
         let mut stdout = child.stdout.take().ok_or(StartError::Failed)?;
         let mut lines = BufReader::new(child.stderr.take().ok_or(StartError::Failed)?).lines();
         let (input, rx) = mpsc::sync_channel::<Arc<RawFrame>>(1);
@@ -334,14 +350,9 @@ impl HardwareEncoder {
         {
             return None;
         }
-        let format = (
-            frame.width,
-            frame.height,
-            limit,
-            45 - quality.min(90) / 4,
-            fps.clamp(10, 60),
-            pframe,
-        );
+        let raw_qp = 45 - quality.min(90) / 4;
+        let qp_bucket = ((raw_qp + 1) / 4 * 4).clamp(20, 44);
+        let format = (frame.width, frame.height, limit, qp_bucket, pframe);
 
         // Probe at most ONE hardware backend per encode_ext call so a failing/missing GPU
         // never blocks the capture thread across multiple sequential startup timeouts.
@@ -359,7 +370,7 @@ impl HardwareEncoder {
         }
         let starting = self.worker.is_none();
         if starting {
-            match Worker::start(format, backend) {
+            match Worker::start(format, fps, backend) {
                 Ok(worker) => self.worker = Some(worker),
                 Err(StartError::FfmpegMissing) => {
                     self.permanently_disabled = true;
